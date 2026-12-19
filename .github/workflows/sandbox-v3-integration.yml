@@ -152,11 +152,11 @@ jobs:
             manifestDeployRequestId: manifest.deployRequestId,
           });
           if (!check.ok) throw new Error(`Manifest mismatch: ${check.reason}`);
-          for (const [relPath, expectedFileHash] of Object.entries(manifest.files)) {
-            const actualFileHash = createHash('sha256').update(readFileSync(join('deploy-bundle/dist', relPath))).digest('hex');
-            if (actualFileHash !== expectedFileHash) throw new Error(`File hash mismatch: ${relPath}`);
+          for (const entry of manifest.files) {
+            const actualFileHash = createHash('sha256').update(readFileSync(join('deploy-bundle/dist', entry.path))).digest('hex');
+            if (actualFileHash !== entry.sha256) throw new Error(`File hash mismatch: ${entry.path}`);
           }
-          console.log(`MANIFEST_VERIFIED files=${Object.keys(manifest.files).length} targetSha=${manifest.targetSha} sha256=${actualHash.slice(0, 12)}`);
+          console.log(`MANIFEST_VERIFIED files=${manifest.files.length} targetSha=${manifest.targetSha} sha256=${actualHash.slice(0, 12)}`);
           NODE
 
       - name: Install isolated deploy-only Wrangler without lifecycle scripts
