@@ -14,8 +14,8 @@ on:
         default: ""
 permissions:
   contents: read
-  issues: write
-  pull-requests: read
+  issues: read
+  pull-requests: write
   checks: read
   actions: read
   deployments: read
