@@ -250,6 +250,29 @@ export function evaluateStopConfirmation({
 }
 
 /**
+ * GitHub GraphQL の Deployment.payload（二重 JSON エンコード文字列を含む）を安全に展開する。
+ * @param {unknown} rawPayload
+ * @returns {Record<string, any> | null}
+ */
+export function parseDeploymentPayload(rawPayload) {
+  let current = rawPayload;
+  for (let pass = 0; pass < 2 && typeof current === 'string'; pass += 1) {
+    const trimmed = current.trim();
+    if (trimmed.length === 0) return null;
+    try {
+      current = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  return typeof current === 'object' &&
+    current !== null &&
+    !Array.isArray(current)
+    ? /** @type {Record<string, any>} */ (current)
+    : null;
+}
+
+/**
  * 構造化 key=value メッセージを厳密に解析する（重複キー・不正トークンを拒否）。
  * @param {unknown} message
  * @returns {{ ok: true, fields: Record<string, string> } | { ok: false, reason: string }}

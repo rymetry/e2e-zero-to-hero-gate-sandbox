@@ -29,6 +29,7 @@ import {
   PHASE_CF_DISPATCH_STARTED,
   PHASE_PRE_FENCE,
   parseCanonicalPrMemo,
+  parseDeploymentPayload,
   parseStrictIsoMs,
   REQUIRED_CHECK_NAME,
   selectHighestEligibleCommit,
@@ -272,16 +273,7 @@ function fetchReleaseDeployments(repo) {
       throw new Error('GitHub Deployments の GraphQL 取得に失敗しました');
     }
     for (const node of conn.nodes) {
-      let payload = null;
-      if (typeof node.payload === 'string' && node.payload.trim().length > 0) {
-        try {
-          payload = JSON.parse(node.payload);
-        } catch {
-          payload = null;
-        }
-      } else if (node.payload && typeof node.payload === 'object') {
-        payload = node.payload;
-      }
+      const payload = parseDeploymentPayload(node.payload);
       all.push({
         databaseId: node.databaseId,
         environment: node.environment,
