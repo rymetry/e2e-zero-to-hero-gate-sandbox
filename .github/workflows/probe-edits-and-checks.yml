@@ -1,0 +1,61 @@
+name: Probe Edits DeletedAt and Checks
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  issues: read
+  checks: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query UserContentEdit deletion fields
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api graphql -f query='
+          query {
+            repository(owner: "rymetry", name: "e2e-zero-to-hero-gate-sandbox") {
+              issue(number: 1) {
+                createdAt
+                lastEditedAt
+                userContentEdits(last: 10) {
+                  totalCount
+                  nodes {
+                    createdAt
+                    deletedAt
+                    deletedBy { login }
+                    editor { login }
+                  }
+                }
+                comments(last: 5) {
+                  nodes {
+                    databaseId
+                    createdAt
+                    lastEditedAt
+                    userContentEdits(last: 10) {
+                      totalCount
+                      nodes {
+                        createdAt
+                        deletedAt
+                        deletedBy { login }
+                        editor { login }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }'
+      - name: Create check run with GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/rymetry/e2e-zero-to-hero-gate-sandbox/check-runs" \
+            -f name="pr-decision-audit-probe" \
+            -f head_sha="${{ github.sha }}" \
+            -f status="completed" \
+            -f conclusion="neutral" \
+            -f "output[title]=revoked:test" \
+            -f "output[summary]=probe check run" \
+            --jq '{id, name, status, conclusion, app_id: .app.id, title: .output.title}'

@@ -1,0 +1,23 @@
+name: Probe Queue Max Fixed YAML
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        type: string
+        required: true
+      sleep_sec:
+        type: string
+        default: "15"
+concurrency:
+  group: probe-queue-max-fixed
+  queue: max
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log timing
+        run: |
+          echo "START label=${{ inputs.label }} run_id=${{ github.run_id }} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sleep "${{ inputs.sleep_sec }}"
+          echo "END label=${{ inputs.label }} run_id=${{ github.run_id }} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"

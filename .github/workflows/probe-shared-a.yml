@@ -1,0 +1,34 @@
+name: Probe Shared Concurrency A
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        type: string
+        required: true
+      build_sleep:
+        type: string
+        default: "0"
+      deploy_sleep:
+        type: string
+        default: "20"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build step
+        run: |
+          echo "BUILD_START wf=A label=${{ inputs.label }} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sleep "${{ inputs.build_sleep }}"
+          echo "BUILD_END wf=A label=${{ inputs.label }} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: probe-shared-worker
+      cancel-in-progress: false
+    steps:
+      - name: Deploy step
+        run: |
+          echo "DEPLOY_START wf=A label=${{ inputs.label }} run_id=${{ github.run_id }} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sleep "${{ inputs.deploy_sleep }}"
+          echo "DEPLOY_END wf=A label=${{ inputs.label }} run_id=${{ github.run_id }} at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
