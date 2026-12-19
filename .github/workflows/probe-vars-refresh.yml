@@ -1,0 +1,24 @@
+name: Probe Vars Refresh
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  job1:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print initial var and wait
+        env:
+          HOLD_VAL: ${{ vars.PROBE_HOLD }}
+        run: |
+          echo "JOB1_START=$(date -u +%FT%TZ) HOLD_VAL=${HOLD_VAL}"
+          sleep 20
+          echo "JOB1_END=$(date -u +%FT%TZ) HOLD_VAL=${HOLD_VAL}"
+  job2:
+    needs: job1
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print var at job2 start
+        env:
+          HOLD_VAL: ${{ vars.PROBE_HOLD }}
+        run: |
+          echo "JOB2_START=$(date -u +%FT%TZ) HOLD_VAL=${HOLD_VAL}"
