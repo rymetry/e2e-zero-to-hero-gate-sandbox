@@ -1,0 +1,173 @@
+name: Probe V3 Periodic Normal PR Candidate Selection
+on:
+  workflow_dispatch:
+    inputs:
+      hold_issue:
+        type: string
+        default: "1"
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  deployments: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select highest eligible unprocessed normal PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOLD_ISSUE: ${{ inputs.hold_issue }}
+        run: |
+          node - <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const repo = process.env.GITHUB_REPOSITORY;
+          const [owner, name] = repo.split('/');
+          const holdIssueNumber = Number(process.env.HOLD_ISSUE);
+
+          function ghJson(args) {
+            return JSON.parse(execFileSync('gh', args, { encoding: 'utf8' }));
+          }
+
+          const stateData = ghJson([
+            'api', 'graphql',
+            '-f', `owner=${owner}`,
+            '-f', `name=${name}`,
+            '-F', `holdIssue=${holdIssueNumber}`,
+            '-f', `query=
+              query($owner: String!, $name: String!, $holdIssue: Int!) {
+                repository(owner: $owner, name: $name) {
+                  issue(number: $holdIssue) {
+                    state
+                    stateReason
+                    author { login }
+                    timelineItems(itemTypes: [CLOSED_EVENT], last: 1) {
+                      nodes {
+                        ... on ClosedEvent {
+                          id
+                          createdAt
+                          actor { login }
+                          closer { __typename }
+                        }
+                      }
+                    }
+                  }
+                  deployments(environments: ["production-release"], first: 50, orderBy: { field: CREATED_AT, direction: DESC }) {
+                    nodes {
+                      databaseId
+                      createdAt
+                      payload
+                      commit { oid }
+                      latestStatus { state description createdAt }
+                    }
+                  }
+                }
+              }
+            `,
+          ]);
+
+          const holdIssue = stateData.data.repository.issue;
+          const closedEv = holdIssue.timelineItems.nodes[0] ?? null;
+          const holdOpen = !(
+            holdIssue.state === 'CLOSED' &&
+            holdIssue.stateReason === 'COMPLETED' &&
+            holdIssue.author?.login === owner &&
+            closedEv &&
+            closedEv.actor?.login === owner &&
+            closedEv.closer === null
+          );
+          const holdReleasedAt = holdOpen ? null : Date.parse(closedEv.createdAt);
+
+          const deployments = stateData.data.repository.deployments.nodes;
+          const successDeps = deployments
+            .filter((d) => d.latestStatus?.state === 'SUCCESS')
+            .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.databaseId - b.databaseId);
+          const lastDeployed = successDeps.at(-1);
+          const lastDeployedSha = lastDeployed?.commit?.oid ?? null;
+          const mainHead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+          console.log(JSON.stringify({ holdOpen, holdEventId: closedEv?.id ?? null, holdReleasedAt: closedEv?.createdAt ?? null, lastDeployedSha, mainHead }));
+          if (holdOpen || !lastDeployedSha || lastDeployedSha === mainHead) {
+            console.log('SELECTED_CANDIDATE=null');
+            process.exit(0);
+          }
+
+          const commits = execFileSync('git', ['rev-list', '--first-parent', `${lastDeployedSha}..${mainHead}`], { encoding: 'utf8' })
+            .trim()
+            .split('\n')
+            .filter(Boolean);
+          console.log('CANDIDATE_COMMITS_NEWEST_FIRST=' + JSON.stringify(commits));
+
+          let selected = null;
+          for (const sha of commits) {
+            const prs = ghJson(['api', `repos/${repo}/commits/${sha}/pulls`]);
+            const pr = prs.find((p) => p.merge_commit_sha === sha);
+            if (!pr) continue;
+            const prGql = ghJson([
+              'api', 'graphql',
+              '-f', `owner=${owner}`,
+              '-f', `name=${name}`,
+              '-F', `pr=${pr.number}`,
+              '-f', `query=
+                query($owner: String!, $name: String!, $pr: Int!) {
+                  repository(owner: $owner, name: $name) {
+                    pullRequest(number: $pr) {
+                      number
+                      body
+                      createdAt
+                      lastEditedAt
+                      mergedAt
+                      baseRefOid
+                      headRefOid
+                      author { login }
+                      editor { login }
+                      userContentEdits(last: 20) {
+                        totalCount
+                        nodes { createdAt deletedAt editor { login } diff }
+                      }
+                    }
+                  }
+                }
+              `,
+            ]).data.repository.pullRequest;
+
+            const mergedMs = Date.parse(prGql.mergedAt);
+            const createdMs = Date.parse(prGql.createdAt);
+            const edits = prGql.userContentEdits.nodes;
+            const hasDecision = /\|\s*公開前判定\s*\|\s*公開可能\s*\|/.test(prGql.body);
+            const hasLastDep = prGql.body.includes(lastDeployedSha);
+            const editsValid = edits.every((e) => e.editor?.login === owner && e.deletedAt === null && Date.parse(e.createdAt) < mergedMs);
+            // Effective decision time: latest edit whose diff touches 公開前判定/前回配信 SHA/差分検証メモ, else createdAt
+            let effectiveMs = createdMs;
+            for (const e of [...edits].reverse()) {
+              if (e.diff && /^\+.*(公開前判定|前回配信 SHA|base SHA|head SHA)/m.test(e.diff)) {
+                effectiveMs = Date.parse(e.createdAt);
+              }
+            }
+            const eligible =
+              prGql.author?.login === owner &&
+              editsValid &&
+              hasDecision &&
+              hasLastDep &&
+              createdMs < mergedMs &&
+              mergedMs > holdReleasedAt &&
+              effectiveMs > holdReleasedAt;
+            console.log(JSON.stringify({
+              commit: sha,
+              pr: prGql.number,
+              hasDecision,
+              hasLastDep,
+              editsValid,
+              effectiveAt: new Date(effectiveMs).toISOString(),
+              eligible,
+            }));
+            if (eligible) {
+              selected = { commit: sha, pr: prGql.number };
+              break;
+            }
+          }
+          console.log('SELECTED_CANDIDATE=' + JSON.stringify(selected));
+          NODE
