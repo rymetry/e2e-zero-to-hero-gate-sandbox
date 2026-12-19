@@ -1,0 +1,46 @@
+name: Release Hold Status
+
+on:
+  issues:
+    types: [reopened, closed]
+
+permissions: {}
+
+concurrency:
+  group: release-hold-status
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: >-
+      vars.RELEASE_HOLD_ISSUE_NUMBER != '' &&
+      format('{0}', github.event.issue.number) == vars.RELEASE_HOLD_ISSUE_NUMBER
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      deployments: read
+      actions: read
+    steps:
+      - name: Checkout trusted main scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Report stop confirmation or release status on hold issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+          RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+          ISSUE_EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          node scripts/deploy-production.mjs hold-status

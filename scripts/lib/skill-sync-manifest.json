@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "localSkills": [
+    "pr-verification",
+    "verify-e2e-zero-to-hero",
+    "writing-unit-tests"
+  ],
+  "packages": [
+    {
+      "name": "@mizchi/mutator",
+      "packageDir": "node_modules/@mizchi/mutator",
+      "skillsToSync": ["mutator", "mutation-test-loop"],
+      "skillsToSkip": [],
+      "licenseFiles": ["LICENSE"]
+    },
+    {
+      "name": "e2e",
+      "packageDir": "node_modules/e2e",
+      "skillsToSync": ["e2e"],
+      "skillsToSkip": [],
+      "licenseFiles": ["LICENSE", "NOTICE"]
+    }
+  ]
+}

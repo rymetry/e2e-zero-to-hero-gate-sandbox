@@ -1,0 +1,369 @@
+#!/usr/bin/env node
+// GitHub Deployments（environment: production-release / schema: deploy-record-v2）の実配信成功履歴を基準に、
+// 配信後の公開環境確認（第 12 節・観点 18）リマインドを単一追跡 Issue へ 1 件ずつ収束させる。
+
+import { execFileSync } from 'node:child_process';
+import { collectPages } from './lib/pages.mjs';
+import {
+  collectActualDeploymentTargets,
+  collectAlreadyNotifiedKeys,
+  DEPLOY_RECORD_ENVIRONMENT,
+  findTrackingIssueCandidates,
+  POST_DEPLOY_BOT_LOGIN,
+  POST_DEPLOY_LABEL,
+  planPostDeployReminders,
+} from './lib/post-deploy-reminder.mjs';
+
+const PRODUCTION_DEPLOYMENTS_QUERY = `
+query($owner: String!, $name: String!, $environment: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    deployments(
+      environments: [$environment]
+      first: 100
+      after: $cursor
+      orderBy: { field: CREATED_AT, direction: DESC }
+    ) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        databaseId
+        commitOid
+        environment
+        payload
+        createdAt
+        latestStatus {
+          state
+          description
+          createdAt
+        }
+      }
+    }
+  }
+}
+`;
+
+function gh(args, input) {
+  return JSON.parse(
+    execFileSync('gh', args, {
+      encoding: 'utf8',
+      input,
+      maxBuffer: 64 * 1024 * 1024,
+    }),
+  );
+}
+
+function send(method, path, payload) {
+  return gh(
+    ['api', '--method', method, path, '--input', '-'],
+    JSON.stringify(payload),
+  );
+}
+
+function git(args) {
+  return execFileSync('git', args, {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  }).trim();
+}
+
+function formatError(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function resolveRepositoryNameWithOwner() {
+  const fromEnv = (
+    process.env.GH_REPO ||
+    process.env.GITHUB_REPOSITORY ||
+    ''
+  ).trim();
+  if (fromEnv?.includes('/')) {
+    const [owner, name] = fromEnv.split('/', 2);
+    if (owner && name) return { owner, name };
+  }
+  const viewed = gh(['repo', 'view', '--json', 'nameWithOwner']);
+  const [owner, name] = String(viewed?.nameWithOwner ?? '').split('/', 2);
+  if (!owner || !name) {
+    throw new Error('対象リポジトリ（owner/repo）を特定できませんでした');
+  }
+  return { owner, name };
+}
+
+function resolveAllowedTrackingAuthors(botLogin, repoOwner) {
+  const rawOwners = (process.env.RELEASE_OWNERS ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const owners = rawOwners.length > 0 ? rawOwners : [repoOwner];
+  return [...new Set([botLogin, ...owners])];
+}
+
+function fetchProductionReleaseDeployments(owner, name) {
+  const deployments = [];
+  /** @type {string | null} */
+  let cursor = null;
+
+  while (true) {
+    const args = [
+      'api',
+      'graphql',
+      '-f',
+      `query=${PRODUCTION_DEPLOYMENTS_QUERY}`,
+      '-f',
+      `owner=${owner}`,
+      '-f',
+      `name=${name}`,
+      '-f',
+      `environment=${DEPLOY_RECORD_ENVIRONMENT}`,
+    ];
+    if (cursor !== null) {
+      args.push('-f', `cursor=${cursor}`);
+    }
+
+    const response = gh(args);
+    if (Array.isArray(response?.errors) && response.errors.length > 0) {
+      const messages = response.errors
+        .map((err) => err?.message ?? String(err))
+        .join('; ');
+      throw new Error(
+        `GitHub GraphQL deployments 取得に失敗しました: ${messages}`,
+      );
+    }
+
+    const connection = response?.data?.repository?.deployments;
+    const nodes = Array.isArray(connection?.nodes) ? connection.nodes : [];
+    for (const node of nodes) {
+      if (!node) continue;
+      deployments.push({
+        id: node.databaseId,
+        sha: node.commitOid,
+        environment: node.environment,
+        latestState: node.latestStatus?.state ?? null,
+        latestDescription: node.latestStatus?.description ?? null,
+        latestStatusCreatedAt: node.latestStatus?.createdAt ?? null,
+        payload: node.payload ?? null,
+        createdAt: node.createdAt ?? null,
+      });
+    }
+
+    if (!connection?.pageInfo?.hasNextPage || !connection.pageInfo.endCursor) {
+      break;
+    }
+    cursor = connection.pageInfo.endCursor;
+  }
+
+  return deployments;
+}
+
+function collectIncludedPrs(baseDeployedSha, targetSha) {
+  if (!baseDeployedSha || baseDeployedSha === targetSha) return [];
+  let shas = [];
+  try {
+    execFileSync(
+      'git',
+      ['merge-base', '--is-ancestor', baseDeployedSha, targetSha],
+      { stdio: 'ignore' },
+    );
+    const raw = git([
+      'rev-list',
+      '--first-parent',
+      '--reverse',
+      `${baseDeployedSha}..${targetSha}`,
+    ]);
+    shas = raw ? raw.split(/\r?\n/).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+
+  /** @type {Map<number, { number: number, title: string, authorLogin: string }>} */
+  const prMap = new Map();
+  for (const sha of shas) {
+    try {
+      const pulls = collectPages((page) =>
+        gh([
+          'api',
+          `repos/{owner}/{repo}/commits/${sha}/pulls?per_page=100&page=${page}`,
+        ]),
+      );
+      for (const pr of pulls) {
+        if (pr?.base?.ref !== 'main' || !pr.merged_at) continue;
+        prMap.set(pr.number, {
+          number: pr.number,
+          title: pr.title ?? '',
+          authorLogin: pr.user?.login ?? 'unknown',
+        });
+      }
+    } catch {
+      // 個別 PR 照会失敗は通知全体を抑止しない。
+    }
+  }
+  return [...prMap.values()].sort((a, b) => a.number - b.number);
+}
+
+async function fetchLiveRunningSha(siteUrl) {
+  if (!siteUrl) return null;
+  try {
+    const response = await fetch(
+      `${siteUrl.replace(/\/$/, '')}/build-info.json`,
+      { headers: { 'cache-control': 'no-cache' } },
+    );
+    if (!response.ok) return null;
+    const data = await response.json();
+    return typeof data?.sha === 'string' ? data.sha : null;
+  } catch {
+    return null;
+  }
+}
+
+async function main(argv) {
+  const dryRun = argv.includes('--dry-run');
+  const siteUrl = (process.env.SITE_URL ?? '').trim() || undefined;
+  const botLogin =
+    (process.env.POST_DEPLOY_BOT_LOGIN ?? '').trim() || POST_DEPLOY_BOT_LOGIN;
+
+  const { owner, name } = resolveRepositoryNameWithOwner();
+  const allowedTrackingAuthors = resolveAllowedTrackingAuthors(botLogin, owner);
+
+  const githubDeployments = fetchProductionReleaseDeployments(owner, name);
+  const targets = collectActualDeploymentTargets({ githubDeployments });
+
+  console.log(`実配信対象イベント: ${targets.length} 件`);
+  if (targets.length === 0) {
+    console.log('投稿すべき配信後確認リマインドはありません');
+    return;
+  }
+
+  const allLabelIssues = collectPages((page) =>
+    gh([
+      'api',
+      `repos/{owner}/{repo}/issues?state=all&labels=${POST_DEPLOY_LABEL}&per_page=100&page=${page}`,
+    ]),
+  );
+  const allTrackingIssues = findTrackingIssueCandidates(
+    allLabelIssues,
+    allowedTrackingAuthors,
+  );
+  const openTrackingIssues = allTrackingIssues.filter(
+    (issue) => issue.state === 'open',
+  );
+
+  /** @type {Array<{ body: string | null, user: { login: string } | null }>} */
+  const allTrackingIssueComments = [];
+  if (openTrackingIssues.length <= 1) {
+    for (const issue of allTrackingIssues) {
+      const comments = collectPages((page) =>
+        gh([
+          'api',
+          `repos/{owner}/{repo}/issues/${issue.number}/comments?per_page=100&page=${page}`,
+        ]),
+      );
+      allTrackingIssueComments.push(...comments);
+    }
+  }
+
+  const alreadyNotified = collectAlreadyNotifiedKeys(
+    allTrackingIssueComments,
+    botLogin,
+  );
+  const unnotifiedTargets = targets.filter(
+    (target) =>
+      !alreadyNotified.has(`${target.deployEventId}:${target.targetSha}`),
+  );
+
+  /** @type {Record<string, Array<{ number: number, title: string, authorLogin: string }>>} */
+  const includedPrsByEventId = {};
+  for (const target of unnotifiedTargets) {
+    if (target.deployMode === 'rollback') continue;
+    includedPrsByEventId[target.deployEventId] = collectIncludedPrs(
+      target.baseDeployedSha,
+      target.targetSha,
+    );
+  }
+
+  const liveRunningSha =
+    unnotifiedTargets.length > 0 ? await fetchLiveRunningSha(siteUrl) : null;
+
+  const actions = planPostDeployReminders({
+    targets,
+    trackingIssueCandidates: openTrackingIssues,
+    allTrackingIssueComments,
+    includedPrsByEventId,
+    liveRunningSha,
+    siteUrl,
+    botLogin,
+  });
+
+  if (actions.length === 0) {
+    console.log('未投稿の配信後確認リマインドはありません');
+    return;
+  }
+
+  /** @type {string[]} */
+  const failures = [];
+  for (const action of actions) {
+    if (action.kind === 'fail') {
+      throw new Error(action.message);
+    }
+    if (action.kind === 'create-tracking-issue') {
+      console.log(
+        `create-tracking-issue: ${action.title} (notifications=${action.notifications.length})`,
+      );
+      if (dryRun) continue;
+      let created;
+      try {
+        created = send('POST', 'repos/{owner}/{repo}/issues', {
+          title: action.title,
+          body: action.body,
+          labels: [POST_DEPLOY_LABEL],
+        });
+      } catch (error) {
+        failures.push(`追跡 Issue 作成失敗: ${formatError(error)}`);
+        continue;
+      }
+      for (const item of action.notifications) {
+        try {
+          send(
+            'POST',
+            `repos/{owner}/{repo}/issues/${created.number}/comments`,
+            {
+              body: item.body,
+            },
+          );
+        } catch (error) {
+          failures.push(
+            `追跡 Issue #${created.number} (${item.deployEventId}) 投稿失敗: ${formatError(error)}`,
+          );
+        }
+      }
+      continue;
+    }
+
+    console.log(
+      `comment-tracking-issue #${action.issueNumber} (${action.deployEventId} / ${action.targetSha.slice(0, 7)})`,
+    );
+    if (dryRun) continue;
+    try {
+      send(
+        'POST',
+        `repos/{owner}/{repo}/issues/${action.issueNumber}/comments`,
+        { body: action.body },
+      );
+    } catch (error) {
+      failures.push(
+        `追跡 Issue #${action.issueNumber} (${action.deployEventId}) 投稿失敗: ${formatError(error)}`,
+      );
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(
+      `一部の配信後確認リマインド投稿に失敗しました（${failures.length} 件）。再実行で未投稿分のみ補完します:\n${failures.join('\n')}`,
+    );
+  }
+}
+
+main(process.argv.slice(2)).catch((error) => {
+  console.error(formatError(error));
+  process.exit(1);
+});

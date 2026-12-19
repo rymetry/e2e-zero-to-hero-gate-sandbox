@@ -1,0 +1,158 @@
+name: Sandbox V3 Integration
+on:
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        type: choice
+        required: true
+        options:
+          - verify-auto
+          - stop-sibling-test
+          - pr-guide-test
+      pr_number:
+        type: string
+        default: ""
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  checks: read
+  actions: read
+  deployments: read
+jobs:
+  verify-auto:
+    if: inputs.test_mode == 'verify-auto'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Run real deploy-production verify-and-build
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DEPLOY_MODE: auto
+          GIT_CWD: .
+          RELEASE_HOLD_ISSUE_NUMBER: "1"
+          RELEASE_OWNERS: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          node scripts/deploy-production.mjs verify-and-build
+      - name: Print gate outputs and summary
+        env:
+          SHOULD_DEPLOY: ${{ steps.gate.outputs.should_deploy }}
+          TARGET_SHA: ${{ steps.gate.outputs.target_sha }}
+          PR_NUMBER: ${{ steps.gate.outputs.pr_number }}
+          CANDIDATE_KIND: ${{ steps.gate.outputs.candidate_kind }}
+          SKIP_REASON: ${{ steps.gate.outputs.skip_reason }}
+        run: |
+          echo "RESULT should_deploy=${SHOULD_DEPLOY} target_sha=${TARGET_SHA} pr_number=${PR_NUMBER} kind=${CANDIDATE_KIND} skip_reason=${SKIP_REASON}"
+          cat "$GITHUB_STEP_SUMMARY" || true
+
+  sibling-job:
+    if: inputs.test_mode == 'stop-sibling-test'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stay in_progress briefly so deploy job checks same-run sibling non-exclusion
+        run: |
+          echo "SIBLING_START at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          sleep 20
+          echo "SIBLING_END at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  deploy:
+    if: inputs.test_mode == 'stop-sibling-test'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: production-deploy
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Verify exact (runId, jobId) exclusion while same-run sibling is active vs finished
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SELF_RUN_ID: ${{ github.run_id }}
+        run: |
+          node --input-type=module - <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { evaluateHoldIssue, evaluateStopConfirmation } from './scripts/lib/deploy-gate.mjs';
+
+          const repo = process.env.GH_REPO;
+          const [owner, name] = repo.split('/');
+          const selfRunId = Number(process.env.SELF_RUN_ID);
+          const ghJson = (args) => JSON.parse(execFileSync('gh', args, { encoding: 'utf8' }));
+
+          function pollOnce(label) {
+            const issue = ghJson(['api', `repos/${repo}/issues/1`]);
+            const holdState = evaluateHoldIssue(
+              { repo, number: issue.number, isPullRequest: Boolean(issue.pull_request), author: issue.user?.login, state: issue.state },
+              { expectedRepo: repo, expectedIssueNumber: 1, owners: [owner] },
+            );
+            const jobsResp = ghJson(['api', `repos/${repo}/actions/runs/${selfRunId}/jobs?per_page=100`]);
+            const jobs = jobsResp.jobs.map((j) => ({
+              workflowPath: '.github/workflows/deploy-production-manual.yml',
+              runId: selfRunId,
+              jobId: j.id,
+              jobName: j.name,
+              status: j.status,
+            }));
+            const selfJob = jobs.find((j) => j.jobName === 'deploy' && j.status === 'in_progress');
+            const stop = evaluateStopConfirmation({
+              holdState,
+              deployments: [],
+              activeDeployJobs: jobs,
+              excludeSelf: selfJob ? { runId: selfRunId, jobId: selfJob.jobId } : null,
+            });
+            console.log(`${label} selfJobId=${selfJob?.jobId} status=${stop.status} otherJobs=${JSON.stringify(stop.otherActiveJobs.map((j) => ({ jobId: j.jobId, jobName: j.jobName })))}`);
+            return stop;
+          }
+
+          const phaseA = pollOnce('PHASE_A_WITH_SIBLING');
+          if (phaseA.status !== 'STOP_PENDING_IN_FLIGHT') {
+            throw new Error(`Expected STOP_PENDING_IN_FLIGHT while same-run sibling active, got ${phaseA.status}`);
+          }
+          await new Promise((r) => setTimeout(r, 25000));
+          const phaseB = pollOnce('PHASE_B_AFTER_SIBLING');
+          if (phaseB.status !== 'STOP_CONFIRMED') {
+            throw new Error(`Expected STOP_CONFIRMED after sibling finished, got ${phaseB.status}`);
+          }
+          NODE
+
+  pr-guide:
+    if: inputs.test_mode == 'pr-guide-test'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Run real pr-verification-check.mjs against sandbox PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          RELEASE_HOLD_ISSUE_NUMBER: "1"
+          RELEASE_OWNERS: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          node scripts/pr-verification-check.mjs --pr "$PR_NUMBER"
