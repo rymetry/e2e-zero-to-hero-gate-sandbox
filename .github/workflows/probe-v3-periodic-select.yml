@@ -32,6 +32,16 @@ jobs:
             return JSON.parse(execFileSync('gh', args, { encoding: 'utf8' }));
           }
 
+          function extractDecisionSignature(body) {
+            if (typeof body !== 'string') return null;
+            const fields = {};
+            for (const line of body.split('\n')) {
+              const m = line.match(/^\|\s*(前回配信 SHA|base SHA|head SHA|保留解除基準|確認結果・証跡リンク|未検証の必須項目と理由|公開前判定)\s*\|\s*(.*?)\s*\|$/);
+              if (m) fields[m[1]] = m[2].trim();
+            }
+            return JSON.stringify(fields);
+          }
+
           const stateData = ghJson([
             'api', 'graphql',
             '-f', `owner=${owner}`,
@@ -89,7 +99,7 @@ jobs:
           const lastDeployedSha = lastDeployed?.commit?.oid ?? null;
           const mainHead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-          console.log(JSON.stringify({ holdOpen, holdEventId: closedEv?.id ?? null, holdReleasedAt: closedEv?.createdAt ?? null, lastDeployedSha, mainHead }));
+          console.log('STATE=' + JSON.stringify({ holdOpen, holdEventId: closedEv?.id ?? null, holdReleasedAt: closedEv?.createdAt ?? null, lastDeployedSha, mainHead }));
           if (holdOpen || !lastDeployedSha || lastDeployedSha === mainHead) {
             console.log('SELECTED_CANDIDATE=null');
             process.exit(0);
@@ -101,6 +111,7 @@ jobs:
             .filter(Boolean);
           console.log('CANDIDATE_COMMITS_NEWEST_FIRST=' + JSON.stringify(commits));
 
+          const evaluated = [];
           let selected = null;
           for (const sha of commits) {
             const prs = ghJson(['api', `repos/${repo}/commits/${sha}/pulls`]);
@@ -136,17 +147,27 @@ jobs:
 
             const mergedMs = Date.parse(prGql.mergedAt);
             const createdMs = Date.parse(prGql.createdAt);
-            const edits = prGql.userContentEdits.nodes;
-            const hasDecision = /\|\s*公開前判定\s*\|\s*公開可能\s*\|/.test(prGql.body);
-            const hasLastDep = prGql.body.includes(lastDeployedSha);
-            const editsValid = edits.every((e) => e.editor?.login === owner && e.deletedAt === null && Date.parse(e.createdAt) < mergedMs);
-            // Effective decision time: latest edit whose diff touches 公開前判定/前回配信 SHA/差分検証メモ, else createdAt
+            const editsNewestFirst = prGql.userContentEdits.nodes;
+            const editsChronological = [...editsNewestFirst].reverse();
+            const editsValid =
+              prGql.userContentEdits.totalCount <= editsNewestFirst.length &&
+              editsNewestFirst.every((e) => e.editor?.login === owner && e.deletedAt === null && Date.parse(e.createdAt) < mergedMs && typeof e.diff === 'string');
+
+            // GitHub UserContentEdit.diff contains full body snapshots (oldest = initial body at createdAt)
             let effectiveMs = createdMs;
-            for (const e of [...edits].reverse()) {
-              if (e.diff && /^\+.*(公開前判定|前回配信 SHA|base SHA|head SHA)/m.test(e.diff)) {
-                effectiveMs = Date.parse(e.createdAt);
+            if (editsChronological.length > 0) {
+              let prevSig = extractDecisionSignature(editsChronological[0].diff);
+              for (let i = 1; i < editsChronological.length; i++) {
+                const currSig = extractDecisionSignature(editsChronological[i].diff);
+                if (currSig !== prevSig) {
+                  effectiveMs = Date.parse(editsChronological[i].createdAt);
+                  prevSig = currSig;
+                }
               }
             }
+
+            const hasDecision = /\|\s*公開前判定\s*\|\s*公開可能\s*\|/.test(prGql.body);
+            const hasLastDep = prGql.body.includes(lastDeployedSha);
             const eligible =
               prGql.author?.login === owner &&
               editsValid &&
@@ -155,19 +176,23 @@ jobs:
               createdMs < mergedMs &&
               mergedMs > holdReleasedAt &&
               effectiveMs > holdReleasedAt;
-            console.log(JSON.stringify({
+
+            const row = {
               commit: sha,
               pr: prGql.number,
               hasDecision,
               hasLastDep,
               editsValid,
-              effectiveAt: new Date(effectiveMs).toISOString(),
+              lastEditedAt: prGql.lastEditedAt,
+              effectiveDecisionAt: new Date(effectiveMs).toISOString(),
+              holdReleasedAt: closedEv.createdAt,
               eligible,
-            }));
-            if (eligible) {
+            };
+            evaluated.push(row);
+            if (!selected && eligible) {
               selected = { commit: sha, pr: prGql.number };
-              break;
             }
           }
+          console.log('EVALUATED=' + JSON.stringify(evaluated));
           console.log('SELECTED_CANDIDATE=' + JSON.stringify(selected));
           NODE
