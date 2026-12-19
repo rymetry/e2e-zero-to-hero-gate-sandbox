@@ -70,14 +70,7 @@ jobs:
               }
             }'
           elif [ "$MODE" = "seed-baseline" ]; then
-            DEP_ID=$(gh api -X POST "repos/${REPO}/deployments" \
-              -f ref="$TARGET_SHA" \
-              -f environment="production-release" \
-              -F auto_merge=false \
-              -F production_environment=true \
-              -f 'required_contexts=[]' \
-              -f "payload={\"schema\":\"deploy-record-v2\",\"deployMode\":\"baseline\",\"notifyPostDeploy\":false,\"targetSha\":\"${TARGET_SHA}\",\"deployRequestId\":\"baseline-${TARGET_SHA:0:7}\"}" \
-              --jq '.id')
+            DEP_ID=$(jq -n --arg ref "$TARGET_SHA" --arg req "baseline-${TARGET_SHA:0:7}" '{ref:$ref,environment:"production-release",auto_merge:false,production_environment:true,required_contexts:[],payload:{schema:"deploy-record-v2",deployMode:"baseline",notifyPostDeploy:false,targetSha:$ref,deployRequestId:$req}}' | gh api -X POST "repos/${REPO}/deployments" --input - --jq '.id')
             gh api -X POST "repos/${REPO}/deployments/${DEP_ID}/statuses" \
               -f state="success" \
               -F auto_inactive=false \
@@ -85,14 +78,7 @@ jobs:
             echo "SEEDED_BASELINE_DEPLOYMENT_ID=${DEP_ID} TARGET_SHA=${TARGET_SHA}"
           elif [ "$MODE" = "pre-deploy-dekker-abort" ]; then
             HOLD_STATE=$(gh api "repos/${REPO}/issues/${HOLD_ISSUE}" --jq '.state')
-            DEP_ID=$(gh api -X POST "repos/${REPO}/deployments" \
-              -f ref="$TARGET_SHA" \
-              -f environment="production-release" \
-              -F auto_merge=false \
-              -F production_environment=true \
-              -f 'required_contexts=[]' \
-              -f "payload={\"schema\":\"deploy-record-v2\",\"deployMode\":\"forward\",\"notifyPostDeploy\":true,\"targetSha\":\"${TARGET_SHA}\",\"deployRequestId\":\"fwd-${SELF_RUN_ID}-1-${TARGET_SHA:0:12}\"}" \
-              --jq '.id')
+            DEP_ID=$(jq -n --arg ref "$TARGET_SHA" --arg req "fwd-${SELF_RUN_ID}-1-${TARGET_SHA:0:12}" '{ref:$ref,environment:"production-release",auto_merge:false,production_environment:true,required_contexts:[],payload:{schema:"deploy-record-v2",deployMode:"forward",notifyPostDeploy:true,targetSha:$ref,deployRequestId:$req}}' | gh api -X POST "repos/${REPO}/deployments" --input - --jq '.id')
             gh api -X POST "repos/${REPO}/deployments/${DEP_ID}/statuses" \
               -f state="in_progress" \
               -F auto_inactive=false \
