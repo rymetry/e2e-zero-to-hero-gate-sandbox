@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  deriveLiveDeploymentState,
+  evaluateHoldIssue,
+  evaluateNormalPrRelease,
+} from './deploy-gate.mjs';
+import {
   analyzeImpact,
   type ChapterOrderEntry,
   COMMENT_BODY_LIMIT,
@@ -20,11 +25,14 @@ import {
   matchSha,
   type PullRequestComment,
   type PullRequestMeta,
+  parseDeployRecordPayload,
+  parseDeployStatusDescription,
   parseVerificationRecord,
   planVerificationGuide,
   type ReleaseContext,
   renderVerificationGuide,
   selectLatestProductionDeployment,
+  selectLatestProductionDeploymentWithStatus,
 } from './pr-verification.mjs';
 
 const BASE_A = '3d0513c000000000000000000000000000000001';
@@ -3303,13 +3311,13 @@ v3 の更新です。${extraBody ? `\n\n${extraBody}` : ''}
 | 項目 | 内容 |
 | --- | --- |
 | 前回配信 SHA | ${lastDeployedSha} |
-| 比較元 SHA（base） | ${baseSha} |
-| 対象 SHA（head） | ${headSha} |
+| base SHA | ${baseSha} |
+| head SHA | ${headSha} |
 | 保留解除基準 | ${holdEventId} |
-| 公開前判定 | ${decision} |
 | 影響範囲と選定理由 | ${impact} |
 | 確認結果・証跡リンク | ${result} |
 | 未検証の必須項目と理由 | ${unverified} |
+| 公開前判定 | ${decision} |
 `;
 }
 
@@ -3440,6 +3448,248 @@ describe('v3 PR-body canonical release fields, 不合格 rejection, and Viewpoin
       holdEventId: null,
       preReleaseDecision: null,
     });
+
+    // Placeholders, none/empty values, and unrecognized decision values resolve to null
+    for (const [holdEventId, decision] of [
+      ['<CE_kwDOExample1>', '<公開可能>'],
+      ['なし', 'なし'],
+      ['', ''],
+      ['公開保留中', '確認待ち'],
+    ]) {
+      const parsed = parseVerificationRecord({
+        kind: 'pr-body',
+        id: 0,
+        authorLogin: 'rymetry',
+        body: makeV3PrBody({ holdEventId, decision }),
+      });
+      expect(parsed, `${holdEventId}/${decision}`).toHaveLength(1);
+      expect(parsed[0].holdEventId, holdEventId).toBeNull();
+      expect(parsed[0].preReleaseDecision, decision).toBeNull();
+    }
+
+    // Labeled SHA aliases (前回実配信, 基準), 3-part slash fallback, key variations, and bullet unverified stripping
+    const labeledAliases = parseVerificationRecord({
+      kind: 'pr-body',
+      id: 0,
+      authorLogin: 'rymetry',
+      body: `### 差分検証メモ
+
+| 項目 | 内容 |
+| --- | --- |
+| 前回実配信・比較元 | 前回実配信: \`${DEPLOYED_A}\` / base: \`${BASE_A}\` |
+| 対象 SHA（head） | \`${HEAD_1}\` |
+| 備考 | abcdef1 |
+| 影響範囲と選定理由 | \`docs/release-checklist.md\` |
+| 確認結果・証跡リンク | 未検証 |
+| 未検証の必須項目と理由 | -   X-11: 実機未実施<br>*  X-12 - 確認待ち |
+`,
+    });
+    expect(labeledAliases).toHaveLength(1);
+    expect(labeledAliases[0]).toMatchObject({
+      lastDeployedSha: DEPLOYED_A,
+      baseSha: BASE_A,
+      headSha: HEAD_1,
+      mergeCandidateSha: null,
+      verifiedResultCount: 0,
+      hasConcreteEvidence: false,
+      hasUnverifiedItems: true,
+      unverifiedItems: ['X-11: 実機未実施', 'X-12 - 確認待ち'],
+    });
+
+    const basisLabel = parseVerificationRecord({
+      kind: 'pr-body',
+      id: 0,
+      authorLogin: 'rymetry',
+      body: makePrTemplateBody({
+        shaCell: `基準: \`${DEPLOYED_B}\` / base: \`${BASE_A}\` / head: \`${HEAD_1}\``,
+      }),
+    });
+    expect(basisLabel).toHaveLength(1);
+    expect(basisLabel[0].lastDeployedSha).toBe(DEPLOYED_B);
+
+    const prevDeployWithoutShaWord = parseVerificationRecord({
+      kind: 'pr-body',
+      id: 0,
+      authorLogin: 'rymetry',
+      body: `### 差分検証メモ
+
+| 項目 | 内容 |
+| --- | --- |
+| 前回配信 | \`${DEPLOYED_A}\` |
+| 比較元 SHA（base） | \`${BASE_A}\` |
+| 対象 SHA（head） | \`${HEAD_1}\` |
+| 影響範囲と選定理由 | \`docs/release-checklist.md\` |
+| 確認結果・証跡リンク | \`pnpm check\` 合格 |
+`,
+    });
+    expect(prevDeployWithoutShaWord).toHaveLength(1);
+    expect(prevDeployWithoutShaWord[0].lastDeployedSha).toBe(DEPLOYED_A);
+
+    const threePartNoneAndUpper = parseVerificationRecord({
+      kind: 'pr-body',
+      id: 0,
+      authorLogin: 'rymetry',
+      body: makePrTemplateBody({
+        shaCell: `\`${DEPLOYED_A.toUpperCase()}\` // \`${BASE_A}\` ・ \`${HEAD_1}\``,
+      }),
+    });
+    expect(threePartNoneAndUpper[0]).toMatchObject({
+      lastDeployedSha: DEPLOYED_A,
+      baseSha: BASE_A,
+      headSha: HEAD_1,
+    });
+
+    const threePartNoPrev = parseVerificationRecord({
+      kind: 'pr-body',
+      id: 0,
+      authorLogin: 'rymetry',
+      body: makePrTemplateBody({
+        shaCell: `なし / \`${BASE_A}\` / \`${HEAD_1}\``,
+      }),
+    });
+    expect(threePartNoPrev[0]).toMatchObject({
+      lastDeployedSha: null,
+      baseSha: BASE_A,
+      headSha: HEAD_1,
+    });
+
+    expect(
+      parseVerificationRecord({
+        kind: 'pr-body',
+        id: 0,
+        authorLogin: 'rymetry',
+        body: makePrTemplateBody({
+          shaCell: `\`${BASE_A}\` / \`${HEAD_1}\``,
+        }),
+      }),
+    ).toEqual([]);
+
+    // Matrix parser edges: missing impact section, 3-column & 2-column & bullet unverified sections,
+    // non-decision row mentioning 公開保留, missing evidence section with 証跡 ID=なし, incomplete impact rows
+    const matrixNoImpact = `### PR 差分検証記録
+
+| 項目 | 記入内容 |
+| --- | --- |
+| 比較元 SHA（base） | \`${BASE_A}\` |
+| 対象 SHA（head） | \`${HEAD_1}\` |
+
+#### 再検証対象と実施結果
+
+| 対象 | 観点・項目 ID | 検証方法 | 実施結果の要約 | 判定 | 証跡 ID |
+| --- | --- | --- | --- | --- | --- |
+| リポジトリ全体 | X-01 | 実行確認 | 合格 | 合格 | EV-1 |
+`;
+    expect(
+      parseVerificationRecord({
+        kind: 'comment',
+        id: 9902,
+        authorLogin: 'rymetry',
+        body: matrixNoImpact,
+      }),
+    ).toEqual([]);
+
+    const matrixThreeColPostDeploy = `### PR 差分検証記録
+
+| 項目 | 記入内容 |
+| --- | --- |
+| 備考 | 公開保留の可能性あり |
+| 公開前判定 | 公開可能 |
+| 比較元 SHA（base） | \`${BASE_A}\` |
+| 対象 SHA（head） | \`${HEAD_1}\` |
+
+#### 影響先と選定理由
+
+| 影響先 | 選定理由 |
+| --- | --- |
+| docs/release-checklist.md | 直接変更 |
+
+#### 再検証対象と実施結果
+
+| 対象 | 観点・項目 ID | 検証方法 | 実施結果の要約 | 判定 | 証跡 ID |
+| --- | --- | --- | --- | --- | --- |
+| リポジトリ全体 | X-01 | 実行確認 | 合格 | 合格 | EV-1 |
+
+#### 未検証の必須項目と理由
+
+| 対象 | 区分 | 理由 |
+| --- | --- | --- |
+| 配信版確認 | 公開時必須 | 確認待ち |
+`;
+    const parsedThreeCol = parseVerificationRecord({
+      kind: 'comment',
+      id: 9903,
+      authorLogin: 'rymetry',
+      body: matrixThreeColPostDeploy,
+    });
+    expect(parsedThreeCol).toHaveLength(1);
+    expect(parsedThreeCol[0]).toMatchObject({
+      preReleaseDecision: '公開可能',
+      hasUnverifiedItems: false,
+      unverifiedItems: [],
+    });
+
+    const matrixTwoColUnverified = matrixThreeColPostDeploy.replace(
+      `| 対象 | 区分 | 理由 |
+| --- | --- | --- |
+| 配信版確認 | 公開時必須 | 確認待ち |`,
+      `| 対象 | 理由 |
+| --- | --- |
+| X-11 | 実機未実施 |`,
+    );
+    const parsedTwoCol = parseVerificationRecord({
+      kind: 'comment',
+      id: 9904,
+      authorLogin: 'rymetry',
+      body: matrixTwoColUnverified,
+    });
+    expect(parsedTwoCol).toHaveLength(1);
+    expect(parsedTwoCol[0].unverifiedItems).toEqual(['X-11（実機未実施）']);
+
+    const matrixBulletBoilerplate = matrixThreeColPostDeploy.replace(
+      `| 対象 | 区分 | 理由 |
+| --- | --- | --- |
+| 配信版確認 | 公開時必須 | 確認待ち |`,
+      '- 観点 18（デプロイ後確認）',
+    );
+    expect(
+      parseVerificationRecord({
+        kind: 'comment',
+        id: 9905,
+        authorLogin: 'rymetry',
+        body: matrixBulletBoilerplate,
+      })[0].unverifiedItems,
+    ).toEqual([]);
+
+    const matrixNoEvidence = matrixThreeColPostDeploy.replace(
+      '| リポジトリ全体 | X-01 | 実行確認 | 合格 | 合格 | EV-1 |',
+      '| リポジトリ全体 | X-01 | 実行確認 | 合格 | 合格 | なし |',
+    );
+    expect(
+      parseVerificationRecord({
+        kind: 'comment',
+        id: 9906,
+        authorLogin: 'rymetry',
+        body: matrixNoEvidence,
+      }),
+    ).toEqual([]);
+
+    for (const badImpactRow of [
+      '| docs/release-checklist.md | なし |',
+      '| なし | 直接変更 |',
+      '| docs/release-checklist.md | <理由> |',
+    ]) {
+      expect(
+        parseVerificationRecord({
+          kind: 'comment',
+          id: 9907,
+          authorLogin: 'rymetry',
+          body: matrixThreeColPostDeploy.replace(
+            '| docs/release-checklist.md | 直接変更 |',
+            badImpactRow,
+          ),
+        }),
+      ).toEqual([]);
+    }
   });
 
   it('rejects 不合格 in ### 差分検証メモ and never counts 不合格 rows in ### PR 差分検証記録 verifiedResultCount', () => {
@@ -3515,7 +3765,7 @@ describe('v3 PR-body canonical release fields, 不合格 rejection, and Viewpoin
       '観点 18（デプロイ後に公開環境で確認）',
       'X-14（公開時必須）',
       '公開時必須のみ',
-      '公開前必須はすべて充足し、デプロイ後の確認待ちのみ',
+      '観点 18・公開時必須（公開前必須はすべて充足し、デプロイ後の確認待ちのみ）',
     ]) {
       const withPass = parseVerificationRecord({
         kind: 'pr-body',
@@ -3535,6 +3785,25 @@ describe('v3 PR-body canonical release fields, 不合格 rejection, and Viewpoin
         body: makeV3PrBody({ result: '未検証', unverified: boilerplate }),
       });
       expect(withoutPass, boilerplate).toEqual([]);
+    }
+
+    // Mixed or non-Viewpoint-18 text must remain hasUnverifiedItems: true (matching deploy-gate classifyUnverifiedItems)
+    for (const preReleaseUnverified of [
+      '公開前必須はすべて充足し、デプロイ後の確認待ちのみ',
+      '観点 18 は配信後、X-04 変異テスト未検証',
+      '観点 18 は配信後、変異テスト未実施',
+    ]) {
+      const parsed = parseVerificationRecord({
+        kind: 'pr-body',
+        id: 0,
+        authorLogin: 'rymetry',
+        body: makeV3PrBody({ unverified: preReleaseUnverified }),
+      });
+      expect(parsed, preReleaseUnverified).toHaveLength(1);
+      expect(parsed[0].hasUnverifiedItems, preReleaseUnverified).toBe(true);
+      expect(parsed[0].unverifiedItems, preReleaseUnverified).toEqual([
+        preReleaseUnverified,
+      ]);
     }
 
     // Multi-line mixed cell keeps X-11 and drops Viewpoint 18 line
@@ -3718,10 +3987,199 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
       expect(res.holdFetchError, tc.label).toBeTruthy();
     }
 
-    expect(evaluateHoldIssueState(null, ['rymetry']).holdState).toBe('未取得');
+    expect(evaluateHoldIssueState(null, ['rymetry'])).toEqual({
+      holdState: '未取得',
+      holdEventId: null,
+      holdIssueNumber: null,
+      holdFetchError: '公開保留管理 Issue を取得できませんでした',
+    });
     expect(
-      evaluateHoldIssueState({ number: 80, state: 'OPEN' }, []).holdState,
-    ).toBe('未取得');
+      evaluateHoldIssueState({ number: 80, state: 'OPEN' }, ['', '  ']),
+    ).toEqual({
+      holdState: '未取得',
+      holdEventId: null,
+      holdIssueNumber: 80,
+      holdFetchError: 'RELEASE_OWNERS が未設定のため検証できませんでした',
+    });
+
+    // Unknown or null state returns 未取得 with exact state string
+    expect(
+      evaluateHoldIssueState(
+        {
+          number: 80,
+          state: null,
+          author: { login: 'rymetry' },
+        },
+        ['rymetry'],
+      ),
+    ).toEqual({
+      holdState: '未取得',
+      holdEventId: null,
+      holdIssueNumber: 80,
+      holdFetchError: '公開保留管理 Issue の state が不明です（null）',
+    });
+    expect(
+      evaluateHoldIssueState(
+        {
+          number: 0,
+          state: 'DRAFT',
+          author: { login: 'rymetry' },
+        },
+        ['rymetry'],
+      ),
+    ).toEqual({
+      holdState: '未取得',
+      holdEventId: null,
+      holdIssueNumber: null,
+      holdFetchError: '公開保留管理 Issue の state が不明です（DRAFT）',
+    });
+
+    // Null author, null timelineItems, null actor fail closed as 公開保留中
+    expect(
+      evaluateHoldIssueState({ number: 1.5, state: 'CLOSED', author: null }, [
+        'rymetry',
+      ]),
+    ).toMatchObject({
+      holdState: '公開保留中',
+      holdIssueNumber: null,
+    });
+    expect(
+      evaluateHoldIssueState(
+        {
+          number: 1,
+          state: 'CLOSED',
+          stateReason: null,
+          author: { login: 'rymetry' },
+          timelineItems: null,
+        },
+        ['rymetry'],
+      ),
+    ).toMatchObject({
+      holdState: '公開保留中',
+      holdIssueNumber: 1,
+      holdFetchError: '有効な ClosedEvent が取得できないため公開保留扱いです',
+    });
+    expect(
+      evaluateHoldIssueState(
+        {
+          number: 80,
+          state: 'CLOSED',
+          stateReason: 'COMPLETED',
+          author: { login: 'rymetry' },
+          timelineItems: {
+            nodes: [{ id: HOLD_EVENT_1, actor: null, closer: null }],
+          },
+        },
+        ['rymetry'],
+      ),
+    ).toMatchObject({
+      holdState: '公開保留中',
+      holdFetchError:
+        '最新の close 操作者が RELEASE_OWNERS ではないため公開保留扱いです',
+    });
+
+    // Normalized trimmed fields, null stateReason, undefined closer, and filtered invalid trailing timeline nodes
+    expect(
+      evaluateHoldIssueState(
+        {
+          number: 1,
+          state: '  closed  ',
+          stateReason: null,
+          author: { login: '  Rymetry  ' },
+          timelineItems: {
+            nodes: [
+              {
+                id: `  ${HOLD_EVENT_1}  `,
+                actor: { login: '  rymetry  ' },
+              },
+              null,
+              { id: null, actor: { login: 'stranger' } },
+              { id: '   ', actor: { login: 'stranger' } },
+              {
+                id: 123 as unknown as string,
+                actor: { login: 'stranger' },
+              },
+            ],
+          },
+        },
+        ['', '  ', '  Rymetry  '],
+      ),
+    ).toEqual({
+      holdState: '公開可能',
+      holdEventId: HOLD_EVENT_1,
+      holdIssueNumber: 1,
+      holdFetchError: null,
+    });
+  });
+
+  it('parses deploy record payloads and status descriptions strictly', () => {
+    const payload = { schema: DEPLOY_RECORD_SCHEMA, deployEventId: 'ev-1' };
+    expect(parseDeployRecordPayload(payload)).toEqual(payload);
+    expect(parseDeployRecordPayload(JSON.stringify(payload))).toEqual(payload);
+    expect(
+      parseDeployRecordPayload(JSON.stringify(JSON.stringify(payload))),
+    ).toEqual(payload);
+    expect(
+      parseDeployRecordPayload(
+        JSON.stringify(JSON.stringify(JSON.stringify(payload))),
+      ),
+    ).toBeNull();
+    for (const bad of [
+      null,
+      undefined,
+      '',
+      '   ',
+      '{bad-json',
+      '[]',
+      '123',
+      [],
+      123,
+    ]) {
+      expect(parseDeployRecordPayload(bad)).toBeNull();
+    }
+
+    expect(
+      parseDeployStatusDescription(
+        'v1 at=2026-12-19T01:23:45.000Z ver=cf-ver-101 dep=cf-dep-202',
+      ),
+    ).toEqual({
+      cfDeployedAt: '2026-12-19T01:23:45.000Z',
+      cloudflareVersionId: 'cf-ver-101',
+      cloudflareDeploymentId: 'cf-dep-202',
+    });
+    expect(
+      parseDeployStatusDescription('at=not-a-date ver=none dep=-'),
+    ).toEqual({
+      cfDeployedAt: null,
+      cloudflareVersionId: null,
+      cloudflareDeploymentId: null,
+    });
+    expect(parseDeployStatusDescription('ver=- dep=none')).toEqual({
+      cfDeployedAt: null,
+      cloudflareVersionId: null,
+      cloudflareDeploymentId: null,
+    });
+    expect(
+      parseDeployStatusDescription(
+        'cat=2026-12-19T01:23:45.000Z over=cf-ver-9 dep=cf-dep-9',
+      ),
+    ).toEqual({
+      cfDeployedAt: null,
+      cloudflareVersionId: null,
+      cloudflareDeploymentId: 'cf-dep-9',
+    });
+    expect(parseDeployStatusDescription('indep=cf-dep-9')).toEqual({
+      cfDeployedAt: null,
+      cloudflareVersionId: null,
+      cloudflareDeploymentId: null,
+    });
+    for (const empty of [null, undefined, '', '   ', 'v1']) {
+      expect(parseDeployStatusDescription(empty)).toEqual({
+        cfDeployedAt: null,
+        cloudflareVersionId: null,
+        cloudflareDeploymentId: null,
+      });
+    }
   });
 
   it('selects latest production-release deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
@@ -3808,12 +4266,185 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ]);
     expect(baselineOnly?.sha).toBe(DEPLOYED_A);
     expect(baselineOnly?.deployMode).toBe('baseline');
+
+    // Empty / filtered deployments return null
+    expect(selectLatestProductionDeployment([])).toBeNull();
+    expect(
+      selectLatestProductionDeployment([
+        {
+          id: 10,
+          sha: DEPLOYED_A,
+          environment: 'production',
+          latestState: 'SUCCESS',
+          payload: { schema: DEPLOY_RECORD_SCHEMA },
+        },
+        {
+          id: 11,
+          sha: 'short-sha',
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'SUCCESS',
+          payload: { schema: DEPLOY_RECORD_SCHEMA },
+        },
+        {
+          id: 12,
+          sha: null as unknown as string,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'SUCCESS',
+          payload: { schema: DEPLOY_RECORD_SCHEMA },
+        },
+        {
+          id: 13,
+          sha: DEPLOYED_A,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: null,
+          payload: { schema: DEPLOY_RECORD_SCHEMA },
+        },
+      ]),
+    ).toBeNull();
+
+    // Missing or non-baseline-only cfDeployedAt fails closed (never falls back to latestStatusCreatedAt / createdAt)
+    for (const invalidDep of [
+      {
+        id: 0,
+        sha: `  ${DEPLOYED_A.toUpperCase()}  `,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        latestState: '  SUCCESS  ',
+        payload: {
+          schema: DEPLOY_RECORD_SCHEMA,
+          deployEventId: '   ',
+          deployRequestId: '  req-77  ',
+          deployMode: '   ',
+        },
+        createdAt: 'not-a-date',
+      },
+      {
+        id: 10,
+        sha: DEPLOYED_A,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        latestState: 'SUCCESS',
+        latestStatusCreatedAt: '2026-12-19T05:00:00Z',
+        createdAt: '2026-12-19T05:00:00Z',
+        payload: {
+          schema: DEPLOY_RECORD_SCHEMA,
+          deployMode: 'forward',
+          cfDeployedAt: '2026-12-19T05:00:00Z',
+        },
+      },
+    ]) {
+      expect(selectLatestProductionDeployment([invalidDep])).toBeNull();
+      const statusRes = selectLatestProductionDeploymentWithStatus([
+        invalidDep,
+      ]);
+      expect(statusRes.ok).toBe(false);
+      expect(statusRes.latest).toBeNull();
+      expect(statusRes.error).toContain('cfDeployedAt');
+    }
+
+    // Fallbacks for deployMode, deployRequestId, gh-deployment-id, non-integer id, and tie-break by githubDeploymentId
+    expect(
+      selectLatestProductionDeployment([
+        {
+          id: 0,
+          sha: `  ${DEPLOYED_A.toUpperCase()}  `,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: '  SUCCESS  ',
+          latestDescription: 'v1 at=2026-12-19T04:00:00Z ver=v0 dep=d0',
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployEventId: '   ',
+            deployRequestId: '  req-77  ',
+            deployMode: '   ',
+          },
+          createdAt: 'not-a-date',
+        },
+      ]),
+    ).toEqual({
+      sha: DEPLOYED_A,
+      deployedAt: '2026-12-19T04:00:00Z',
+      deployMode: 'forward',
+      deployEventId: 'req-77',
+      githubDeploymentId: null,
+    });
+
+    expect(
+      selectLatestProductionDeployment([
+        {
+          id: 10,
+          sha: DEPLOYED_A,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'SUCCESS',
+          latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v10 dep=d10',
+          latestStatusCreatedAt: '2026-12-19T09:00:00Z',
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployEventId: '   ',
+            deployRequestId: '   ',
+            deployMode: '  early-deploy  ',
+          },
+        },
+        {
+          id: 25,
+          sha: DEPLOYED_B,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'SUCCESS',
+          latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v25 dep=d25',
+          latestStatusCreatedAt: '2026-12-19T05:00:00Z',
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployEventId: '',
+            deployRequestId: null,
+          },
+        },
+        {
+          id: 0,
+          sha: HEAD_1,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'SUCCESS',
+          latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v0 dep=d0',
+          latestStatusCreatedAt: '2026-12-19T05:00:00Z',
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployEventId: '  ev-zero  ',
+          },
+        },
+      ]),
+    ).toEqual({
+      sha: DEPLOYED_B,
+      deployedAt: '2026-12-19T05:00:00Z',
+      deployMode: 'forward',
+      deployEventId: 'gh-deployment-25',
+      githubDeploymentId: 25,
+    });
+
+    // Non-integer id resolves to githubDeploymentId: null
+    expect(
+      selectLatestProductionDeployment([
+        {
+          id: 1.5,
+          sha: DEPLOYED_A,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'SUCCESS',
+          latestDescription: 'v1 at=2026-12-19T06:00:00Z ver=vf dep=df',
+          createdAt: '2026-12-19T09:00:00Z',
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployEventId: '  ev-float  ',
+          },
+        },
+      ]),
+    ).toEqual({
+      sha: DEPLOYED_A,
+      deployedAt: '2026-12-19T06:00:00Z',
+      deployMode: 'forward',
+      deployEventId: 'ev-float',
+      githubDeploymentId: null,
+    });
   });
 
-  it('detects closing keywords for Hold Issue while ignoring comments, fenced code, and longer issue numbers', () => {
+  it('detects closing keywords for Hold Issue while ignoring comments, fenced code, longer issue numbers, duplicates, and invalid bounds', () => {
     expect(
       detectHoldIssueClosingKeywords(
-        'Fixes #80\nResolves: rymetry/e2e-zero-to-hero#80\nclosed https://github.com/rymetry/e2e-zero-to-hero/issues/80',
+        'Fixes #80\nfixes #80\nResolves: rymetry/e2e-zero-to-hero#80\nclosed https://github.com/rymetry/e2e-zero-to-hero/issues/80',
         80,
       ),
     ).toEqual([
@@ -3821,6 +4452,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
       'Resolves: rymetry/e2e-zero-to-hero#80',
       'closed https://github.com/rymetry/e2e-zero-to-hero/issues/80',
     ]);
+    expect(detectHoldIssueClosingKeywords('Fixes #1', 1)).toEqual(['Fixes #1']);
 
     expect(
       detectHoldIssueClosingKeywords(
@@ -3828,7 +4460,17 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
         80,
       ),
     ).toEqual([]);
-    expect(detectHoldIssueClosingKeywords('Closes #80', null)).toEqual([]);
+    for (const [body, num] of [
+      ['Closes #80', null],
+      ['Closes #0', 0],
+      ['Closes #-1', -1],
+      ['Closes #1', 1.5],
+      [null, 80],
+      [undefined, 80],
+      ['   ', 80],
+    ] as const) {
+      expect(detectHoldIssueClosingKeywords(body, num)).toEqual([]);
+    }
   });
 
   it('detects standalone owner comments with 公開保留/取消 only when PR body decision is 公開可能 and ignores structured record comments', () => {
@@ -3891,11 +4533,149 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
 
     expect(
       extractPrBodyReleaseFields(makeV3PrBody({ result: '<未記入>' })),
-    ).toMatchObject({
+    ).toEqual({
       preReleaseDecision: '公開可能',
       lastDeployedSha: DEPLOYED_A,
+      baseSha: BASE_A,
+      headSha: HEAD_1,
       holdEventId: HOLD_EVENT_1,
     });
+
+    // Empty, non-string, and matrix-only bodies return all-null fields
+    const emptyReleaseFields: ReturnType<typeof extractPrBodyReleaseFields> = {
+      lastDeployedSha: null,
+      baseSha: null,
+      headSha: null,
+      holdEventId: null,
+      preReleaseDecision: null,
+    };
+    for (const body of [
+      null,
+      undefined,
+      '   ',
+      'plain PR description',
+      makeMatrixRecord(),
+    ]) {
+      expect(extractPrBodyReleaseFields(body)).toEqual(emptyReleaseFields);
+    }
+
+    // Single-field extraction for each of the 5 release fields + preserving filled block before trailing empty template
+    const singleFieldCases: Array<
+      [string, Partial<typeof emptyReleaseFields>]
+    > = [
+      [
+        `### 差分検証メモ\n\n| 項目 | 内容 |\n| --- | --- |\n| 前回配信 SHA | \`${DEPLOYED_A}\` |\n`,
+        { lastDeployedSha: DEPLOYED_A },
+      ],
+      [
+        `### 差分検証メモ\n\n| 項目 | 内容 |\n| --- | --- |\n| 比較元 SHA（base） | \`${BASE_A}\` |\n`,
+        { baseSha: BASE_A },
+      ],
+      [
+        `### 差分検証メモ\n\n| 項目 | 内容 |\n| --- | --- |\n| 対象 SHA（head） | \`${HEAD_1}\` |\n`,
+        { headSha: HEAD_1 },
+      ],
+      [
+        `### 差分検証メモ\n\n| 項目 | 内容 |\n| --- | --- |\n| 保留解除基準 | \`${HOLD_EVENT_1}\` |\n`,
+        { holdEventId: HOLD_EVENT_1 },
+      ],
+      [
+        '### 差分検証メモ\n\n| 項目 | 内容 |\n| --- | --- |\n| 備考 | 公開保留の検討 |\n| 公開前判定 | 公開可能 |\n',
+        { preReleaseDecision: '公開可能' },
+      ],
+    ];
+    for (const [snippet, expected] of singleFieldCases) {
+      expect(
+        extractPrBodyReleaseFields(`${snippet}\n\n${EMPTY_PR_TEMPLATE}`),
+      ).toEqual({
+        ...emptyReleaseFields,
+        ...expected,
+      });
+    }
+
+    // findStandaloneOwnerHoldComments: fallback to OWNER association when releaseOwners omitted,
+    // bot masquerading as owner excluded, null body/user, fenced/commented text, and ordinary owner comments ignored
+    expect(
+      findStandaloneOwnerHoldComments({
+        comments: [
+          makeComment({
+            id: 810,
+            user: { login: '  Rymetry  ', type: 'User' },
+            authorAssociation: 'OWNER',
+            body: 'やはり公開保留にします',
+          }),
+          makeComment({
+            id: 811,
+            user: null,
+            authorAssociation: undefined,
+            author_association: 'OWNER',
+            body: '自動配信を取消します',
+          }),
+          makeComment({
+            id: 812,
+            user: { login: 'member-user', type: 'User' },
+            authorAssociation: 'MEMBER',
+            body: '公開保留にしてください',
+          }),
+          makeComment({
+            id: 813,
+            user: { login: 'rymetry', type: 'User' },
+            authorAssociation: 'OWNER',
+            body: null,
+          }),
+          makeComment({
+            id: 814,
+            user: { login: 'rymetry', type: 'User' },
+            authorAssociation: 'OWNER',
+            body: '   ',
+          }),
+          makeComment({
+            id: 815,
+            user: { login: 'rymetry', type: 'User' },
+            authorAssociation: 'OWNER',
+            body: 'LGTM です',
+          }),
+          makeComment({
+            id: 816,
+            user: { login: 'rymetry', type: 'User' },
+            authorAssociation: 'OWNER',
+            body: '<!-- 公開保留 -->\n```\n取消\n```',
+          }),
+          makeComment({
+            id: 817,
+            user: { login: 'rymetry', type: 'Bot' },
+            authorAssociation: 'OWNER',
+            body: '公開保留',
+          }),
+        ],
+        prBodyDecision: '公開可能',
+      }),
+    ).toEqual([
+      { id: 810, authorLogin: 'Rymetry' },
+      { id: 811, authorLogin: '' },
+    ]);
+
+    // Trimmed releaseOwners with empty entries + Bot user with owner login excluded
+    expect(
+      findStandaloneOwnerHoldComments({
+        comments: [
+          makeComment({
+            id: 820,
+            user: { login: '  Rymetry  ', type: 'User' },
+            authorAssociation: 'NONE',
+            body: '公開保留',
+          }),
+          makeComment({
+            id: 821,
+            user: { login: 'rymetry', type: 'Bot' },
+            authorAssociation: 'OWNER',
+            body: '公開保留',
+          }),
+        ],
+        prBodyDecision: '公開可能',
+        releaseOwners: ['', '  ', '  rymetry  '],
+      }),
+    ).toEqual([{ id: 820, authorLogin: 'Rymetry' }]);
   });
 });
 
@@ -4006,10 +4786,10 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     expect(guide).toContain(
       '固定の公開保留管理 Issue（#80） を reopen してください',
     );
-    // Ready-to-paste snippet pre-filled with 40-char SHAs & holdEventId
+    // Ready-to-paste snippet pre-filled with 40-char SHAs & holdEventId (canonical .github/PULL_REQUEST_TEMPLATE.md keys)
     expect(guide).toContain(`| 前回配信 SHA | \`${DEPLOYED_A}\` |`);
-    expect(guide).toContain(`| 比較元 SHA（base） | \`${BASE_A}\` |`);
-    expect(guide).toContain(`| 対象 SHA（head） | \`${HEAD_1}\` |`);
+    expect(guide).toContain(`| base SHA | \`${BASE_A}\` |`);
+    expect(guide).toContain(`| head SHA | \`${HEAD_1}\` |`);
     expect(guide).toContain(`| 保留解除基準 | \`${HOLD_EVENT_1}\` |`);
     // Forbidden dashes check
     expect(guide).not.toMatch(/\u2014|(?<=\s)\u2013(?=\s)/);
@@ -4170,6 +4950,938 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     });
     expect(holdGuide).toContain('| 前回配信 SHA | なし |');
     expect(holdGuide).toContain('| 保留解除基準 | 公開保留中 |');
+    expect(holdGuide).toContain(
+      '| 最新の保留解除基準（ClosedEvent.id） | 公開保留中（解除後に確定） |',
+    );
+    expect(holdGuide).toContain(
+      '| 前回配信 SHA（本番） | なし（初回配信前または未登録） |',
+    );
+    expect(holdGuide).toContain(
+      '| 未配信の累積範囲（前回配信..base） | 基準なし（初回配信前または未取得） |',
+    );
+    expect(holdGuide).not.toContain('自動クローズキーワード');
+    expect(holdGuide).not.toContain(
+      '単独コメントでは自動配信は取り消されません',
+    );
+    expect(holdGuide).not.toContain('未配信 PR（');
+    expect(holdGuide).not.toContain('未配信コミット（');
+    expect(holdGuide).not.toContain('未配信累積差分（前回配信 SHA から');
     expect(holdGuide).not.toMatch(/\u2014|(?<=\s)\u2013(?=\s)/);
+  });
+
+  it('covers all auto-deploy readiness branches (deployFetchError, first deploy, missing decision/evidence, failed record, format/source filtering, multi-block ordering, SHA mismatches)', () => {
+    const okPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody(),
+    });
+    const okEval = evaluateVerificationRecords({ pr: okPr, comments: [] });
+
+    // Full eligible result shape including normalized uppercase/trimmed SHAs
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: makePr({
+          baseSha: `  ${BASE_A.toUpperCase()}  `,
+          headSha: `  ${HEAD_1.toUpperCase()}  `,
+          user: { login: 'rymetry', type: 'User' },
+          body: makeV3PrBody(),
+        }),
+        evaluation: okEval,
+        releaseContext: {
+          ...readyReleaseContext,
+          lastDeployedSha: `  ${DEPLOYED_A.toUpperCase()}  `,
+        },
+      }),
+    ).toEqual({
+      eligible: true,
+      reasons: [],
+      label: '自動配信対象（マージ後に本番配信ワークフローの対象になります）',
+    });
+
+    // deployFetchError blocks with 本番配信履歴が未取得 and skips lastDeployedSha mismatch check
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: okPr,
+        evaluation: okEval,
+        releaseContext: {
+          ...readyReleaseContext,
+          lastDeployedSha: null,
+          deployFetchError: 'GitHub API 500',
+        },
+      }),
+    ).toEqual({
+      eligible: false,
+      reasons: ['本番配信履歴が未取得'],
+      label: 'マージのみ（理由: 本番配信履歴が未取得）',
+    });
+
+    // No deploy history yet: なし is eligible, specifying a SHA is blocked
+    const firstDeployPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody({ lastDeployedSha: 'なし' }),
+    });
+    const firstDeployEval = evaluateVerificationRecords({
+      pr: firstDeployPr,
+      comments: [],
+    });
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: firstDeployPr,
+        evaluation: firstDeployEval,
+        releaseContext: { ...readyReleaseContext, lastDeployedSha: null },
+      }),
+    ).toEqual({
+      eligible: true,
+      reasons: [],
+      label: '自動配信対象（マージ後に本番配信ワークフローの対象になります）',
+    });
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: okPr,
+        evaluation: okEval,
+        releaseContext: { ...readyReleaseContext, lastDeployedSha: null },
+      }).reasons,
+    ).toEqual(['本番配信履歴がない状態で前回配信 SHA が指定されている']);
+
+    // Defensive check for hasFailedResult on a pr-template record
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: okPr,
+        evaluation: {
+          ...okEval,
+          validRecords: [{ ...okEval.validRecords[0], hasFailedResult: true }],
+        },
+        releaseContext: readyReleaseContext,
+      }).reasons,
+    ).toEqual(['不合格の検証結果が含まれている']);
+
+    // Unverified-only PR body without concrete evidence AND unfilled decision -> multiple reasons joined with ' / '
+    const noEvidenceNoDecisionPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody({
+        decision: '確認待ち',
+        result: '未検証',
+        unverified: 'X-11: 実機未実施',
+      }),
+    });
+    const noEvidenceRes = evaluateAutoDeployReadiness({
+      pr: noEvidenceNoDecisionPr,
+      evaluation: evaluateVerificationRecords({
+        pr: noEvidenceNoDecisionPr,
+        comments: [],
+      }),
+      releaseContext: readyReleaseContext,
+    });
+    expect(noEvidenceRes).toEqual({
+      eligible: false,
+      reasons: [
+        '合格の確認結果・証跡が記入されていない',
+        '未検証の公開前必須項目が残っている',
+        'PR 本文の公開前判定が未記入',
+      ],
+      label:
+        'マージのみ（理由: 合格の確認結果・証跡が記入されていない / 未検証の公開前必須項目が残っている / PR 本文の公開前判定が未記入）',
+    });
+
+    // Zero valid records -> exact message without comment-only parenthetical
+    const emptyPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: '',
+    });
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: emptyPr,
+        evaluation: evaluateVerificationRecords({ pr: emptyPr, comments: [] }),
+        releaseContext: readyReleaseContext,
+      }).reasons,
+    ).toEqual(['PR 本文の ### 差分検証メモに有効な記録がない']);
+
+    // Matrix in PR body and pr-template in comment must NOT satisfy pr-body pr-template requirement
+    const matrixInBodyPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeMatrixRecord({ unverifiedSection: '該当なし' }),
+    });
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: matrixInBodyPr,
+        evaluation: evaluateVerificationRecords({
+          pr: matrixInBodyPr,
+          comments: [],
+        }),
+        releaseContext: readyReleaseContext,
+      }).reasons,
+    ).toEqual([
+      'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）',
+    ]);
+
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: emptyPr,
+        evaluation: evaluateVerificationRecords({
+          pr: emptyPr,
+          comments: [makeComment({ id: 970, body: makeV3PrBody() })],
+        }),
+        releaseContext: readyReleaseContext,
+      }).reasons,
+    ).toEqual([
+      'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）',
+    ]);
+
+    // Multiple ### 差分検証メモ sections in PR body MUST be rejected to match deploy-gate canonical memo parsing
+    const multiBlockPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: `${makeV3PrBody({ decision: '公開保留' })}\n\n${makeV3PrBody({ decision: '公開可能' })}`,
+    });
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: multiBlockPr,
+        evaluation: evaluateVerificationRecords({
+          pr: multiBlockPr,
+          comments: [],
+        }),
+        releaseContext: readyReleaseContext,
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasons: [
+        'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
+      ],
+    });
+
+    // Update-log entry alone (without updating head SHA in ### 差分検証メモ table) satisfies PR review
+    // but MUST NOT pass auto-deploy readiness (matches deploy-gate canonical memo check)
+    const updateLogPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: `${makeV3PrBody({ headSha: `\`${HEAD_2}\`` })}\n#### 更新ログ\n\n| 日時 | 段階 | 対象 SHA | 内容 |\n| --- | --- | --- | --- |\n| 2026-12-19 | 追加コミット | \`${HEAD_1}\` | 最新確認 |\n`,
+    });
+    const updateLogEval = evaluateVerificationRecords({
+      pr: updateLogPr,
+      comments: [],
+    });
+    expect(updateLogEval.status).toBe('current');
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: updateLogPr,
+        evaluation: updateLogEval,
+        releaseContext: readyReleaseContext,
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasons: [
+        'PR 本文の base SHA または head SHA が最新の 40 桁 SHA と一致しない',
+      ],
+    });
+
+    // Duplicate row, missing impact summary, missing unverified field, and external evidence URL are rejected cleanly
+    const dupRowPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: `${makeV3PrBody()}| 公開前判定 | 公開可能 |\n`,
+    });
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: dupRowPr,
+        evaluation: evaluateVerificationRecords({ pr: dupRowPr, comments: [] }),
+        releaseContext: readyReleaseContext,
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasons: ['PR 本文の ### 差分検証メモに重複した項目行がある'],
+    });
+
+    const missingImpactPr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody({ impact: '', unverified: '' }),
+    });
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: missingImpactPr,
+        evaluation: evaluateVerificationRecords({
+          pr: missingImpactPr,
+          comments: [],
+        }),
+        releaseContext: readyReleaseContext,
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasons: [
+        '影響範囲と選定理由が記入されていない',
+        '未検証の必須項目と理由が未記入',
+      ],
+    });
+
+    // Individual 40-char SHA match/length clauses (mismatched base only, mismatched head only, short base only, short head only)
+    for (const overrides of [
+      { baseSha: `\`${BASE_B}\``, headSha: `\`${HEAD_1}\`` },
+      { baseSha: `\`${BASE_A}\``, headSha: `\`${HEAD_2}\`` },
+      { baseSha: `\`${BASE_A.slice(0, 7)}\``, headSha: `\`${HEAD_1}\`` },
+      { baseSha: `\`${BASE_A}\``, headSha: `\`${HEAD_1.slice(0, 7)}\`` },
+    ]) {
+      const mismatchPr = makePr({
+        user: { login: 'rymetry', type: 'User' },
+        body: makeV3PrBody(overrides),
+      });
+      expect(
+        evaluateAutoDeployReadiness({
+          pr: mismatchPr,
+          evaluation: evaluateVerificationRecords({
+            pr: mismatchPr,
+            comments: [],
+          }),
+          releaseContext: readyReleaseContext,
+        }).reasons,
+      ).toEqual([
+        'PR 本文の base SHA または head SHA が最新の 40 桁 SHA と一致しない',
+      ]);
+    }
+
+    // Hold-active with non-null holdEventId does not emit holdEventId mismatch reason
+    expect(
+      evaluateAutoDeployReadiness({
+        pr: makePr({
+          user: { login: 'rymetry', type: 'User' },
+          body: makeV3PrBody({ holdEventId: '公開保留中' }),
+        }),
+        evaluation: evaluateVerificationRecords({
+          pr: makePr({
+            user: { login: 'rymetry', type: 'User' },
+            body: makeV3PrBody({ holdEventId: '公開保留中' }),
+          }),
+          comments: [],
+        }),
+        releaseContext: {
+          ...readyReleaseContext,
+          holdState: '公開保留中',
+          holdEventId: HOLD_EVENT_2,
+        },
+      }).reasons,
+    ).toEqual(['固定管理 Issue により公開保留中']);
+  });
+
+  it('renders releaseContext guide variants: multi-comment standalone hold without issue number, fetch errors, equal base/deployed SHA, truncated/error cumulative diff, and 10-item list limits', () => {
+    const baseImpact = analyzeImpact({
+      prFiles: [{ status: 'M', path: 'docs/release-checklist.md' }],
+      diffStatus: 'ok',
+      chapterOrder: CHAPTER_ORDER,
+    });
+
+    // 1) Multiple standalone owner hold comments (one with login, one with null user via OWNER association),
+    //    no holdIssueNumber, holdState=公開可能 with null holdEventId, lastDeployedSha === baseSha without lastDeployedAt
+    const prReady = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody({ extraBody: 'Closes #80\nFixes #80' }),
+    });
+    const evalReady = evaluateVerificationRecords({
+      pr: prReady,
+      comments: [],
+    });
+    const guideNoIssueNum = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      comments: [
+        makeComment({
+          id: 951,
+          user: { login: 'rymetry', type: 'User' },
+          authorAssociation: 'OWNER',
+          body: '公開保留にします',
+        }),
+        makeComment({
+          id: 952,
+          user: null,
+          authorAssociation: 'OWNER',
+          body: '取消します',
+        }),
+      ],
+      releaseContext: {
+        holdState: '公開可能',
+        holdIssueNumber: null,
+        holdEventId: null,
+        lastDeployedSha: BASE_A.toUpperCase(),
+        lastDeployedAt: null,
+        undeployedCommits: [],
+        undeployedPullRequests: [],
+        cumulativeDiffStatus: 'ok',
+        releaseOwners: [],
+      },
+    });
+    expect(guideNoIssueNum).toContain(
+      'オーナーによる単独コメント（コメント #951（rymetry）、コメント #952）',
+    );
+    expect(guideNoIssueNum).toContain(
+      '固定の公開保留管理 Issue を reopen してください。',
+    );
+    expect(guideNoIssueNum).toContain('| 現在の公開状態 | 公開可能 |');
+    expect(guideNoIssueNum).toContain(
+      `| 前回配信 SHA（本番） | \`${BASE_A.toUpperCase()}\` |`,
+    );
+    expect(guideNoIssueNum).toContain(
+      '| 最新の保留解除基準（ClosedEvent.id） | なし（履歴なし） |',
+    );
+    expect(guideNoIssueNum).toContain(
+      '| 未配信の累積範囲（前回配信..base） | なし（base SHA は前回配信 SHA と一致） |',
+    );
+    expect(guideNoIssueNum).toContain('| 保留解除基準 | なし |');
+
+    // 2) Multiple closing keywords joined with 、, holdFetchError + deployFetchError -> 未取得 snippet cells
+    const guideErrors = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      releaseContext: {
+        holdState: '未取得',
+        holdIssueNumber: 80,
+        holdEventId: null,
+        holdFetchError: 'GraphQL timeout',
+        lastDeployedSha: null,
+        deployFetchError: 'deployments API 503',
+      },
+    });
+    expect(guideErrors).toContain('（`Closes #80`、`Fixes #80`）');
+    expect(guideErrors).toContain(
+      '| 現在の公開状態 | 未取得（#80）（GraphQL timeout） |',
+    );
+    expect(guideErrors).toContain(
+      '| 前回配信 SHA（本番） | 未取得（deployments API 503） |',
+    );
+    expect(guideErrors).toContain(
+      '| 最新の保留解除基準（ClosedEvent.id） | 未取得 |',
+    );
+    expect(guideErrors).toContain('| 前回配信 SHA | 未取得 |');
+    expect(guideErrors).toContain('| 保留解除基準 | 未取得 |');
+
+    // 3) cumulativeDiffStatus='truncated' with message AND 'error' without message
+    const guideTruncated = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      releaseContext: {
+        ...readyReleaseContext,
+        cumulativeDiffStatus: 'truncated',
+        cumulativeDiffErrorMessage: '300件上限超過',
+        undeployedCommits: [],
+        undeployedPullRequests: [],
+      },
+    });
+    expect(guideTruncated).toContain(
+      '| 未配信の累積範囲（前回配信..base） | 確認不能（要確認: 300件上限超過） |',
+    );
+    expect(guideTruncated).toContain(
+      `未配信累積差分を完全に取得できませんでした（300件上限超過）。手元で \`git diff --name-status -M ${DEPLOYED_A}...${BASE_A}\` を確認してください。`,
+    );
+
+    const guideDiffError = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      releaseContext: {
+        ...readyReleaseContext,
+        cumulativeDiffStatus: 'error',
+        cumulativeDiffErrorMessage: null,
+        undeployedCommits: [],
+        undeployedPullRequests: [],
+      },
+    });
+    expect(guideDiffError).toContain(
+      '| 未配信の累積範囲（前回配信..base） | 確認不能（要確認） |',
+    );
+    expect(guideDiffError).toContain(
+      `未配信累積差分を完全に取得できませんでした。手元で \`git diff --name-status -M ${DEPLOYED_A}...${BASE_A}\` を確認してください。`,
+    );
+
+    // 4) Undeployed PRs & commits: exact 10 boundary (no overflow), 12 PRs + 11 commits (overflow + null authorLogin), and single-kind lists
+    const tenPrs = Array.from({ length: 10 }, (_, idx) => ({
+      number: 100 + idx,
+      title: `pr-${idx + 1}`,
+      authorLogin: idx === 0 ? null : 'rymetry',
+    }));
+    const tenCommits = Array.from({ length: 10 }, (_, idx) => ({
+      sha: `${idx.toString(16).padStart(7, '0')}${'a'.repeat(33)}`,
+      subject: `commit-${idx + 1}`,
+    }));
+    const guideExact10 = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      releaseContext: {
+        ...readyReleaseContext,
+        undeployedPullRequests: tenPrs,
+        undeployedCommits: tenCommits,
+      },
+    });
+    expect(guideExact10).toContain('未配信 PR（10 件）:');
+    expect(guideExact10).toContain('\n- #100 pr-1\n');
+    expect(guideExact10).toContain('\n- #101 pr-2 (rymetry)\n');
+    expect(guideExact10).toContain('未配信コミット（10 件）:');
+    expect(guideExact10).not.toContain('- 他 ');
+
+    const twelvePrs = [
+      ...tenPrs,
+      { number: 110, title: 'pr-11', authorLogin: 'rymetry' },
+      { number: 111, title: 'pr-12', authorLogin: 'rymetry' },
+    ];
+    const elevenCommits = [
+      ...tenCommits,
+      { sha: 'b'.repeat(40), subject: 'commit-11' },
+    ];
+    const guideOverflow = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      releaseContext: {
+        ...readyReleaseContext,
+        undeployedPullRequests: twelvePrs,
+        undeployedCommits: elevenCommits,
+      },
+    });
+    expect(guideOverflow).toContain('未配信 PR（12 件）:');
+    expect(guideOverflow).toContain('- 他 2 件');
+    expect(guideOverflow).not.toContain('#110 pr-11');
+    expect(guideOverflow).toContain('未配信コミット（11 件）:');
+    expect(guideOverflow).toContain('- 他 1 件');
+    expect(guideOverflow).not.toContain('commit-11');
+
+    // Only undeployed commits (0 PRs) and only undeployed PRs (0 commits)
+    const guideCommitsOnly = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      releaseContext: {
+        ...readyReleaseContext,
+        undeployedPullRequests: [],
+        undeployedCommits: tenCommits.slice(0, 1),
+      },
+    });
+    expect(guideCommitsOnly).not.toContain('未配信 PR（');
+    expect(guideCommitsOnly).toContain('未配信コミット（1 件）:');
+
+    const guidePrsOnly = renderVerificationGuide({
+      pr: prReady,
+      evaluation: evalReady,
+      impact: baseImpact,
+      releaseContext: {
+        ...readyReleaseContext,
+        undeployedPullRequests: tenPrs.slice(0, 1),
+        undeployedCommits: [],
+      },
+    });
+    expect(guidePrsOnly).toContain('未配信 PR（1 件）:');
+    expect(guidePrsOnly).not.toContain('未配信コミット（');
+  });
+
+  it('review regression: never falls back to GitHub registration timestamp when cfDeployedAt is invalid (Finding 10)', () => {
+    const selected = selectLatestProductionDeployment([
+      {
+        id: 101,
+        sha: 'a'.repeat(40),
+        environment: 'production-release',
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=2026-12-19T01:00:00Z ver=v1 dep=d1',
+        latestStatusCreatedAt: '2026-12-19T01:00:01Z',
+        createdAt: '2026-12-19T01:00:00Z',
+        payload: {
+          schema: 'deploy-record-v2',
+          deployMode: 'forward',
+          deployRequestId: 'req-a',
+        },
+      },
+      {
+        id: 102,
+        sha: 'b'.repeat(40),
+        environment: 'production-release',
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=not-a-timestamp ver=v2 dep=d2',
+        latestStatusCreatedAt: '2026-12-19T02:00:01Z',
+        createdAt: '2026-12-19T02:00:00Z',
+        payload: {
+          schema: 'deploy-record-v2',
+          deployMode: 'forward',
+          deployRequestId: 'req-b',
+        },
+      },
+    ]);
+    expect(selected).toBeNull();
+  });
+
+  it('review regression: consolidates duplicate bot guide comments instead of returning noop (Finding 11a)', () => {
+    const pr = makePr({
+      number: 78,
+      baseSha: 'a'.repeat(40),
+      headSha: 'b'.repeat(40),
+      user: { login: 'rymetry', type: 'User' },
+      body: '',
+    });
+    const evaluation = evaluateVerificationRecords({
+      pr,
+      comments: [],
+      prCommitShas: [pr.headSha],
+    });
+    const impact = analyzeImpact({
+      prFiles: [{ status: 'modified', path: 'README.md' }],
+      diffStatus: 'ok',
+      chapterOrder: [],
+    });
+    const firstPlan = planVerificationGuide({
+      pr,
+      evaluation,
+      impact,
+      comments: [],
+    });
+    expect(firstPlan.kind).toBe('create');
+    if (firstPlan.kind !== 'create') return;
+
+    // Duplicate comments with unchanged primary body -> consolidate (never noop)
+    const duplicatePlan = planVerificationGuide({
+      pr,
+      evaluation,
+      impact,
+      comments: [
+        {
+          id: 501,
+          body: firstPlan.body,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+        },
+        {
+          id: 502,
+          body: firstPlan.body,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+        },
+      ],
+    });
+    expect(duplicatePlan).toEqual({
+      kind: 'consolidate',
+      commentId: 501,
+      deleteCommentIds: [502],
+    });
+
+    // Duplicate comments when primary body also needs an update -> edit + deleteCommentIds
+    const duplicateEditPlan = planVerificationGuide({
+      pr,
+      evaluation,
+      impact,
+      comments: [
+        {
+          id: 501,
+          body: `${GUIDE_MARKER_PREFIX} {"version":1,"pr":78} -->\noutdated`,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+        },
+        {
+          id: 502,
+          body: firstPlan.body,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+        },
+        {
+          id: 503,
+          body: firstPlan.body,
+          user: { login: 'github-actions[bot]', type: 'Bot' },
+        },
+      ],
+    });
+    expect(duplicateEditPlan).toEqual({
+      kind: 'edit',
+      commentId: 501,
+      body: firstPlan.body,
+      deleteCommentIds: [502, 503],
+    });
+  });
+
+  it('maintains cross-module parity between evaluateAutoDeployReadiness and deploy-gate evaluateNormalPrRelease (Findings 2 & 8)', () => {
+    const repoFullName = 'rymetry/e2e-zero-to-hero';
+    const owners = ['rymetry'];
+
+    const holdStateGate = evaluateHoldIssue(
+      {
+        number: 80,
+        repo: repoFullName,
+        isPullRequest: false,
+        author: 'rymetry',
+        state: 'CLOSED',
+        stateReason: 'COMPLETED',
+        latestClosedEvent: {
+          id: HOLD_EVENT_1,
+          createdAt: '2026-12-19T01:00:00Z',
+          actor: 'rymetry',
+          closer: null,
+        },
+      },
+      { expectedRepo: repoFullName, expectedIssueNumber: 80, owners },
+    );
+    const holdStateGuide = evaluateHoldIssueState(
+      {
+        number: 80,
+        state: 'CLOSED',
+        stateReason: 'COMPLETED',
+        author: { login: 'rymetry' },
+        timelineItems: {
+          nodes: [
+            {
+              id: HOLD_EVENT_1,
+              createdAt: '2026-12-19T01:00:00Z',
+              actor: { login: 'rymetry' },
+              closer: null,
+            },
+          ],
+        },
+      },
+      owners,
+    );
+    expect(holdStateGate.kind).toBe('RELEASED');
+    expect(holdStateGuide.holdState).toBe('公開可能');
+    expect(holdStateGuide.holdEventId).toBe(holdStateGate.holdEventId);
+
+    const deploymentPayload = {
+      schema: DEPLOY_RECORD_SCHEMA,
+      deployMode: 'forward',
+      deployRequestId: 'req-live-1',
+      targetSha: DEPLOYED_A,
+    };
+    const liveStateGate = deriveLiveDeploymentState([
+      {
+        databaseId: 10,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        sha: DEPLOYED_A,
+        payload: deploymentPayload,
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=2026-12-19T00:30:00Z ver=cf-v1 dep=cf-d1',
+      },
+    ]);
+    const liveStateGuide = selectLatestProductionDeploymentWithStatus([
+      {
+        id: 10,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        sha: DEPLOYED_A,
+        payload: deploymentPayload,
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=2026-12-19T00:30:00Z ver=cf-v1 dep=cf-d1',
+      },
+    ]);
+    expect(liveStateGate.ok).toBe(true);
+    expect(liveStateGuide.ok).toBe(true);
+    expect(liveStateGuide.latest?.sha).toBe(liveStateGate.lastDeployed?.sha);
+    expect(liveStateGuide.latest?.deployedAt).toBe(
+      liveStateGate.lastDeployed?.cfDeployedAt,
+    );
+
+    // Invalid cfDeployedAt fails closed in BOTH deploy-gate and pr-verification
+    const corruptGate = deriveLiveDeploymentState([
+      {
+        databaseId: 11,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        sha: DEPLOYED_B,
+        payload: { ...deploymentPayload, targetSha: DEPLOYED_B },
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=not-a-timestamp ver=cf-v2 dep=cf-d2',
+      },
+    ]);
+    const corruptGuide = selectLatestProductionDeploymentWithStatus([
+      {
+        id: 11,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        sha: DEPLOYED_B,
+        payload: { ...deploymentPayload, targetSha: DEPLOYED_B },
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=not-a-timestamp ver=cf-v2 dep=cf-d2',
+        latestStatusCreatedAt: '2026-12-19T02:00:00Z',
+        createdAt: '2026-12-19T02:00:00Z',
+      },
+    ]);
+    expect(corruptGate.ok).toBe(false);
+    expect(corruptGuide.ok).toBe(false);
+    expect(corruptGuide.latest).toBeNull();
+
+    const evidenceContext = {
+      commentsById: new Map([
+        [
+          987654,
+          {
+            exists: true,
+            author: 'rymetry',
+            editor: null,
+            createdAt: '2026-12-19T01:30:00Z',
+            lastEditedAt: null,
+            edits: [],
+            editsTotalCount: 0,
+            body: 'pnpm check・pnpm test・pnpm build 合格',
+          },
+        ],
+      ]),
+      runsById: new Map([
+        [123456, { exists: true, status: 'completed', conclusion: 'success' }],
+      ]),
+    };
+
+    const isAncestorFn = (ancestor: string, descendant: string) => {
+      if (ancestor === MERGE_SHA && descendant === DEPLOYED_A) return false;
+      if (ancestor === DEPLOYED_A && descendant === MERGE_SHA) return true;
+      return false;
+    };
+
+    const parityReleaseContext: ReleaseContext = {
+      holdState: holdStateGuide.holdState,
+      holdIssueNumber: 80,
+      holdEventId: holdStateGuide.holdEventId,
+      lastDeployedSha: liveStateGuide.latest?.sha ?? null,
+      lastDeployedAt: liveStateGuide.latest?.deployedAt ?? null,
+      releaseOwners: owners,
+      repoFullName,
+    };
+
+    const validSameRepoBody = makeV3PrBody({
+      result:
+        'https://github.com/rymetry/e2e-zero-to-hero/actions/runs/123456 と #issuecomment-987654 合格',
+      unverified: 'なし',
+    });
+
+    const cases: Array<{
+      name: string;
+      body: string;
+      repoOverride?: string;
+      expectedAllowed: boolean;
+      expectedGateReason: string;
+      expectedReadinessReason?: string;
+    }> = [
+      {
+        name: 'valid canonical memo with unverified=なし',
+        body: validSameRepoBody,
+        expectedAllowed: true,
+        expectedGateReason: 'ELIGIBLE',
+      },
+      {
+        name: 'valid Viewpoint-18-only memo',
+        body: makeV3PrBody({
+          result:
+            'https://github.com/rymetry/e2e-zero-to-hero/actions/runs/123456 合格',
+          unverified: 'なし（公開時必須の観点 18・X-14 はデプロイ後に確認）',
+        }),
+        expectedAllowed: true,
+        expectedGateReason: 'ELIGIBLE',
+      },
+      {
+        name: 'mixed unverified: 観点 18 は配信後、X-04 変異テスト未検証',
+        body: makeV3PrBody({
+          result:
+            'https://github.com/rymetry/e2e-zero-to-hero/actions/runs/123456 合格',
+          unverified: '観点 18 は配信後、X-04 変異テスト未検証',
+        }),
+        expectedAllowed: false,
+        expectedGateReason: 'REQUIRED_ITEMS_UNVERIFIED',
+        expectedReadinessReason: '未検証の公開前必須項目が残っている',
+      },
+      {
+        name: 'external repo comment URL alongside valid same-repo run URL',
+        body: makeV3PrBody({
+          result:
+            'https://github.com/rymetry/e2e-zero-to-hero/actions/runs/123456 参考 https://github.com/other-org/other-repo/issues/1#issuecomment-999',
+          unverified: 'なし',
+        }),
+        expectedAllowed: false,
+        expectedGateReason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+        expectedReadinessReason:
+          '確認結果・証跡リンクに同一リポジトリ以外の GitHub URL が含まれている（外部参考リンクは ## 参考 等の別セクションへ記載してください）',
+      },
+      {
+        name: 'external repo Actions run URL alongside valid same-repo comment ref',
+        body: makeV3PrBody({
+          result:
+            '#issuecomment-987654 参考 https://github.com/other-org/other-repo/actions/runs/777777',
+          unverified: 'なし',
+        }),
+        expectedAllowed: false,
+        expectedGateReason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+        expectedReadinessReason:
+          '確認結果・証跡リンクに同一リポジトリ以外の GitHub URL が含まれている（外部参考リンクは ## 参考 等の別セクションへ記載してください）',
+      },
+      {
+        name: 'same-repo URL rejected when repoFullName points to a different repository',
+        body: validSameRepoBody,
+        repoOverride: 'other-org/fork-repo',
+        expectedAllowed: false,
+        expectedGateReason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+        expectedReadinessReason:
+          '確認結果・証跡リンクに同一リポジトリ以外の GitHub URL が含まれている（外部参考リンクは ## 参考 等の別セクションへ記載してください）',
+      },
+      {
+        name: 'HTML-commented memo',
+        body: `<!--\n${validSameRepoBody}\n-->`,
+        expectedAllowed: false,
+        expectedGateReason: 'MISSING_MEMO_SECTION',
+        expectedReadinessReason: 'PR 本文の ### 差分検証メモに有効な記録がない',
+      },
+      {
+        name: 'fenced-code memo',
+        body: `\`\`\`markdown\n${validSameRepoBody}\n\`\`\``,
+        expectedAllowed: false,
+        expectedGateReason: 'MISSING_MEMO_SECTION',
+        expectedReadinessReason: 'PR 本文の ### 差分検証メモに有効な記録がない',
+      },
+      {
+        name: 'multiple ### 差分検証メモ sections',
+        body: `${validSameRepoBody}\n\n${validSameRepoBody}`,
+        expectedAllowed: false,
+        expectedGateReason: 'MULTIPLE_MEMO_SECTIONS',
+        expectedReadinessReason:
+          'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
+      },
+    ];
+
+    expect(cases.length).toBeGreaterThan(0);
+
+    for (const tc of cases) {
+      const effectiveRepo = tc.repoOverride ?? repoFullName;
+      const prMeta = makePr({
+        number: 78,
+        baseSha: BASE_A,
+        headSha: HEAD_1,
+        user: { login: 'rymetry', type: 'User' },
+        body: tc.body,
+      });
+      const evaluation = evaluateVerificationRecords({
+        pr: prMeta,
+        comments: [],
+      });
+      const readiness = evaluateAutoDeployReadiness({
+        pr: prMeta,
+        evaluation,
+        releaseContext: {
+          ...parityReleaseContext,
+          repoFullName: effectiveRepo,
+        },
+      });
+      const gateResult = evaluateNormalPrRelease({
+        repoFullName: effectiveRepo,
+        pr: {
+          number: 78,
+          body: tc.body,
+          createdAt: '2026-12-19T01:20:00Z',
+          lastEditedAt: null,
+          mergedAt: '2026-12-19T02:00:00Z',
+          mergedBy: 'rymetry',
+          mergeCommitSha: MERGE_SHA,
+          firstParentSha: BASE_A,
+          baseSha: BASE_A,
+          headSha: HEAD_1,
+          mergeTreeSha: HEAD_3,
+          headTreeSha: HEAD_3,
+          author: 'rymetry',
+          editor: null,
+          edits: [],
+          editsTotalCount: 0,
+          requiredCheckPassed: true,
+        },
+        evidenceContext,
+        holdState: holdStateGate,
+        liveState: liveStateGate,
+        isAncestorFn,
+        owners,
+      });
+
+      expect(readiness.eligible, tc.name).toBe(tc.expectedAllowed);
+      expect(gateResult.ok, tc.name).toBe(tc.expectedAllowed);
+      expect(readiness.eligible, tc.name).toBe(gateResult.ok);
+      expect(gateResult.reason, tc.name).toBe(tc.expectedGateReason);
+      if (tc.expectedReadinessReason) {
+        expect(readiness.reasons, tc.name).toContain(
+          tc.expectedReadinessReason,
+        );
+      }
+    }
   });
 });

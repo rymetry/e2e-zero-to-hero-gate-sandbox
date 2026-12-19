@@ -17,7 +17,7 @@ import {
   evaluateVerificationRecords,
   extractChapterMetadata,
   planVerificationGuide,
-  selectLatestProductionDeployment,
+  selectLatestProductionDeploymentWithStatus,
 } from './lib/pr-verification.mjs';
 
 const CHAPTERS_DIR = new URL('../src/content/chapters/', import.meta.url);
@@ -107,6 +107,23 @@ function send(method, path, payload) {
   return gh(
     ['api', '--method', method, path, '--input', '-'],
     JSON.stringify(payload),
+  );
+}
+
+/** @param {number} commentId */
+function deleteComment(commentId) {
+  execFileSync(
+    'gh',
+    [
+      'api',
+      '--method',
+      'DELETE',
+      `repos/{owner}/{repo}/issues/comments/${commentId}`,
+    ],
+    {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    },
   );
 }
 
@@ -289,10 +306,13 @@ function loadRepoReleaseStateBestEffort() {
         repoInfo.owner,
         repoInfo.name,
       );
-      const latest = selectLatestProductionDeployment(deployments);
-      if (latest) {
-        lastDeployedSha = latest.sha;
-        lastDeployedAt = latest.deployedAt;
+      const latestResult =
+        selectLatestProductionDeploymentWithStatus(deployments);
+      if (!latestResult.ok) {
+        deployFetchError = latestResult.error;
+      } else if (latestResult.latest) {
+        lastDeployedSha = latestResult.latest.sha;
+        lastDeployedAt = latestResult.latest.deployedAt;
       }
     } catch (error) {
       deployFetchError = `取得失敗: ${formatError(error)}`;
@@ -308,6 +328,7 @@ function loadRepoReleaseStateBestEffort() {
     lastDeployedAt,
     deployFetchError,
     releaseOwners,
+    repoFullName: repoInfo ? `${repoInfo.owner}/${repoInfo.name}` : null,
   };
 }
 
@@ -360,6 +381,8 @@ function fetchUndeployedCumulativeBestEffort(lastDeployedSha, baseSha) {
       undeployedCumulativeFiles: [],
       undeployedCommits: [],
       undeployedPullRequests: [],
+      failedPrLookupCount: 0,
+      prLookupTruncated: false,
       cumulativeDiffStatus: /** @type {const} */ ('not-applicable'),
       cumulativeDiffErrorMessage: null,
     };
@@ -396,6 +419,9 @@ function fetchUndeployedCumulativeBestEffort(lastDeployedSha, baseSha) {
 
     /** @type {Map<number, { number: number, title: string, authorLogin: string }>} */
     const prMap = new Map();
+    const prLookupTruncated =
+      undeployedCommits.length > UNDEPLOYED_PR_LOOKUP_LIMIT;
+    let failedPrLookupCount = 0;
     for (const commit of undeployedCommits.slice(
       0,
       UNDEPLOYED_PR_LOOKUP_LIMIT,
@@ -416,8 +442,30 @@ function fetchUndeployedCumulativeBestEffort(lastDeployedSha, baseSha) {
           });
         }
       } catch {
-        // 個別コミットの PR 照会失敗は無視し、コミット一覧で補う。
+        failedPrLookupCount += 1;
       }
+    }
+
+    /** @type {string[]} */
+    const lookupWarnings = [];
+    if (prLookupTruncated) {
+      lookupWarnings.push(
+        `未配信コミットが ${undeployedCommits.length} 件あるため PR 照会を先頭 ${UNDEPLOYED_PR_LOOKUP_LIMIT} 件で打ち切りました`,
+      );
+    }
+    if (failedPrLookupCount > 0) {
+      lookupWarnings.push(
+        `未配信コミットの PR 照会が ${failedPrLookupCount} 件失敗しました`,
+      );
+    }
+    if (lookupWarnings.length > 0) {
+      if (cumulativeDiffStatus === 'ok') {
+        cumulativeDiffStatus = 'truncated';
+      }
+      const warningText = lookupWarnings.join('・');
+      cumulativeDiffErrorMessage = cumulativeDiffErrorMessage
+        ? `${cumulativeDiffErrorMessage}（${warningText}）`
+        : warningText;
     }
 
     return {
@@ -426,6 +474,8 @@ function fetchUndeployedCumulativeBestEffort(lastDeployedSha, baseSha) {
       undeployedPullRequests: [...prMap.values()].sort(
         (a, b) => a.number - b.number,
       ),
+      failedPrLookupCount,
+      prLookupTruncated,
       cumulativeDiffStatus,
       cumulativeDiffErrorMessage,
     };
@@ -434,6 +484,8 @@ function fetchUndeployedCumulativeBestEffort(lastDeployedSha, baseSha) {
       undeployedCumulativeFiles: [],
       undeployedCommits: [],
       undeployedPullRequests: [],
+      failedPrLookupCount: 0,
+      prLookupTruncated: false,
       cumulativeDiffStatus: /** @type {const} */ ('error'),
       cumulativeDiffErrorMessage: `前回配信（${lastDeployedSha.slice(0, 7)}）からの差分取得に失敗しました: ${formatError(error)}`,
     };
@@ -543,6 +595,8 @@ function processPullRequest(prNumber, metadata, dryRun, repoReleaseState) {
         undeployedCumulativeFiles: [],
         undeployedCommits: [],
         undeployedPullRequests: [],
+        failedPrLookupCount: 0,
+        prLookupTruncated: false,
         cumulativeDiffStatus: /** @type {const} */ ('not-applicable'),
         cumulativeDiffErrorMessage: null,
       };
@@ -566,6 +620,7 @@ function processPullRequest(prNumber, metadata, dryRun, repoReleaseState) {
     lastDeployedAt: repoReleaseState.lastDeployedAt,
     deployFetchError: repoReleaseState.deployFetchError,
     releaseOwners: repoReleaseState.releaseOwners,
+    repoFullName: repoReleaseState.repoFullName,
     undeployedCommits: cumulative.undeployedCommits,
     undeployedPullRequests: cumulative.undeployedPullRequests,
     cumulativeDiffStatus: cumulative.cumulativeDiffStatus,
@@ -580,7 +635,7 @@ function processPullRequest(prNumber, metadata, dryRun, repoReleaseState) {
     return;
   }
 
-  const plan = planVerificationGuide({
+  let plan = planVerificationGuide({
     pr,
     livePr: {
       baseSha: latestRawPr.base.sha,
@@ -592,6 +647,34 @@ function processPullRequest(prNumber, metadata, dryRun, repoReleaseState) {
     releaseContext,
   });
 
+  if (plan.kind === 'create' && !dryRun) {
+    // check-pr と check-all の競合による重複コメント作成を抑えるため、POST 直前にコメント一覧を再取得して計画を作り直す。
+    const freshComments = collectPages((page) =>
+      gh([
+        'api',
+        `repos/{owner}/{repo}/issues/${prNumber}/comments?per_page=100&page=${page}`,
+      ]),
+    );
+    const freshPr = gh(['api', `repos/{owner}/{repo}/pulls/${prNumber}`]);
+    if (freshPr.state !== 'open') {
+      console.log(
+        `PR #${prNumber}: 処理中に state=${freshPr.state} へ変わったため書き込みをスキップします`,
+      );
+      return;
+    }
+    plan = planVerificationGuide({
+      pr,
+      livePr: {
+        baseSha: freshPr.base.sha,
+        headSha: freshPr.head.sha,
+      },
+      comments: freshComments,
+      evaluation,
+      impact,
+      releaseContext,
+    });
+  }
+
   if (plan.kind === 'noop') {
     console.log(
       `PR #${prNumber}: 変更なし（status=${evaluation.status}, reason=${plan.reason}）`,
@@ -599,29 +682,52 @@ function processPullRequest(prNumber, metadata, dryRun, repoReleaseState) {
     return;
   }
 
-  const firstMarkerLine = plan.body.split('\n', 1)[0];
-  console.log(
-    `PR #${prNumber}: ${plan.kind}${plan.kind === 'edit' ? ` comment #${plan.commentId}` : ''}（status=${evaluation.status}, ${plan.body.length} 文字）\n  ${firstMarkerLine}`,
-  );
-  if (dryRun) {
-    console.log(plan.body);
-    return;
+  const deleteIds =
+    'deleteCommentIds' in plan && Array.isArray(plan.deleteCommentIds)
+      ? plan.deleteCommentIds
+      : [];
+
+  if (plan.kind === 'consolidate') {
+    console.log(
+      `PR #${prNumber}: consolidate comment #${plan.commentId}（status=${evaluation.status}, 重複削除=${deleteIds.map((id) => `#${id}`).join(', ')}）`,
+    );
+    if (dryRun) {
+      return;
+    }
+  } else {
+    const firstMarkerLine = plan.body.split('\n', 1)[0];
+    const deleteSuffix =
+      deleteIds.length > 0
+        ? `, 重複削除=${deleteIds.map((id) => `#${id}`).join(', ')}`
+        : '';
+    console.log(
+      `PR #${prNumber}: ${plan.kind}${plan.kind === 'edit' ? ` comment #${plan.commentId}` : ''}（status=${evaluation.status}, ${plan.body.length} 文字${deleteSuffix}）\n  ${firstMarkerLine}`,
+    );
+    if (dryRun) {
+      console.log(plan.body);
+      return;
+    }
+
+    if (plan.kind === 'create') {
+      const created = send(
+        'POST',
+        `repos/{owner}/{repo}/issues/${prNumber}/comments`,
+        { body: plan.body },
+      );
+      console.log(`  ${created.html_url}`);
+    } else {
+      const updated = send(
+        'PATCH',
+        `repos/{owner}/{repo}/issues/comments/${plan.commentId}`,
+        { body: plan.body },
+      );
+      console.log(`  ${updated.html_url}`);
+    }
   }
 
-  if (plan.kind === 'create') {
-    const created = send(
-      'POST',
-      `repos/{owner}/{repo}/issues/${prNumber}/comments`,
-      { body: plan.body },
-    );
-    console.log(`  ${created.html_url}`);
-  } else {
-    const updated = send(
-      'PATCH',
-      `repos/{owner}/{repo}/issues/comments/${plan.commentId}`,
-      { body: plan.body },
-    );
-    console.log(`  ${updated.html_url}`);
+  for (const duplicateId of deleteIds) {
+    deleteComment(duplicateId);
+    console.log(`  deleted duplicate bot comment #${duplicateId}`);
   }
 }
 

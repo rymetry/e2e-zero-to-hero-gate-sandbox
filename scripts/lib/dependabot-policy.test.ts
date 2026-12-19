@@ -290,6 +290,11 @@ describe('constants and version helpers', () => {
       minor: 0,
       patch: 0,
     });
+    expect(parseActionTagVersion('v10.20.30')).toEqual({
+      major: 10,
+      minor: 20,
+      patch: 30,
+    });
     expect(parseActionTagVersion('v0.1.0')).toEqual({
       major: 0,
       minor: 1,
@@ -300,6 +305,9 @@ describe('constants and version helpers', () => {
       'v7.0.1-rc.1',
       'v7.0.1+meta',
       '7.0.1',
+      'xv7.0.1',
+      'v7x.0.1',
+      'v7.1x.0',
       'v07.0.1',
       'v7.01.0',
       'v7.0.01',
@@ -1179,6 +1187,301 @@ describe('npm updates and PR #39 regression', () => {
     (badPackages.headLockfile as Record<string, unknown>).packages = null;
     expect(detectUpdatedNpmPackages(badPackages).code).toBe('INVALID_LOCKFILE');
   });
+
+  it('covers package.json deepEqual/specifier edges, lockfile importer/base validation, resolution/manual-key edges, sorting, and mixed major updates', () => {
+    // deepEqual: same-length array element edit, array-vs-object, object-vs-primitive, deleted top-level key
+    const sameLenArrayEdit = makeAstroPatchFixture();
+    sameLenArrayEdit.headPackageJson.pnpm.onlyBuiltDependencies = [
+      'esbuild',
+      'sharp',
+      'evil',
+    ];
+    expect(detectUpdatedNpmPackages(sameLenArrayEdit)).toEqual({
+      ok: false,
+      code: 'UNALLOWED_PACKAGE_JSON_CHANGE',
+      message: 'package.json の pnpm に許可されない変更があります',
+      updatedPackages: [],
+      syncedPackages: [],
+      hasManualPackage: false,
+      hasMajorUpdate: false,
+      manualDependencyTouched: false,
+    });
+
+    const arrayToObj = makeAstroPatchFixture();
+    (
+      arrayToObj.headPackageJson.pnpm as Record<string, unknown>
+    ).onlyBuiltDependencies = { a: 1 };
+    expect(detectUpdatedNpmPackages(arrayToObj).code).toBe(
+      'UNALLOWED_PACKAGE_JSON_CHANGE',
+    );
+
+    const objToPrimitive = makeAstroPatchFixture();
+    (objToPrimitive.headPackageJson as Record<string, unknown>).pnpm = 'bad';
+    expect(detectUpdatedNpmPackages(objToPrimitive).code).toBe(
+      'UNALLOWED_PACKAGE_JSON_CHANGE',
+    );
+
+    const deletedTopKey = makeAstroPatchFixture();
+    delete (deletedTopKey.headPackageJson as Record<string, unknown>)
+      .packageManager;
+    expect(detectUpdatedNpmPackages(deletedTopKey).code).toBe(
+      'UNALLOWED_PACKAGE_JSON_CHANGE',
+    );
+
+    // Same-length dependency swap & individual invalid specifier clauses
+    const swappedDep = makeAstroPatchFixture();
+    delete (swappedDep.headPackageJson.dependencies as Record<string, string>)
+      .sharp;
+    (swappedDep.headPackageJson.dependencies as Record<string, string>).evil =
+      '^1.0.0';
+    expect(detectUpdatedNpmPackages(swappedDep).code).toBe(
+      'DEPENDENCY_SET_CHANGED',
+    );
+
+    for (const mutate of [
+      (f: ReturnType<typeof makeAstroPatchFixture>) => {
+        (f.basePackageJson.dependencies as Record<string, unknown>).astro = 123;
+      },
+      (f: ReturnType<typeof makeAstroPatchFixture>) => {
+        f.basePackageJson.dependencies.astro = '';
+      },
+      (f: ReturnType<typeof makeAstroPatchFixture>) => {
+        (f.headPackageJson.dependencies as Record<string, unknown>).astro = 123;
+      },
+    ]) {
+      const f = makeAstroPatchFixture();
+      mutate(f);
+      expect(detectUpdatedNpmPackages(f).code).toBe('INVALID_PACKAGE_JSON');
+    }
+
+    // Lockfile structure: non-object importers, single non-root importer, invalid baseLockfile
+    const nullImporters = makeAstroPatchFixture();
+    (nullImporters.headLockfile as Record<string, unknown>).importers = null;
+    expect(detectUpdatedNpmPackages(nullImporters).code).toBe(
+      'LOCKFILE_IMPORTER_MISMATCH',
+    );
+
+    const nonRootSingleImporter = makeAstroPatchFixture();
+    (nonRootSingleImporter.headLockfile as Record<string, unknown>).importers =
+      { 'packages/sub': {} };
+    expect(detectUpdatedNpmPackages(nonRootSingleImporter).code).toBe(
+      'LOCKFILE_IMPORTER_MISMATCH',
+    );
+
+    const badBaseLock = makeAstroPatchFixture();
+    badBaseLock.baseLockfile.lockfileVersion = '6.0';
+    expect(detectUpdatedNpmPackages(badBaseLock).code).toBe(
+      'UNSUPPORTED_LOCKFILE_VERSION',
+    );
+
+    // Empty package.json dependencies: allow {} in importer, reject non-empty or non-object
+    const devOnlyBasePkg = {
+      name: 'dev-only',
+      devDependencies: { '@types/node': '^26' },
+    };
+    const devOnlyBaseLock = {
+      lockfileVersion: '9.0',
+      settings: { autoInstallPeers: true },
+      importers: {
+        '.': {
+          dependencies: {} as Record<string, unknown>,
+          devDependencies: {
+            '@types/node': { specifier: '^26', version: '26.6.10' },
+          },
+        },
+      },
+      packages: {
+        '@types/node@26.6.10': {
+          resolution: { integrity: 'sha256-AAAAAAAAAAAAAAAAAAAAAA' },
+        },
+      },
+    };
+    const devOnlyHeadLock = structuredClone(devOnlyBaseLock);
+    devOnlyHeadLock.importers['.'].devDependencies['@types/node'].version =
+      '26.6.11';
+    devOnlyHeadLock.packages = {
+      '@types/node@26.6.11': {
+        resolution: { integrity: 'sha384-BBBBBBBBBBBBBBBBBBBBBB==' },
+      },
+    } as unknown as typeof devOnlyHeadLock.packages;
+    expect(
+      detectUpdatedNpmPackages({
+        basePackageJson: devOnlyBasePkg,
+        headPackageJson: structuredClone(devOnlyBasePkg),
+        baseLockfile: devOnlyBaseLock,
+        headLockfile: devOnlyHeadLock,
+      }).ok,
+    ).toBe(true);
+
+    for (const badEmptySection of [
+      { evil: { specifier: '^1.0.0', version: '1.0.0' } },
+      null,
+      [],
+    ]) {
+      const fLock = structuredClone(devOnlyHeadLock);
+      (fLock.importers['.'] as Record<string, unknown>).dependencies =
+        badEmptySection;
+      expect(
+        detectUpdatedNpmPackages({
+          basePackageJson: devOnlyBasePkg,
+          headPackageJson: structuredClone(devOnlyBasePkg),
+          baseLockfile: devOnlyBaseLock,
+          headLockfile: fLock,
+        }).code,
+      ).toBe('LOCKFILE_IMPORTER_MISMATCH');
+    }
+
+    // Importer package list mismatch (extra key, same-length swap, invalid version, baseImporter mismatch)
+    const extraImpPkg = makeAstroPatchFixture();
+    (
+      extraImpPkg.headLockfile.importers['.'].dependencies as Record<
+        string,
+        unknown
+      >
+    ).evil = { specifier: '^1.0.0', version: '1.0.0' };
+    expect(detectUpdatedNpmPackages(extraImpPkg).code).toBe(
+      'LOCKFILE_IMPORTER_MISMATCH',
+    );
+
+    const swapImpPkg = makeAstroPatchFixture();
+    delete (
+      swapImpPkg.headLockfile.importers['.'].dependencies as Record<
+        string,
+        unknown
+      >
+    ).sharp;
+    (
+      swapImpPkg.headLockfile.importers['.'].dependencies as Record<
+        string,
+        unknown
+      >
+    ).evil = { specifier: '^1.0.0', version: '1.0.0' };
+    expect(detectUpdatedNpmPackages(swapImpPkg).code).toBe(
+      'LOCKFILE_IMPORTER_MISMATCH',
+    );
+
+    for (const badVersion of [123, '']) {
+      const f = makeAstroPatchFixture();
+      (
+        f.headLockfile.importers['.'].dependencies.astro as Record<
+          string,
+          unknown
+        >
+      ).version = badVersion;
+      expect(detectUpdatedNpmPackages(f).code).toBe(
+        'LOCKFILE_IMPORTER_MISMATCH',
+      );
+    }
+
+    const badBaseImporter = makeAstroPatchFixture();
+    badBaseImporter.baseLockfile.importers['.'].dependencies.astro.specifier =
+      '^9.9.9';
+    expect(detectUpdatedNpmPackages(badBaseImporter).code).toBe(
+      'LOCKFILE_IMPORTER_MISMATCH',
+    );
+
+    // Unsafe package entry / resolution shapes
+    for (const badEntry of [
+      null,
+      {},
+      { resolution: null },
+      { resolution: { other: INTEGRITY_ASTRO_2 } },
+      { resolution: { integrity: 123 } },
+      { resolution: { integrity: `prefix-${INTEGRITY_ASTRO_2}` } },
+    ]) {
+      const f = makeAstroPatchFixture();
+      (f.headLockfile.packages as Record<string, unknown>)['astro@7.4.14'] =
+        badEntry;
+      expect(detectUpdatedNpmPackages(f).code).toBe(
+        'UNSAFE_LOCKFILE_RESOLUTION',
+      );
+    }
+
+    // extractPackageNameFromLockKey & collectManualPackageIntegrityMap edges:
+    // 1-char non-scoped package in manualOverrides, malformed keys without @version, missing base resolution
+    const singleCharManual = makeAstroPatchFixture();
+    (singleCharManual.baseLockfile.packages as Record<string, unknown>)[
+      'a@1.0.0'
+    ] = { resolution: { integrity: INTEGRITY_ASTRO_1 } };
+    (singleCharManual.headLockfile.packages as Record<string, unknown>)[
+      'a@1.0.0'
+    ] = { resolution: { integrity: INTEGRITY_ASTRO_2 } };
+    expect(
+      detectUpdatedNpmPackages({
+        ...singleCharManual,
+        manualOverrides: ['a'],
+      }).manualDependencyTouched,
+    ).toBe(true);
+
+    const malformedKeys = makeAstroPatchFixture();
+    for (const key of ['@e2e-dev/coreX', 'badkey', '@onlyscope', '@@1.0.0']) {
+      (malformedKeys.headLockfile.packages as Record<string, unknown>)[key] = {
+        resolution: { integrity: INTEGRITY_ASTRO_2 },
+      };
+    }
+    const malformedResult = detectUpdatedNpmPackages({
+      ...malformedKeys,
+      manualOverrides: ['@'],
+    });
+    expect(malformedResult.ok).toBe(true);
+    expect(malformedResult.manualDependencyTouched).toBe(false);
+
+    const baseMissingIntegrity = makeAstroPatchFixture();
+    (baseMissingIntegrity.baseLockfile.packages as Record<string, unknown>)[
+      '@e2e-dev/core@0.26.1'
+    ] = { resolution: {} };
+    expect(
+      detectUpdatedNpmPackages(baseMissingIntegrity).manualDependencyTouched,
+    ).toBe(true);
+
+    // Out-of-order updates across dependencies + devDependencies are sorted alphabetically
+    // and mixing minor + major flags MAJOR_NPM_UPDATE with ecosystem='npm'
+    const mixedMajor = makeAstroPatchFixture();
+    mixedMajor.headPackageJson.dependencies.astro = '^8.0.0';
+    mixedMajor.headPackageJson.dependencies.sharp = '^0.36.0';
+    mixedMajor.headLockfile.importers['.'].dependencies.astro = {
+      specifier: '^8.0.0',
+      version: '8.0.0',
+    };
+    mixedMajor.headLockfile.importers['.'].dependencies.sharp = {
+      specifier: '^0.36.0',
+      version: '0.36.0',
+    };
+    mixedMajor.headLockfile.importers['.'].devDependencies['@types/node'] = {
+      specifier: '^26',
+      version: '26.6.11',
+    };
+    const mmPackages = mixedMajor.headLockfile.packages as Record<
+      string,
+      { resolution: { integrity: string } }
+    >;
+    delete mmPackages['astro@7.4.14'];
+    delete mmPackages['sharp@0.35.6'];
+    delete mmPackages['@types/node@26.6.10'];
+    mmPackages['astro@8.0.0'] = {
+      resolution: { integrity: INTEGRITY_ASTRO_2 },
+    };
+    mmPackages['sharp@0.36.0'] = {
+      resolution: { integrity: INTEGRITY_SHARP_2 },
+    };
+    mmPackages['@types/node@26.6.11'] = {
+      resolution: { integrity: INTEGRITY_TYPES_2 },
+    };
+
+    const mixedMajorPolicy = evaluateDependabotPolicy({
+      pr: makePr(),
+      commits: [makeCommit()],
+      changedFiles: ['package.json', 'pnpm-lock.yaml'],
+      repoFullName: REPO,
+      ecosystemData: mixedMajor,
+    });
+    expect(mixedMajorPolicy.eligible).toBe(false);
+    expect(mixedMajorPolicy.reasonCode).toBe('MAJOR_NPM_UPDATE');
+    expect(mixedMajorPolicy.ecosystem).toBe('npm');
+    expect(
+      mixedMajorPolicy.updatedPackages.map((p) => ('name' in p ? p.name : '')),
+    ).toEqual(['@types/node', 'astro', 'sharp']);
+  });
 });
 
 describe('GitHub Actions diff evaluation', () => {
@@ -1577,6 +1880,237 @@ describe('GitHub Actions diff evaluation', () => {
     expect(
       collectUpdatedActionTagRefs(null as unknown as WorkflowFileDiff[]),
     ).toEqual([]);
+  });
+
+  it('handles block-scalar boundary indents, blank/nested lines, uses spacing/anchors, mixed major updates, and malformed collector inputs', () => {
+    // Exiting block scalar at exact same indent (baseIndent === blockScalarIndent) allows the sibling uses: line
+    const baseSameIndentAfterScalar = [
+      'jobs:',
+      '  check:',
+      '    steps:',
+      '      - name: |',
+      '          multiline title',
+      `        uses: actions/checkout@${SHA_1} # v7.0.1`,
+      '# run: |',
+      `      -   uses:   actions/setup-node@${SHA_3}   #   v4.0.0   `,
+    ].join('\n');
+    const headSameIndentAfterScalar = [
+      'jobs:',
+      '  check:',
+      '    steps:',
+      '      - name: |',
+      '          multiline title',
+      `        uses: actions/checkout@${SHA_2} # v7.0.2`,
+      '# run: |',
+      `      -   uses:   actions/setup-node@${SHA_4}   #   v4.1.0   `,
+    ].join('\n');
+    const okBoundary = evaluateGithubActionsDiff({
+      files: makeWorkflowFiles(
+        '.github/workflows/ci.yml',
+        baseSameIndentAfterScalar,
+        headSameIndentAfterScalar,
+      ),
+      resolvedTagShas: {
+        'actions/checkout@v7.0.2': SHA_2,
+        'actions/setup-node@v4.1.0': SHA_4,
+      },
+    });
+    expect(okBoundary).toEqual({
+      ok: true,
+      code: 'OK',
+      message: 'GitHub Actions 更新の検証が完了しました',
+      updates: [
+        {
+          path: '.github/workflows/ci.yml',
+          repo: 'actions/checkout',
+          subpath: '',
+          prevSha: SHA_1,
+          nextSha: SHA_2,
+          prevTag: 'v7.0.1',
+          nextTag: 'v7.0.2',
+          updateType: 'patch',
+        },
+        {
+          path: '.github/workflows/ci.yml',
+          repo: 'actions/setup-node',
+          subpath: '',
+          prevSha: SHA_3,
+          nextSha: SHA_4,
+          prevTag: 'v4.0.0',
+          nextTag: 'v4.1.0',
+          updateType: 'minor',
+        },
+      ],
+      hasMajorUpdate: false,
+    });
+
+    // Whitespace-only line (indent < blockScalarIndent) and nested key: | inside block scalar must NOT exit block scalar
+    for (const header of [
+      '      - run: |',
+      '      - run: >',
+      '      - run: |-',
+      '      - run: |+ # inline comment',
+      '        run:|',
+    ]) {
+      const baseNested = [
+        'jobs:',
+        '  check:',
+        '    steps:',
+        header,
+        '          echo "start"',
+        '  ',
+        '          nested: |',
+        `         uses: actions/checkout@${SHA_1} # v7.0.1`,
+      ].join('\n');
+      const headNested = baseNested.replace(
+        `         uses: actions/checkout@${SHA_1} # v7.0.1`,
+        `         uses: actions/checkout@${SHA_2} # v7.0.2`,
+      );
+      const blocked = evaluateGithubActionsDiff({
+        files: makeWorkflowFiles(
+          '.github/workflows/ci.yml',
+          baseNested,
+          headNested,
+        ),
+        resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
+      });
+      expect(blocked.ok, header).toBe(false);
+      expect(blocked.code, header).toBe('UNALLOWED_WORKFLOW_EDIT');
+      expect(blocked.message, header).toContain(':8 ');
+    }
+
+    // Anchor and malformed uses edits (leading/trailing tokens, uses <-> non-uses)
+    for (const [bLine, hLine] of [
+      [
+        `foo - uses: actions/checkout@${SHA_1} # v7.0.1`,
+        `foo - uses: actions/checkout@${SHA_2} # v7.0.2`,
+      ],
+      [
+        `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+        `      - uses: actions/checkout@${SHA_2} # v7.0.2 extra`,
+      ],
+      [
+        `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+        '      - run: echo replaced',
+      ],
+      [
+        '      - run: echo replaced',
+        `      - uses: actions/checkout@${SHA_2} # v7.0.2`,
+      ],
+    ]) {
+      const res = evaluateGithubActionsDiff({
+        files: makeWorkflowFiles('.github/workflows/ci.yml', bLine, hLine),
+        resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
+      });
+      expect(res.ok).toBe(false);
+      expect(res.code).toBe('UNALLOWED_WORKFLOW_EDIT');
+    }
+
+    // Workflow path anchors, non-object/non-string path, missing headContent, null resolvedTagShas
+    for (const badFile of [
+      null as unknown as WorkflowFileDiff,
+      { path: 123 as unknown as string, baseContent: 'a', headContent: 'b' },
+      {
+        path: 'prefix/.github/workflows/ci.yml',
+        baseContent: 'a',
+        headContent: 'b',
+      },
+      {
+        path: '.github/workflows/ci.yml.bak',
+        baseContent: 'a',
+        headContent: 'b',
+      },
+    ]) {
+      expect(
+        evaluateGithubActionsDiff({ files: [badFile], resolvedTagShas: {} })
+          .code,
+      ).toBe('INVALID_WORKFLOW_PATH');
+    }
+
+    expect(
+      evaluateGithubActionsDiff({
+        files: [
+          {
+            path: '.github/workflows/ci.yml',
+            baseContent: `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+            headContent: null,
+          },
+        ],
+        resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
+      }).code,
+    ).toBe('WORKFLOW_CONTENT_MISSING');
+
+    expect(
+      evaluateGithubActionsDiff({
+        files: makeWorkflowFiles(
+          '.github/workflows/ci.yml',
+          `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+          `      - uses: actions/checkout@${SHA_2} # v7.0.2`,
+        ),
+        resolvedTagShas: null,
+      }).code,
+    ).toBe('ACTION_TAG_SHA_MISMATCH');
+
+    // Mixed patch + major workflow updates still fail with MAJOR_ACTION_UPDATE
+    const mixedMajorAction = evaluateGithubActionsDiff({
+      files: makeWorkflowFiles(
+        '.github/workflows/ci.yml',
+        [
+          `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+          `      - uses: actions/setup-node@${SHA_3} # v4.0.0`,
+        ].join('\n'),
+        [
+          `      - uses: actions/checkout@${SHA_2} # v7.0.2`,
+          `      - uses: actions/setup-node@${SHA_4} # v5.0.0`,
+        ].join('\n'),
+      ),
+      resolvedTagShas: {
+        'actions/checkout@v7.0.2': SHA_2,
+        'actions/setup-node@v5.0.0': SHA_4,
+      },
+    });
+    expect(mixedMajorAction.ok).toBe(false);
+    expect(mixedMajorAction.code).toBe('MAJOR_ACTION_UPDATE');
+    expect(mixedMajorAction.hasMajorUpdate).toBe(true);
+    expect(mixedMajorAction.updates).toHaveLength(2);
+
+    // collectUpdatedActionTagRefs skips line-count-changed files, unchanged lines, repo swaps, non-uses lines, and malformed entries
+    expect(
+      collectUpdatedActionTagRefs([
+        null as unknown as WorkflowFileDiff,
+        { path: 123 as unknown as string, baseContent: 'a', headContent: 'b' },
+        {
+          path: '.github/workflows/ci.yml',
+          baseContent: null,
+          headContent: 'b',
+        },
+        {
+          path: '.github/workflows/ci.yml',
+          baseContent: 'a',
+          headContent: null,
+        },
+        {
+          path: '.github/workflows/line-diff.yml',
+          baseContent: `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+          headContent: `      - uses: actions/checkout@${SHA_2} # v7.0.2\n      - run: echo x`,
+        },
+        {
+          path: '.github/workflows/misc.yml',
+          baseContent: [
+            `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+            `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+            'permissions: read',
+            `      - uses: actions/setup-node@${SHA_3} # v4.0.0`,
+          ].join('\n'),
+          headContent: [
+            `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+            `      - uses: actions/setup-node@${SHA_2} # v7.0.2`,
+            'permissions: write',
+            `      - uses: actions/setup-node@${SHA_4} # v4.1.0`,
+          ].join('\n'),
+        },
+      ]),
+    ).toEqual([{ repo: 'actions/setup-node', tag: 'v4.1.0' }]);
   });
 });
 
@@ -1977,7 +2511,163 @@ describe('evaluateDependabotPolicy security gates', () => {
           ],
         },
         resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasonCode: 'WORKFLOW_DIFF_INCOMPLETE',
+      ecosystem: 'github-actions',
+    });
+
+    // Same-length workflowFiles with a mismatched path & null entry
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr(),
+        commits: [makeCommit()],
+        changedFiles: [
+          '.github/workflows/ci.yml',
+          '.github/workflows/release-watch.yml',
+        ],
+        repoFullName: REPO,
+        ecosystemData: {
+          workflowFiles: [
+            {
+              path: '.github/workflows/ci.yml',
+              baseContent: `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+              headContent: `      - uses: actions/checkout@${SHA_2} # v7.0.2`,
+            },
+            null as unknown as WorkflowFileDiff,
+          ],
+        },
+        resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasonCode: 'WORKFLOW_DIFF_INCOMPLETE',
+      ecosystem: 'github-actions',
+    });
+
+    // Individual gate guards: empty/non-string repoFullName, wrong Bot login, non-array commits / non-integer commitsCount, invalid changedFiles entries, non-array workflowFiles
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr({ headRepoFullName: '' }),
+        commits: [makeCommit()],
+        changedFiles: ['package.json'],
+        repoFullName: '',
+        ecosystemData: fixture,
       }).reasonCode,
-    ).toBe('WORKFLOW_DIFF_INCOMPLETE');
+    ).toBe('PR_FROM_FORK');
+
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr({ headRepoFullName: null as unknown as string }),
+        commits: [makeCommit()],
+        changedFiles: ['package.json'],
+        repoFullName: null as unknown as string,
+        ecosystemData: fixture,
+      }).reasonCode,
+    ).toBe('PR_FROM_FORK');
+
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr({ user: { login: 'other-bot[bot]', type: 'Bot' } }),
+        commits: [makeCommit()],
+        changedFiles: ['package.json'],
+        repoFullName: REPO,
+        ecosystemData: fixture,
+      }).reasonCode,
+    ).toBe('PR_AUTHOR_NOT_DEPENDABOT');
+
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr({ commitsCount: 1 }),
+        commits: null,
+        changedFiles: ['package.json'],
+        repoFullName: REPO,
+        ecosystemData: fixture,
+      }).reasonCode,
+    ).toBe('COMMIT_COUNT_MISMATCH');
+
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr({ commitsCount: 1.5 }),
+        commits: [makeCommit()],
+        changedFiles: ['package.json'],
+        repoFullName: REPO,
+        ecosystemData: fixture,
+      }).reasonCode,
+    ).toBe('COMMIT_COUNT_MISMATCH');
+
+    for (const badChangedFiles of [
+      ['package.json', ''],
+      ['package.json', 123 as unknown as string],
+    ]) {
+      expect(
+        evaluateDependabotPolicy({
+          pr: makePr(),
+          commits: [makeCommit()],
+          changedFiles: badChangedFiles,
+          repoFullName: REPO,
+          ecosystemData: fixture,
+        }).reasonCode,
+      ).toBe('NO_CHANGED_FILES');
+    }
+
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr(),
+        commits: [makeCommit()],
+        changedFiles: ['.github/workflows/ci.yml'],
+        repoFullName: REPO,
+        ecosystemData: {
+          workflowFiles: 'not-an-array' as unknown as WorkflowFileDiff[],
+        },
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasonCode: 'MISSING_ECOSYSTEM_DATA',
+      ecosystem: 'github-actions',
+    });
+
+    expect(
+      evaluateDependabotPolicy({
+        pr: makePr(),
+        commits: [makeCommit()],
+        changedFiles: ['package.json', 'pnpm-lock.yaml'],
+        repoFullName: REPO,
+        ecosystemData: { ...fixture, headPackageJson: null },
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reasonCode: 'INVALID_PACKAGE_JSON',
+      ecosystem: 'npm',
+      updatedPackages: [],
+      syncedPackages: [],
+    });
+  });
+
+  it('does not treat an indented YAML comment ending with block scalar syntax as starting a block scalar', () => {
+    const baseContent = [
+      'jobs:',
+      '  check:',
+      '    steps:',
+      '      # run: |',
+      `      - uses: actions/checkout@${SHA_1} # v7.0.1`,
+    ].join('\n');
+    const headContent = [
+      'jobs:',
+      '  check:',
+      '    steps:',
+      '      # run: |',
+      `      - uses: actions/checkout@${SHA_2} # v7.0.2`,
+    ].join('\n');
+
+    const res = evaluateGithubActionsDiff({
+      files: [{ path: '.github/workflows/ci.yml', baseContent, headContent }],
+      resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.code).toBe('OK');
+    expect(res.updates).toHaveLength(1);
+    expect(res.updates[0].nextSha).toBe(SHA_2);
   });
 });

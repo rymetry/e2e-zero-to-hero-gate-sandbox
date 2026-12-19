@@ -1,8 +1,36 @@
 // 本番配信ゲート（案 C 改）の純粋ロジック。
 // 外部 I/O（gh / git / fs / process / fetch）を持たず、入口スクリプトから受け取ったデータだけで決定論的に判定する。
 
-export const DEPLOY_RECORD_ENVIRONMENT = 'production-release';
-export const DEPLOY_RECORD_SCHEMA = 'deploy-record-v2';
+import {
+  classifyUnverifiedItems,
+  DEPLOY_RECORD_ENVIRONMENT,
+  DEPLOY_RECORD_SCHEMA,
+  extractRealCfDeploymentMeta,
+  isSha40,
+  parseCanonicalPrMemo,
+  parseDeploymentPayload,
+  parseStrictIsoMs,
+  parseStructuredKeyValues,
+  stripVisibleMarkdownIgnoredRegions,
+  validateCanonicalMemoContent,
+  verifyEvidenceCommentBody,
+} from './release-shared.mjs';
+
+export {
+  classifyUnverifiedItems,
+  DEPLOY_RECORD_ENVIRONMENT,
+  DEPLOY_RECORD_SCHEMA,
+  extractRealCfDeploymentMeta,
+  isSha40,
+  parseCanonicalPrMemo,
+  parseDeploymentPayload,
+  parseStrictIsoMs,
+  parseStructuredKeyValues,
+  stripVisibleMarkdownIgnoredRegions,
+  validateCanonicalMemoContent,
+  verifyEvidenceCommentBody,
+};
+
 export const REQUIRED_CHECK_NAME = 'check';
 export const GITHUB_ACTIONS_APP_ID = 15368;
 export const EXPECTED_WORKER_NAME = 'e2e-zero-to-hero';
@@ -15,45 +43,9 @@ export const DEPLOY_WORKFLOW_PATHS = Object.freeze([
   '.github/workflows/deploy-production-manual.yml',
 ]);
 
-const SHA40_PATTERN = /^[0-9a-f]{40}$/;
-const ISO_UTC_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+export const DEPLOY_MUTATING_JOB_NAMES = Object.freeze(['deploy', 'rollback']);
+
 const STATUS_DESCRIPTION_MAX_LENGTH = 140;
-const MEMO_HEADING_PATTERN = /^###\s+差分検証メモ\s*$/gm;
-const NEXT_HEADING_PATTERN = /^#{1,3}\s+/;
-
-const UNVERIFIED_ALLOWED_NONE_PATTERN = /^(?:なし|該当なし|none|n\/a|-)$/i;
-const VIEWPOINT18_BOILERPLATE_PATTERN =
-  /(?:公開時必須|観点\s*18|X-14|デプロイ後|配信後)/;
-const FAILURE_OR_INVALID_PATTERN =
-  /(?:不合格|未検証|TODO|WIP|失効|期限切れ|確認中)/i;
-const PLACEHOLDER_PATTERN = /(?:<!--|<40桁|例:|\(未記入\)|TBD)/i;
-
-const GITHUB_COMMENT_URL_PATTERN =
-  /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)#issuecomment-(\d+)/g;
-const SHORT_COMMENT_REF_PATTERN = /(?<![A-Za-z0-9_/-])#issuecomment-(\d+)\b/g;
-const GITHUB_RUN_URL_PATTERN =
-  /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d+)/g;
-
-/**
- * @param {unknown} value
- * @returns {number | null}
- */
-export function parseStrictIsoMs(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!ISO_UTC_PATTERN.test(trimmed)) return null;
-  const ms = Date.parse(trimmed);
-  return Number.isFinite(ms) ? ms : null;
-}
-
-/**
- * @param {unknown} value
- * @returns {boolean}
- */
-export function isSha40(value) {
-  return typeof value === 'string' && SHA40_PATTERN.test(value);
-}
 
 /**
  * 固定の保留管理 Issue（vars.RELEASE_HOLD_ISSUE_NUMBER）から公開状態を判定する。
@@ -221,6 +213,7 @@ export function evaluateStopConfirmation({
 
   const otherActiveJobs = activeDeployJobs.filter((job) => {
     if (!DEPLOY_WORKFLOW_PATHS.includes(job.workflowPath)) return false;
+    if (!DEPLOY_MUTATING_JOB_NAMES.includes(job.jobName)) return false;
     if (job.status.toLowerCase() !== 'in_progress') return false;
     if (
       excludeSelf !== null &&
@@ -247,64 +240,6 @@ export function evaluateStopConfirmation({
     unresolvedDeploymentIds: [],
     otherActiveJobs: [],
   };
-}
-
-/**
- * GitHub GraphQL の Deployment.payload（二重 JSON エンコード文字列を含む）を安全に展開する。
- * @param {unknown} rawPayload
- * @returns {Record<string, any> | null}
- */
-export function parseDeploymentPayload(rawPayload) {
-  let current = rawPayload;
-  for (let pass = 0; pass < 2 && typeof current === 'string'; pass += 1) {
-    const trimmed = current.trim();
-    if (trimmed.length === 0) return null;
-    try {
-      current = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-  }
-  return typeof current === 'object' &&
-    current !== null &&
-    !Array.isArray(current)
-    ? /** @type {Record<string, any>} */ (current)
-    : null;
-}
-
-/**
- * 構造化 key=value メッセージを厳密に解析する（重複キー・不正トークンを拒否）。
- * @param {unknown} message
- * @returns {{ ok: true, fields: Record<string, string> } | { ok: false, reason: string }}
- */
-export function parseStructuredKeyValues(message) {
-  if (typeof message !== 'string') {
-    return { ok: false, reason: 'MESSAGE_NOT_STRING' };
-  }
-  const trimmed = message.trim();
-  if (trimmed.length === 0) {
-    return { ok: false, reason: 'MESSAGE_EMPTY' };
-  }
-  /** @type {Record<string, string>} */
-  const fields = {};
-  const tokens = trimmed.split(/\s+/);
-  for (const token of tokens) {
-    if (token === 'v1') continue;
-    const eq = token.indexOf('=');
-    if (eq <= 0 || eq === token.length - 1) {
-      return { ok: false, reason: 'MALFORMED_TOKEN' };
-    }
-    const key = token.slice(0, eq);
-    const value = token.slice(eq + 1);
-    if (!/^[A-Za-z0-9_.-]+$/.test(key)) {
-      return { ok: false, reason: 'INVALID_KEY' };
-    }
-    if (Object.hasOwn(fields, key)) {
-      return { ok: false, reason: 'DUPLICATE_KEY' };
-    }
-    fields[key] = value;
-  }
-  return { ok: true, fields };
 }
 
 /**
@@ -399,14 +334,12 @@ export function deriveLiveDeploymentState(deployments) {
       };
     }
 
-    const parsedDesc = parseStructuredKeyValues(dep.latestDescription ?? '');
-    const cfDeployedAt =
-      (parsedDesc.ok ? parsedDesc.fields.at : null) ??
-      (dep.payload?.deployMode === 'baseline'
-        ? (dep.payload?.cfDeployedAt ?? null)
-        : null);
-    const cfDeployedMs = parseStrictIsoMs(cfDeployedAt);
-    if (cfDeployedMs === null || cfDeployedAt === null) {
+    const cfMeta = extractRealCfDeploymentMeta({
+      deployMode: dep.payload?.deployMode ?? null,
+      latestDescription: dep.latestDescription ?? null,
+      payload: dep.payload ?? null,
+    });
+    if (cfMeta.cfDeployedMs === null || cfMeta.cfDeployedAt === null) {
       return {
         ok: false,
         reason: 'MISSING_OR_INVALID_CF_DEPLOYED_AT',
@@ -423,10 +356,10 @@ export function deriveLiveDeploymentState(deployments) {
       deployRequestId: dep.payload?.deployRequestId ?? '',
       rollbackFromSha: dep.payload?.rollbackFromSha ?? null,
       rollbackToVersionId: dep.payload?.rollbackToVersionId ?? null,
-      cfVersionId: parsedDesc.ok ? (parsedDesc.fields.ver ?? null) : null,
-      cfDeploymentId: parsedDesc.ok ? (parsedDesc.fields.dep ?? null) : null,
-      cfDeployedAt,
-      cfDeployedMs,
+      cfVersionId: cfMeta.cfVersionId,
+      cfDeploymentId: cfMeta.cfDeploymentId,
+      cfDeployedAt: cfMeta.cfDeployedAt,
+      cfDeployedMs: cfMeta.cfDeployedMs,
     });
   }
 
@@ -446,141 +379,6 @@ export function deriveLiveDeploymentState(deployments) {
     unresolved,
     succeeded,
   };
-}
-
-/**
- * PR 本文の単一セクション `### 差分検証メモ` を厳格に解析する。
- * @param {unknown} body
- * @param {string} repoFullName
- */
-export function parseCanonicalPrMemo(body, repoFullName) {
-  if (typeof body !== 'string' || body.trim().length === 0) {
-    return { ok: false, reason: 'EMPTY_PR_BODY' };
-  }
-  const headingMatches = [...body.matchAll(MEMO_HEADING_PATTERN)];
-  if (headingMatches.length === 0) {
-    return { ok: false, reason: 'MISSING_MEMO_SECTION' };
-  }
-  if (headingMatches.length > 1) {
-    return { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' };
-  }
-
-  const startOffset =
-    (headingMatches[0].index ?? 0) + headingMatches[0][0].length;
-  const remaining = body.slice(startOffset).split(/\r?\n/);
-  /** @type {string[]} */
-  const sectionLines = [];
-  for (const line of remaining) {
-    if (NEXT_HEADING_PATTERN.test(line)) break;
-    sectionLines.push(line);
-  }
-
-  /** @type {Map<string, string>} */
-  const rows = new Map();
-  for (const rawLine of sectionLines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
-    const cells = trimmed
-      .slice(1, -1)
-      .split('|')
-      .map((c) => c.trim());
-    if (cells.length < 2) continue;
-    const [key, value] = cells;
-    if (key === '項目' || /^-{2,}$/.test(key.replace(/\s+/g, ''))) continue;
-    if (rows.has(key)) {
-      return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
-    }
-    rows.set(key, value.replace(/^`([^`]+)`$/, '$1').trim());
-  }
-
-  const lastDeployedSha = rows.get('前回配信 SHA') ?? '';
-  const baseSha = rows.get('base SHA') ?? '';
-  const headSha = rows.get('head SHA') ?? '';
-  const holdEventId = rows.get('保留解除基準') ?? '';
-  const impactSummary = rows.get('影響範囲と選定理由') ?? '';
-  const evidenceCell = rows.get('確認結果・証跡リンク') ?? '';
-  const unverifiedCell = rows.get('未検証の必須項目と理由') ?? '';
-  const decision = rows.get('公開前判定') ?? '';
-
-  /** @type {Array<{ kind: 'comment', commentId: number, repo: string } | { kind: 'run', runId: number, repo: string }>} */
-  const evidenceRefs = [];
-  const seenCommentIds = new Set();
-  const seenRunIds = new Set();
-
-  for (const m of evidenceCell.matchAll(GITHUB_COMMENT_URL_PATTERN)) {
-    const refRepo = m[1];
-    const commentId = Number(m[3]);
-    if (
-      refRepo === repoFullName &&
-      Number.isInteger(commentId) &&
-      !seenCommentIds.has(commentId)
-    ) {
-      seenCommentIds.add(commentId);
-      evidenceRefs.push({ kind: 'comment', commentId, repo: refRepo });
-    }
-  }
-  for (const m of evidenceCell.matchAll(SHORT_COMMENT_REF_PATTERN)) {
-    const commentId = Number(m[1]);
-    if (Number.isInteger(commentId) && !seenCommentIds.has(commentId)) {
-      seenCommentIds.add(commentId);
-      evidenceRefs.push({ kind: 'comment', commentId, repo: repoFullName });
-    }
-  }
-  for (const m of evidenceCell.matchAll(GITHUB_RUN_URL_PATTERN)) {
-    const refRepo = m[1];
-    const runId = Number(m[2]);
-    if (
-      refRepo === repoFullName &&
-      Number.isInteger(runId) &&
-      !seenRunIds.has(runId)
-    ) {
-      seenRunIds.add(runId);
-      evidenceRefs.push({ kind: 'run', runId, repo: refRepo });
-    }
-  }
-
-  return {
-    ok: true,
-    memo: {
-      lastDeployedSha,
-      baseSha,
-      headSha,
-      holdEventId,
-      impactSummary,
-      evidenceCell,
-      unverifiedCell,
-      decision,
-      evidenceRefs,
-    },
-  };
-}
-
-/**
- * 証跡欄・未検証欄が自動配信要件（不合格・未検証なし、観点 18 公開時必須のみ例外）を満たすか検証する。
- * @param {ReturnType<typeof parseCanonicalPrMemo> & { ok: true }} parsed
- */
-function validateMemoContent(parsed) {
-  const { impactSummary, evidenceCell, unverifiedCell } = parsed.memo;
-  if (impactSummary.length === 0 || PLACEHOLDER_PATTERN.test(impactSummary)) {
-    return { ok: false, reason: 'IMPACT_SUMMARY_MISSING' };
-  }
-  if (
-    evidenceCell.length === 0 ||
-    PLACEHOLDER_PATTERN.test(evidenceCell) ||
-    FAILURE_OR_INVALID_PATTERN.test(evidenceCell)
-  ) {
-    return { ok: false, reason: 'EVIDENCE_INVALID_OR_FAILED' };
-  }
-  if (unverifiedCell.length === 0 || PLACEHOLDER_PATTERN.test(unverifiedCell)) {
-    return { ok: false, reason: 'UNVERIFIED_FIELD_MISSING' };
-  }
-  if (
-    !UNVERIFIED_ALLOWED_NONE_PATTERN.test(unverifiedCell) &&
-    !VIEWPOINT18_BOILERPLATE_PATTERN.test(unverifiedCell)
-  ) {
-    return { ok: false, reason: 'REQUIRED_ITEMS_UNVERIFIED' };
-  }
-  return { ok: true, reason: 'OK' };
 }
 
 /**
@@ -657,6 +455,13 @@ export function resolveExplicitDecisionTimestamp({
     const editedMs = parseStrictIsoMs(lastEditedAt);
     if (editedMs === null || editedMs >= mergedMs) {
       return { ok: false, reason: 'EDITED_AT_OR_AFTER_MERGE' };
+    }
+    if (
+      edits.length === 0 ||
+      !Number.isInteger(editsTotalCount) ||
+      editsTotalCount <= 0
+    ) {
+      return { ok: false, reason: 'UNPROVABLE_EDIT_HISTORY' };
     }
   }
   if (!Number.isInteger(editsTotalCount) || editsTotalCount > edits.length) {
@@ -787,7 +592,10 @@ export function verifyReferencedEvidence(refs, ctx) {
           detail: `参照証跡コメント #issuecomment-${ref.commentId} の編集者が許可オーナー外です`,
         };
       }
-      if (comment.editsTotalCount > comment.edits.length) {
+      if (
+        comment.editsTotalCount > comment.edits.length ||
+        (comment.lastEditedAt !== null && comment.edits.length === 0)
+      ) {
         return {
           ok: false,
           reason: 'EVIDENCE_COMMENT_HISTORY_INCOMPLETE',
@@ -826,11 +634,12 @@ export function verifyReferencedEvidence(refs, ctx) {
           detail: `参照証跡コメント #issuecomment-${ref.commentId} がマージ後に作成されています`,
         };
       }
-      if (FAILURE_OR_INVALID_PATTERN.test(comment.body)) {
+      const commentBodyCheck = verifyEvidenceCommentBody(comment.body);
+      if (!commentBodyCheck.ok) {
         return {
           ok: false,
           reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-          detail: `参照証跡コメント #issuecomment-${ref.commentId} に不合格・失効が含まれます`,
+          detail: `参照証跡コメント #issuecomment-${ref.commentId} に不合格・失効または公開前必須の未検証が含まれます`,
         };
       }
       continue;
@@ -1037,7 +846,7 @@ export function evaluateNormalPrRelease({
     };
   }
 
-  const contentCheck = validateMemoContent(parsedMemo);
+  const contentCheck = validateCanonicalMemoContent(parsedMemo);
   if (!contentCheck.ok) {
     return { ok: false, reason: contentCheck.reason, intentionalSkip: false };
   }
@@ -1371,6 +1180,7 @@ export function selectHighestEligibleCommit({
  *     claimedAt: string,
  *   },
  *   statusHistory: readonly { state: string, description: string | null }[],
+ *   statusHistoryFetchError?: boolean,
  *   sourceRunStatus: string | null,
  *   cfDeployments: readonly {
  *     id: string,
@@ -1385,6 +1195,7 @@ export function selectHighestEligibleCommit({
 export function evaluateCloudflareRecovery({
   deployment,
   statusHistory,
+  statusHistoryFetchError = false,
   sourceRunStatus,
   cfDeployments,
   cfVersions,
@@ -1395,6 +1206,14 @@ export function evaluateCloudflareRecovery({
       action: 'INDETERMINATE',
       shouldReDeploy: false,
       reason: 'CF_API_ERROR',
+      manualVerificationRequired: true,
+    };
+  }
+  if (statusHistoryFetchError === true || !Array.isArray(statusHistory)) {
+    return {
+      action: 'INDETERMINATE',
+      shouldReDeploy: false,
+      reason: 'STATUS_HISTORY_FETCH_ERROR',
       manualVerificationRequired: true,
     };
   }
@@ -1481,15 +1300,16 @@ export function evaluateCloudflareRecovery({
 
   if (matches.length > 1) {
     return {
-      action: 'INDETERMINATE',
+      action: 'CONFLICT_MULTIPLE_MATCHES',
       shouldReDeploy: false,
       reason: 'MULTIPLE_CF_MATCHES',
       manualVerificationRequired: true,
     };
   }
 
-  // 一致 0 件の場合: 実行元が終了し、Cloudflare 呼び出し開始（phase=cf-dispatch-started / in_progress）に
-  // 一度も到達していないことがステータス履歴から証明できる場合に限り、未配信として解消できる。
+  // 一致 0 件の場合: ステータス履歴が完全取得できており、実行元が終了し、
+  // Cloudflare 呼び出し開始（phase=cf-dispatch-started / in_progress）に一度も到達していない
+  // （Deployment 作成直後の空履歴または queued+phase=pre-fence のみ）場合に限り未配信として解消できる。
   const reachedDispatch = statusHistory.some((st) => {
     const normalizedState = st.state.toLowerCase();
     if (normalizedState === 'in_progress') return true;
@@ -1497,16 +1317,18 @@ export function evaluateCloudflareRecovery({
     return parsed.ok && parsed.fields.phase === PHASE_CF_DISPATCH_STARTED;
   });
 
-  const onlyPreFenceStatuses = statusHistory.every((st) => {
-    const normalizedState = st.state.toLowerCase();
-    if (normalizedState !== 'queued') return false;
-    const parsed = parseStructuredKeyValues(st.description ?? '');
-    return parsed.ok && parsed.fields.phase === PHASE_PRE_FENCE;
-  });
+  const onlyPreFenceOrVerifiedEmpty =
+    statusHistory.length === 0 ||
+    statusHistory.every((st) => {
+      const normalizedState = st.state.toLowerCase();
+      if (normalizedState !== 'queued') return false;
+      const parsed = parseStructuredKeyValues(st.description ?? '');
+      return parsed.ok && parsed.fields.phase === PHASE_PRE_FENCE;
+    });
 
   if (
     !reachedDispatch &&
-    onlyPreFenceStatuses &&
+    onlyPreFenceOrVerifiedEmpty &&
     sourceRunStatus === 'completed'
   ) {
     return {
@@ -1588,4 +1410,152 @@ export function verifyArtifactManifestBinding(input) {
     return { ok: false, reason: 'ARTIFACT_REQUEST_ID_MISMATCH' };
   }
   return { ok: true, reason: 'OK' };
+}
+
+/**
+ * Cloudflare REST API の一覧応答を検証する。想定外構造を空配列へフォールバックせず失敗させる。
+ * @param {unknown} json
+ * @param {'deployments' | 'items'} fieldName
+ * @returns {any[]}
+ */
+export function parseCloudflareApiList(json, fieldName) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw new Error(
+      `Cloudflare API 応答がオブジェクトではありません (${fieldName})`,
+    );
+  }
+  const obj = /** @type {Record<string, any>} */ (json);
+  if (obj.success !== true) {
+    throw new Error(
+      `Cloudflare API が success=false を返しました (${fieldName})`,
+    );
+  }
+  if (Array.isArray(obj.result)) {
+    return obj.result;
+  }
+  if (
+    obj.result &&
+    typeof obj.result === 'object' &&
+    !Array.isArray(obj.result) &&
+    Array.isArray(obj.result[fieldName])
+  ) {
+    return obj.result[fieldName];
+  }
+  throw new Error(
+    `Cloudflare API 応答の result.${fieldName} が配列ではありません`,
+  );
+}
+
+/**
+ * 手動配信（early-deploy / catch-up）における保留管理 Issue の前提条件を検証する。
+ * early-deploy は管理 Issue が正当に OPEN である場合のみ許可し、取得不能・不正クローズ・非保留時は拒否する。
+ * @param {{
+ *   mode: 'early-deploy' | 'catch-up',
+ *   holdState: ReturnType<typeof evaluateHoldIssue>,
+ * }} input
+ */
+export function evaluateManualDeployHoldGate({ mode, holdState }) {
+  if (mode === 'early-deploy') {
+    if (holdState.kind !== 'OPEN') {
+      return {
+        ok: false,
+        reason:
+          holdState.kind === 'RELEASED'
+            ? 'EARLY_DEPLOY_NOT_ON_HOLD'
+            : holdState.reason,
+      };
+    }
+    return { ok: true, reason: 'OK' };
+  }
+  if (holdState.blocksDeploy) {
+    return { ok: false, reason: holdState.reason };
+  }
+  return { ok: true, reason: 'OK' };
+}
+
+/**
+ * 切り戻し先の `(targetSha, rollbackVersionId)` が既知の成功履歴と Cloudflare Versions の双方に一致することを検証する。
+ * @param {{
+ *   liveState: ReturnType<typeof deriveLiveDeploymentState>,
+ *   targetSha: string,
+ *   rollbackVersionId: string,
+ *   cfVersions: readonly { id: string, tag?: string | null }[],
+ * }} input
+ */
+export function validateRollbackTarget({
+  liveState,
+  targetSha,
+  rollbackVersionId,
+  cfVersions,
+}) {
+  if (!liveState.ok || liveState.lastDeployed === null) {
+    return { ok: false, reason: 'LIVE_STATE_UNAVAILABLE' };
+  }
+  const normalizedVersionId =
+    typeof rollbackVersionId === 'string' ? rollbackVersionId.trim() : '';
+  if (!isSha40(targetSha) || normalizedVersionId.length === 0) {
+    return { ok: false, reason: 'INVALID_ROLLBACK_INPUT' };
+  }
+  const history = Array.isArray(liveState.succeeded) ? liveState.succeeded : [];
+  const matchedHistory = history.find(
+    (entry) =>
+      entry.sha === targetSha && entry.cfVersionId === normalizedVersionId,
+  );
+  if (!matchedHistory) {
+    return { ok: false, reason: 'ROLLBACK_TARGET_PAIR_NOT_IN_HISTORY' };
+  }
+  const matchedCloudflareVersion = cfVersions.some(
+    (v) => v && v.id === normalizedVersionId,
+  );
+  if (!matchedCloudflareVersion) {
+    return { ok: false, reason: 'ROLLBACK_VERSION_NOT_FOUND_ON_CLOUDFLARE' };
+  }
+  return { ok: true, reason: 'OK', matchedHistory };
+}
+
+/**
+ * 手動 reconcile での未配信解消（failure 記録）が許可されるかを厳格に判定する。
+ * 複数一致（CONFLICT_MULTIPLE_MATCHES）や API 異常・対象 ID 未指定の一括消去は拒否する。
+ * @param {{
+ *   deploymentId: number,
+ *   recoveryAction: string,
+ *   confirmNotDeployed: boolean,
+ *   targetDeploymentId: number | null,
+ *   reason: string,
+ *   cfApiError: boolean,
+ * }} input
+ */
+export function evaluateManualReconcileOverride({
+  deploymentId,
+  recoveryAction,
+  confirmNotDeployed,
+  targetDeploymentId,
+  reason,
+  cfApiError,
+}) {
+  if (!confirmNotDeployed) {
+    return { allowed: false, reason: 'CONFIRM_NOT_SET' };
+  }
+  if (cfApiError) {
+    return { allowed: false, reason: 'CF_API_ERROR' };
+  }
+  if (typeof reason !== 'string' || reason.trim().length === 0) {
+    return { allowed: false, reason: 'OVERRIDE_REASON_REQUIRED' };
+  }
+  if (
+    !Number.isInteger(targetDeploymentId) ||
+    targetDeploymentId !== deploymentId
+  ) {
+    return { allowed: false, reason: 'TARGET_DEPLOYMENT_ID_MISMATCH' };
+  }
+  if (recoveryAction !== 'INDETERMINATE') {
+    return {
+      allowed: false,
+      reason:
+        recoveryAction === 'CONFLICT_MULTIPLE_MATCHES'
+          ? 'CANNOT_OVERRIDE_MULTIPLE_CF_MATCHES'
+          : 'OVERRIDE_NOT_APPLICABLE',
+    };
+  }
+  return { allowed: true, reason: 'OK' };
 }

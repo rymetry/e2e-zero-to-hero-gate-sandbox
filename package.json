@@ -1,0 +1,5 @@
+{
+  "name": "gate-sandbox",
+  "private": true,
+  "packageManager": "pnpm@10.8.0"
+}

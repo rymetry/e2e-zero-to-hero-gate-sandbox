@@ -1,3 +1,13 @@
+import {
+  DEPLOY_RECORD_ENVIRONMENT,
+  DEPLOY_RECORD_SCHEMA,
+  extractRealCfDeploymentMeta,
+  parseDeploymentPayload,
+  parseStrictIsoMs,
+} from './release-shared.mjs';
+
+export { DEPLOY_RECORD_ENVIRONMENT, DEPLOY_RECORD_SCHEMA };
+
 /**
  * @typedef {'forward' | 'early-deploy' | 'rollback'} DeployMode
  * @typedef {'success' | 'failure' | 'aborted' | 'in_progress' | 'missing' | 'unknown'} DeployStatus
@@ -39,6 +49,13 @@
  *   title: string,
  *   authorLogin?: string | null,
  * }} IncludedPullRequest
+ *
+ * @typedef {{
+ *   prs: readonly IncludedPullRequest[],
+ *   lookupFailedCount?: number,
+ *   truncatedCount?: number,
+ *   historyError?: string | null,
+ * }} IncludedPullRequestsResult
  *
  * @typedef {{
  *   deployEventId: string,
@@ -120,8 +137,6 @@
  * }} ReminderAction
  */
 
-export const DEPLOY_RECORD_ENVIRONMENT = 'production-release';
-export const DEPLOY_RECORD_SCHEMA = 'deploy-record-v2';
 export const POST_DEPLOY_BOT_LOGIN = 'github-actions[bot]';
 export const POST_DEPLOY_LABEL = 'post-deploy-check';
 export const TRACKING_ISSUE_MARKER = '<!-- post-deploy-check:deployments -->';
@@ -193,32 +208,14 @@ function normalizeSha40(value) {
   return SHA40_PATTERN.test(normalized) ? normalized : null;
 }
 
-/** @param {unknown} value */
-function normalizeIsoTimestamp(value) {
-  const str = nonEmptyString(value);
-  if (!str) return null;
-  return Number.isNaN(Date.parse(str)) ? null : str;
-}
-
 /**
  * GitHub Deployment の payload（オブジェクトまたは JSON 文字列）を安全に解釈する。
  * @param {unknown} rawPayload
  * @returns {DeployRecordV2Payload | null}
  */
 export function parseDeployRecordPayload(rawPayload) {
-  let current = rawPayload;
-  for (let pass = 0; pass < 2 && typeof current === 'string'; pass += 1) {
-    const trimmed = current.trim();
-    if (!trimmed) return null;
-    try {
-      current = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-  }
-  return isPlainObject(current)
-    ? /** @type {DeployRecordV2Payload} */ (current)
-    : null;
+  const parsed = parseDeploymentPayload(rawPayload);
+  return parsed ? /** @type {DeployRecordV2Payload} */ (parsed) : null;
 }
 
 /**
@@ -228,27 +225,15 @@ export function parseDeployRecordPayload(rawPayload) {
  * @returns {{ cfDeployedAt: string | null, cloudflareVersionId: string | null, cloudflareDeploymentId: string | null }}
  */
 export function parseDeployStatusDescription(description) {
-  if (typeof description !== 'string' || description.trim().length === 0) {
-    return {
-      cfDeployedAt: null,
-      cloudflareVersionId: null,
-      cloudflareDeploymentId: null,
-    };
-  }
-  const atMatch = /(?:^|\s)at=([^\s]+)/.exec(description);
-  const verMatch = /(?:^|\s)ver=([^\s]+)/.exec(description);
-  const depMatch = /(?:^|\s)dep=([^\s]+)/.exec(description);
-
-  const cfDeployedAt = atMatch ? normalizeIsoTimestamp(atMatch[1]) : null;
-  const rawVer = verMatch ? verMatch[1] : null;
-  const rawDep = depMatch ? depMatch[1] : null;
-
+  const meta = extractRealCfDeploymentMeta({
+    deployMode: null,
+    latestDescription: description ?? null,
+    payload: null,
+  });
   return {
-    cfDeployedAt,
-    cloudflareVersionId:
-      rawVer && rawVer !== 'none' && rawVer !== '-' ? rawVer : null,
-    cloudflareDeploymentId:
-      rawDep && rawDep !== 'none' && rawDep !== '-' ? rawDep : null,
+    cfDeployedAt: meta.cfDeployedAt,
+    cloudflareVersionId: meta.cfVersionId,
+    cloudflareDeploymentId: meta.cfDeploymentId,
   };
 }
 
@@ -366,19 +351,12 @@ export function collectActualDeploymentTargets({
       nonEmptyString(payload.deployRequestId) ??
       `gh-deployment-${dep.id}`;
 
-    const statusMeta = parseDeployStatusDescription(dep.latestDescription);
-    const deployedAt =
-      statusMeta.cfDeployedAt ??
-      normalizeIsoTimestamp(payload.cfDeployedAt) ??
-      normalizeIsoTimestamp(dep.latestStatusCreatedAt) ??
-      normalizeIsoTimestamp(dep.createdAt);
-
-    const cloudflareVersionId =
-      statusMeta.cloudflareVersionId ??
-      nonEmptyString(payload.cloudflareVersionId);
-    const cloudflareDeploymentId =
-      statusMeta.cloudflareDeploymentId ??
-      nonEmptyString(payload.cloudflareDeploymentId);
+    const deployMode = normalizeDeployMode(payload.deployMode);
+    const cfMeta = extractRealCfDeploymentMeta({
+      deployMode,
+      latestDescription: dep.latestDescription ?? null,
+      payload,
+    });
 
     const githubDeploymentId =
       Number.isInteger(dep.id) && dep.id > 0 ? dep.id : null;
@@ -387,15 +365,15 @@ export function collectActualDeploymentTargets({
       deployEventId,
       targetSha,
       baseDeployedSha: normalizeSha40(payload.baseDeployedSha),
-      deployMode: normalizeDeployMode(payload.deployMode),
+      deployMode,
       deployStatus: 'success',
       preReleaseDecision: normalizePreReleaseDecision(
         payload.preReleaseDecision,
       ),
-      cloudflareVersionId,
-      cloudflareDeploymentId,
+      cloudflareVersionId: cfMeta.cfVersionId,
+      cloudflareDeploymentId: cfMeta.cfDeploymentId,
       githubDeploymentId,
-      deployedAt,
+      deployedAt: cfMeta.cfDeployedAt,
       rollbackFromSha: normalizeSha40(payload.rollbackFromSha),
       rollbackToVersionId: nonEmptyString(payload.rollbackToVersionId),
       reason: typeof payload.reason === 'string' ? payload.reason : '',
@@ -403,8 +381,8 @@ export function collectActualDeploymentTargets({
   }
 
   return [...byEventId.values()].sort((a, b) => {
-    const ta = a.deployedAt ? Date.parse(a.deployedAt) : 0;
-    const tb = b.deployedAt ? Date.parse(b.deployedAt) : 0;
+    const ta = a.deployedAt ? (parseStrictIsoMs(a.deployedAt) ?? 0) : 0;
+    const tb = b.deployedAt ? (parseStrictIsoMs(b.deployedAt) ?? 0) : 0;
     if (ta !== tb) return ta - tb;
     const ga = a.githubDeploymentId ?? 0;
     const gb = b.githubDeploymentId ?? 0;
@@ -556,6 +534,9 @@ export function classifyPostDeployObservation(observation) {
  * @param {{
  *   siteUrl?: string,
  *   includedPullRequests?: readonly IncludedPullRequest[],
+ *   lookupFailedCount?: number,
+ *   truncatedCount?: number,
+ *   historyError?: string | null,
  *   liveRunningSha?: string | null,
  * }} [extra]
  */
@@ -565,6 +546,21 @@ export function renderReminderComment(target, extra = {}) {
     extra.siteUrl || 'https://e2e-zero-to-hero.rymetry.workers.dev';
   const buildInfoUrl = `${siteUrl.replace(/\/$/, '')}/build-info.json`;
   const pullRequests = extra.includedPullRequests ?? [];
+  const lookupFailedCount =
+    typeof extra.lookupFailedCount === 'number' && extra.lookupFailedCount > 0
+      ? extra.lookupFailedCount
+      : 0;
+  const truncatedCount =
+    typeof extra.truncatedCount === 'number' && extra.truncatedCount > 0
+      ? extra.truncatedCount
+      : 0;
+  const historyError =
+    typeof extra.historyError === 'string' &&
+    extra.historyError.trim().length > 0
+      ? extra.historyError.trim()
+      : null;
+  const hasIncompletePrList =
+    lookupFailedCount > 0 || truncatedCount > 0 || historyError !== null;
   const dependabotCount = pullRequests.filter(
     (pr) => pr.authorLogin === 'dependabot[bot]',
   ).length;
@@ -614,11 +610,32 @@ export function renderReminderComment(target, extra = {}) {
     );
   }
 
-  if (pullRequests.length > 0) {
-    lines.push(
-      '',
-      `#### この配信に含まれる PR（${pullRequests.length} 件、うち Dependabot ${dependabotCount} 件）`,
-    );
+  if (pullRequests.length > 0 || hasIncompletePrList) {
+    const heading = hasIncompletePrList
+      ? pullRequests.length > 0
+        ? `#### この配信に含まれる PR（一部のみ取得: ${pullRequests.length} 件、うち Dependabot ${dependabotCount} 件）`
+        : '#### この配信に含まれる PR（一部または全件が未取得）'
+      : `#### この配信に含まれる PR（${pullRequests.length} 件、うち Dependabot ${dependabotCount} 件）`;
+    lines.push('', heading);
+    if (hasIncompletePrList) {
+      /** @type {string[]} */
+      const warnings = [];
+      if (historyError) {
+        warnings.push(`履歴照会エラー: ${historyError}`);
+      }
+      if (lookupFailedCount > 0) {
+        warnings.push(`PR 照会失敗: ${lookupFailedCount} コミット`);
+      }
+      if (truncatedCount > 0) {
+        warnings.push(`上限により未照会: ${truncatedCount} コミット`);
+      }
+      const rangeRef = target.baseDeployedSha
+        ? `${target.baseDeployedSha}..${target.targetSha}`
+        : target.targetSha;
+      lines.push(
+        `> **注意（PR 一覧が不完全です）**: ${warnings.join(' / ')}。完全な一覧は \`git log --first-parent --oneline ${rangeRef}\` 等で直接確認してください。`,
+      );
+    }
     for (const pr of pullRequests) {
       const botNote =
         pr.authorLogin === 'dependabot[bot]' ? ' [Dependabot]' : '';
@@ -654,6 +671,52 @@ export function renderTrackingIssueBody() {
 }
 
 /**
+ * @param {readonly IncludedPullRequest[] | IncludedPullRequestsResult | undefined} entry
+ * @returns {{
+ *   prs: readonly IncludedPullRequest[],
+ *   lookupFailedCount: number,
+ *   truncatedCount: number,
+ *   historyError: string | null,
+ * }}
+ */
+function normalizeIncludedPrsEntry(entry) {
+  if (!entry) {
+    return {
+      prs: [],
+      lookupFailedCount: 0,
+      truncatedCount: 0,
+      historyError: null,
+    };
+  }
+  if (Array.isArray(entry)) {
+    return {
+      prs: entry,
+      lookupFailedCount: 0,
+      truncatedCount: 0,
+      historyError: null,
+    };
+  }
+  const result = /** @type {IncludedPullRequestsResult} */ (entry);
+  return {
+    prs: Array.isArray(result.prs) ? result.prs : [],
+    lookupFailedCount:
+      typeof result.lookupFailedCount === 'number' &&
+      result.lookupFailedCount > 0
+        ? result.lookupFailedCount
+        : 0,
+    truncatedCount:
+      typeof result.truncatedCount === 'number' && result.truncatedCount > 0
+        ? result.truncatedCount
+        : 0,
+    historyError:
+      typeof result.historyError === 'string' &&
+      result.historyError.trim().length > 0
+        ? result.historyError.trim()
+        : null,
+  };
+}
+
+/**
  * 既存コメント（open/closed を含む全追跡 Issue の履歴）を確認し、
  * 未通知の実配信イベントだけに対する投稿計画（冪等）を返す。
  * @param {{
@@ -662,7 +725,7 @@ export function renderTrackingIssueBody() {
  *   trackingIssueComments?: readonly GitHubComment[],
  *   allTrackingIssueComments?: readonly GitHubComment[],
  *   historicalNotifiedKeys?: Iterable<string>,
- *   includedPrsByEventId?: Readonly<Record<string, readonly IncludedPullRequest[]>>,
+ *   includedPrsByEventId?: Readonly<Record<string, readonly IncludedPullRequest[] | IncludedPullRequestsResult>>,
  *   liveRunningSha?: string | null,
  *   siteUrl?: string,
  *   botLogin?: string,
@@ -706,12 +769,18 @@ export function planPostDeployReminders({
     const key = `${target.deployEventId}:${target.targetSha}`;
     if (alreadyNotified.has(key)) continue;
     alreadyNotified.add(key);
+    const includedPrs = normalizeIncludedPrsEntry(
+      includedPrsByEventId[target.deployEventId],
+    );
     pending.push({
       deployEventId: target.deployEventId,
       targetSha: target.targetSha,
       body: renderReminderComment(target, {
         siteUrl,
-        includedPullRequests: includedPrsByEventId[target.deployEventId] ?? [],
+        includedPullRequests: includedPrs.prs,
+        lookupFailedCount: includedPrs.lookupFailedCount,
+        truncatedCount: includedPrs.truncatedCount,
+        historyError: includedPrs.historyError,
         liveRunningSha,
       }),
     });

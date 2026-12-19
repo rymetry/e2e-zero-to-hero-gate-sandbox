@@ -14,6 +14,8 @@ import {
   planPostDeployReminders,
 } from './lib/post-deploy-reminder.mjs';
 
+const INCLUDED_PR_LOOKUP_LIMIT = 50;
+
 const PRODUCTION_DEPLOYMENTS_QUERY = `
 query($owner: String!, $name: String!, $environment: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -156,8 +158,25 @@ function fetchProductionReleaseDeployments(owner, name) {
   return deployments;
 }
 
+/**
+ * @param {string | null} baseDeployedSha
+ * @param {string} targetSha
+ * @returns {{
+ *   prs: Array<{ number: number, title: string, authorLogin: string }>,
+ *   lookupFailedCount: number,
+ *   truncatedCount: number,
+ *   historyError: string | null,
+ * }}
+ */
 function collectIncludedPrs(baseDeployedSha, targetSha) {
-  if (!baseDeployedSha || baseDeployedSha === targetSha) return [];
+  if (!baseDeployedSha || baseDeployedSha === targetSha) {
+    return {
+      prs: [],
+      lookupFailedCount: 0,
+      truncatedCount: 0,
+      historyError: null,
+    };
+  }
   let shas = [];
   try {
     execFileSync(
@@ -172,13 +191,22 @@ function collectIncludedPrs(baseDeployedSha, targetSha) {
       `${baseDeployedSha}..${targetSha}`,
     ]);
     shas = raw ? raw.split(/\r?\n/).filter(Boolean) : [];
-  } catch {
-    return [];
+  } catch (error) {
+    return {
+      prs: [],
+      lookupFailedCount: 0,
+      truncatedCount: 0,
+      historyError: `前回実配信 SHA（${baseDeployedSha.slice(0, 7)}）から対象 SHA（${targetSha.slice(0, 7)}）までの git 履歴を照会できませんでした（${formatError(error)}）`,
+    };
   }
+
+  const targetShas = shas.slice(0, INCLUDED_PR_LOOKUP_LIMIT);
+  const truncatedCount = Math.max(0, shas.length - targetShas.length);
 
   /** @type {Map<number, { number: number, title: string, authorLogin: string }>} */
   const prMap = new Map();
-  for (const sha of shas) {
+  let lookupFailedCount = 0;
+  for (const sha of targetShas) {
     try {
       const pulls = collectPages((page) =>
         gh([
@@ -195,10 +223,15 @@ function collectIncludedPrs(baseDeployedSha, targetSha) {
         });
       }
     } catch {
-      // 個別 PR 照会失敗は通知全体を抑止しない。
+      lookupFailedCount += 1;
     }
   }
-  return [...prMap.values()].sort((a, b) => a.number - b.number);
+  return {
+    prs: [...prMap.values()].sort((a, b) => a.number - b.number),
+    lookupFailedCount,
+    truncatedCount,
+    historyError: null,
+  };
 }
 
 async function fetchLiveRunningSha(siteUrl) {
@@ -271,7 +304,7 @@ async function main(argv) {
       !alreadyNotified.has(`${target.deployEventId}:${target.targetSha}`),
   );
 
-  /** @type {Record<string, Array<{ number: number, title: string, authorLogin: string }>>} */
+  /** @type {Record<string, ReturnType<typeof collectIncludedPrs>>} */
   const includedPrsByEventId = {};
   for (const target of unnotifiedTargets) {
     if (target.deployMode === 'rollback') continue;

@@ -132,7 +132,7 @@ const WORKFLOW_FILE_PATTERN = /^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/;
 const ACTION_USES_LINE_PATTERN =
   /^([ \t]*(?:-[ \t]+)?uses:[ \t]+)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(\/[A-Za-z0-9_./-]+)?@([0-9a-f]{40})[ \t]+#[ \t]+(v[^\s#]+)[ \t]*$/;
 const BLOCK_SCALAR_START_PATTERN =
-  /^([ \t]*(?:-[ \t]+)?)(?!#).*:[ \t]*[|>][+-]?(?:[ \t]+#.*)?[ \t]*$/;
+  /^([ \t]*(?:-[ \t]+)?)(?![ \t]*#).*:[ \t]*[|>][+-]?(?:[ \t]+#.*)?[ \t]*$/;
 
 /** @param {unknown} value */
 function isPlainObject(value) {

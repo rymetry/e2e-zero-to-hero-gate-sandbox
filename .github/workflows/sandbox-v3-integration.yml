@@ -6,45 +6,58 @@ on:
         type: choice
         required: true
         options:
-          - verify-auto
-          - stop-sibling-test
-          - pr-guide-test
-      pr_number:
-        type: string
-        default: ""
-permissions:
-  contents: read
-  issues: read
-  pull-requests: write
-  checks: read
-  actions: read
-  deployments: read
+          - artifact-e2e-dryrun
+          - token-api-probe
+          - post-deploy-dryrun
+
+permissions: {}
+
 jobs:
-  verify-auto:
-    if: inputs.test_mode == 'verify-auto'
+  verify-and-build:
+    if: inputs.test_mode == 'artifact-e2e-dryrun'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
+      deployments: read
+    outputs:
+      should_deploy: ${{ steps.gate.outputs.should_deploy }}
+      target_sha: ${{ steps.gate.outputs.target_sha }}
+      deploy_mode: ${{ steps.gate.outputs.deploy_mode }}
+      deploy_request_id: ${{ steps.gate.outputs.deploy_request_id }}
+      pr_number: ${{ steps.gate.outputs.pr_number }}
+      candidate_kind: ${{ steps.gate.outputs.candidate_kind }}
+      skip_reason: ${{ steps.gate.outputs.skip_reason }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
           fetch-depth: 0
+          path: .gate
           persist-credentials: false
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
+
       - name: Run real deploy-production verify-and-build
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           DEPLOY_MODE: auto
-          GIT_CWD: .
+          GIT_CWD: .gate
           RELEASE_HOLD_ISSUE_NUMBER: "1"
           RELEASE_OWNERS: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          node scripts/deploy-production.mjs verify-and-build
-      - name: Print gate outputs and summary
+          node .gate/scripts/deploy-production.mjs verify-and-build
+
+      - name: Print gate outputs
         env:
           SHOULD_DEPLOY: ${{ steps.gate.outputs.should_deploy }}
           TARGET_SHA: ${{ steps.gate.outputs.target_sha }}
@@ -53,90 +66,155 @@ jobs:
           SKIP_REASON: ${{ steps.gate.outputs.skip_reason }}
         run: |
           echo "RESULT should_deploy=${SHOULD_DEPLOY} target_sha=${TARGET_SHA} pr_number=${PR_NUMBER} kind=${CANDIDATE_KIND} skip_reason=${SKIP_REASON}"
-          cat "$GITHUB_STEP_SUMMARY" || true
 
-  sibling-job:
-    if: inputs.test_mode == 'stop-sibling-test'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Stay in_progress briefly so deploy job checks same-run sibling non-exclusion
+      - name: Build static dist and write manifest into non-hidden deploy-artifact
+        id: manifest
+        if: steps.gate.outputs.should_deploy == 'true'
+        env:
+          BUILD_GIT_SHA: ${{ steps.gate.outputs.target_sha }}
+          DEPLOY_REQUEST_ID: ${{ steps.gate.outputs.deploy_request_id }}
+          DIST_DIR: .target/dist
+          MANIFEST_OUT: deploy-artifact/deploy-manifest.json
+          WRANGLER_CONFIG: .gate/wrangler.jsonc
+          TARGET_SHA: ${{ steps.gate.outputs.target_sha }}
+          DEPLOY_MODE: ${{ steps.gate.outputs.deploy_mode }}
         run: |
-          echo "SIBLING_START at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          sleep 20
-          echo "SIBLING_END at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          set -euo pipefail
+          mkdir -p .target/dist deploy-artifact
+          printf '<!doctype html><title>sandbox</title><p>ok</p>\n' > .target/dist/index.html
+          (cd .target && node ../.gate/scripts/write-build-info.mjs)
+          cp -R .target/dist deploy-artifact/dist
+          node .gate/scripts/deploy-production.mjs write-artifact-manifest
 
-  deploy:
-    if: inputs.test_mode == 'stop-sibling-test'
+      - name: Upload verified build bundle from deploy-artifact
+        if: steps.gate.outputs.should_deploy == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandbox-deploy-bundle-${{ github.run_id }}
+          path: deploy-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy-dryrun:
+    needs: verify-and-build
+    if: inputs.test_mode == 'artifact-e2e-dryrun' && needs.verify-and-build.outputs.should_deploy == 'true'
     runs-on: ubuntu-latest
     environment:
       name: production
       deployment: false
-    concurrency:
-      group: production-deploy
-      queue: max
-      cancel-in-progress: false
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/heads/main
+          path: .gate
           persist-credentials: false
+
+      - name: Download verified build bundle into deploy-bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandbox-deploy-bundle-${{ github.run_id }}
+          path: deploy-bundle
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: .gate/package.json
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-      - name: Verify exact (runId, jobId) exclusion while same-run sibling is active vs finished
+
+      - name: Verify downloaded manifest and file SHA-256 hashes
+        env:
+          EXPECTED_MANIFEST_SHA256: ${{ needs.verify-and-build.outputs.manifest_sha256 }}
+          TARGET_SHA: ${{ needs.verify-and-build.outputs.target_sha }}
+          DEPLOY_MODE: ${{ needs.verify-and-build.outputs.deploy_mode }}
+          DEPLOY_REQUEST_ID: ${{ needs.verify-and-build.outputs.deploy_request_id }}
+        run: |
+          node --input-type=module - <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { verifyArtifactManifestBinding } from './.gate/scripts/lib/deploy-gate.mjs';
+
+          const raw = readFileSync('deploy-bundle/deploy-manifest.json', 'utf8');
+          const actualHash = createHash('sha256').update(raw, 'utf8').digest('hex');
+          const manifest = JSON.parse(raw);
+          const check = verifyArtifactManifestBinding({
+            expectedManifestSha256: process.env.EXPECTED_MANIFEST_SHA256,
+            actualManifestSha256: actualHash,
+            expectedTargetSha: process.env.TARGET_SHA,
+            manifestTargetSha: manifest.targetSha,
+            expectedDeployMode: process.env.DEPLOY_MODE,
+            manifestDeployMode: manifest.deployMode,
+            expectedDeployRequestId: process.env.DEPLOY_REQUEST_ID,
+            manifestDeployRequestId: manifest.deployRequestId,
+          });
+          if (!check.ok) throw new Error(`Manifest mismatch: ${check.reason}`);
+          for (const [relPath, expectedFileHash] of Object.entries(manifest.files)) {
+            const actualFileHash = createHash('sha256').update(readFileSync(join('deploy-bundle/dist', relPath))).digest('hex');
+            if (actualFileHash !== expectedFileHash) throw new Error(`File hash mismatch: ${relPath}`);
+          }
+          console.log(`MANIFEST_VERIFIED files=${Object.keys(manifest.files).length} targetSha=${manifest.targetSha} sha256=${actualHash.slice(0, 12)}`);
+          NODE
+
+      - name: Install isolated deploy-only Wrangler without lifecycle scripts
+        run: |
+          set -euo pipefail
+          pnpm --dir .gate/.github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+
+      - name: Run isolated Wrangler deploy --dry-run
+        env:
+          TARGET_SHA: ${{ needs.verify-and-build.outputs.target_sha }}
+          DEPLOY_MODE: ${{ needs.verify-and-build.outputs.deploy_mode }}
+          DEPLOY_REQUEST_ID: ${{ needs.verify-and-build.outputs.deploy_request_id }}
+        run: |
+          set -euo pipefail
+          .gate/.github/wrangler/node_modules/.bin/wrangler deploy \
+            --dry-run \
+            --config .gate/wrangler.jsonc \
+            --assets deploy-bundle/dist \
+            --tag "$DEPLOY_REQUEST_ID" \
+            --message "deployRequestId=${DEPLOY_REQUEST_ID} mode=${DEPLOY_MODE} targetSha=${TARGET_SHA}" \
+            --outdir /tmp/wrangler-sandbox-dryrun
+          echo "WRANGLER_DRYRUN_OK requestId=${DEPLOY_REQUEST_ID}"
+
+  token-api-probe:
+    if: inputs.test_mode == 'token-api-probe'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Probe GITHUB_TOKEN with actions:read on workflows, variables, and runs APIs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           SELF_RUN_ID: ${{ github.run_id }}
         run: |
-          node --input-type=module - <<'NODE'
-          import { execFileSync } from 'node:child_process';
-          import { evaluateHoldIssue, evaluateStopConfirmation } from './scripts/lib/deploy-gate.mjs';
+          set +e
+          echo "=== WORKFLOW API ==="
+          gh api "repos/${GH_REPO}/actions/workflows/pr-verification.yml" --jq '{name, state}'
+          echo "WORKFLOW_EXIT=$?"
+          echo "=== VARIABLE API (existing) ==="
+          gh api "repos/${GH_REPO}/actions/variables/RELEASE_HOLD_ISSUE_NUMBER"
+          echo "VAR_EXISTING_EXIT=$?"
+          echo "=== VARIABLE API (missing) ==="
+          gh api "repos/${GH_REPO}/actions/variables/DEPENDABOT_AUTO_MERGE_PAUSED"
+          echo "VAR_MISSING_EXIT=$?"
+          echo "=== RUN API ==="
+          gh api "repos/${GH_REPO}/actions/runs/${SELF_RUN_ID}" --jq '{id, status}'
+          echo "RUN_EXIT=$?"
 
-          const repo = process.env.GH_REPO;
-          const [owner, name] = repo.split('/');
-          const selfRunId = Number(process.env.SELF_RUN_ID);
-          const ghJson = (args) => JSON.parse(execFileSync('gh', args, { encoding: 'utf8' }));
-
-          function pollOnce(label) {
-            const issue = ghJson(['api', `repos/${repo}/issues/1`]);
-            const holdState = evaluateHoldIssue(
-              { repo, number: issue.number, isPullRequest: Boolean(issue.pull_request), author: issue.user?.login, state: issue.state },
-              { expectedRepo: repo, expectedIssueNumber: 1, owners: [owner] },
-            );
-            const jobsResp = ghJson(['api', `repos/${repo}/actions/runs/${selfRunId}/jobs?per_page=100`]);
-            const jobs = jobsResp.jobs.map((j) => ({
-              workflowPath: '.github/workflows/deploy-production-manual.yml',
-              runId: selfRunId,
-              jobId: j.id,
-              jobName: j.name,
-              status: j.status,
-            }));
-            const selfJob = jobs.find((j) => j.jobName === 'deploy' && j.status === 'in_progress');
-            const stop = evaluateStopConfirmation({
-              holdState,
-              deployments: [],
-              activeDeployJobs: jobs,
-              excludeSelf: selfJob ? { runId: selfRunId, jobId: selfJob.jobId } : null,
-            });
-            console.log(`${label} selfJobId=${selfJob?.jobId} status=${stop.status} otherJobs=${JSON.stringify(stop.otherActiveJobs.map((j) => ({ jobId: j.jobId, jobName: j.jobName })))}`);
-            return stop;
-          }
-
-          const phaseA = pollOnce('PHASE_A_WITH_SIBLING');
-          if (phaseA.status !== 'STOP_PENDING_IN_FLIGHT') {
-            throw new Error(`Expected STOP_PENDING_IN_FLIGHT while same-run sibling active, got ${phaseA.status}`);
-          }
-          await new Promise((r) => setTimeout(r, 25000));
-          const phaseB = pollOnce('PHASE_B_AFTER_SIBLING');
-          if (phaseB.status !== 'STOP_CONFIRMED') {
-            throw new Error(`Expected STOP_CONFIRMED after sibling finished, got ${phaseB.status}`);
-          }
-          NODE
-
-  pr-guide:
-    if: inputs.test_mode == 'pr-guide-test'
+  post-deploy-dryrun:
+    if: inputs.test_mode == 'post-deploy-dryrun'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      deployments: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -146,13 +224,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-      - name: Run real pr-verification-check.mjs against sandbox PR
+      - name: Run post-deploy-remind dry-run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ inputs.pr_number }}
-          RELEASE_HOLD_ISSUE_NUMBER: "1"
-          RELEASE_OWNERS: ${{ github.repository_owner }}
         run: |
-          set -euo pipefail
-          node scripts/pr-verification-check.mjs --pr "$PR_NUMBER"
+          node scripts/post-deploy-remind.mjs --dry-run
