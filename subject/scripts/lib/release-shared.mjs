@@ -745,6 +745,25 @@ function splitMarkdownTableCells(row) {
 }
 
 /**
+ * 装飾で正本と見分けがつかない行を検出する。公開許可には必ず原文を使う。
+ * @param {string} label
+ */
+function visibleReleaseLabel(label) {
+  return label
+    .replace(/&#(?:x([\da-f]{1,6})|(\d{1,7}));/gi, (raw, hex, decimal) => {
+      const point = hex ? Number.parseInt(hex, 16) : Number(decimal);
+      return point <= 0x10ffff ? String.fromCodePoint(point) : raw;
+    })
+    .replace(
+      /\[([^[\]]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]]*\])?/g,
+      '$1',
+    )
+    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/[\p{Cf}*_~\x60]/gu, '')
+    .trim();
+}
+
+/**
  * 必須欄と同じ名前に見える装飾行や、区切りが欠けた行は重複を見落とすため拒否する。
  * @param {string[]} lines
  * @param {Set<string>} fields
@@ -756,14 +775,7 @@ function readReleaseRows(lines, fields) {
     if (!line.includes('|')) continue;
     const raw = line.trim();
     const [label, ...cells] = splitMarkdownTableCells(raw);
-    const key = label
-      .replace(
-        /\[([^[\]]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]]*\])?/g,
-        '$1',
-      )
-      .replace(/<\/?[a-z][^>]*>/gi, '')
-      .replace(/[\p{Cf}*_~\x60]/gu, '')
-      .trim();
+    const key = visibleReleaseLabel(label);
     if (!fields.has(key)) continue;
     if (
       rows.has(key) ||
@@ -795,14 +807,13 @@ export function findMemoSection(visibleBody) {
   let start = -1;
   let end = lines.length;
   for (const [index, line] of lines.entries()) {
-    if (MEMO_HEADING_PATTERN.test(line)) {
+    if (!NEXT_HEADING_PATTERN.test(line)) continue;
+    if (MEMO_HEADING_PATTERN.test(visibleReleaseLabel(line))) {
+      if (!MEMO_HEADING_PATTERN.test(line))
+        return { ok: false, reason: 'INVALID_MEMO_HEADING' };
       if (start >= 0) return { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' };
       start = index + 1;
-    } else if (
-      start >= 0 &&
-      end === lines.length &&
-      NEXT_HEADING_PATTERN.test(line)
-    ) {
+    } else if (start >= 0 && end === lines.length) {
       end = index;
     }
   }
@@ -822,6 +833,7 @@ export function findMemoSection(visibleBody) {
  *       reason:
  *         | 'EMPTY_PR_BODY'
  *         | 'MISSING_MEMO_SECTION'
+ *         | 'INVALID_MEMO_HEADING'
  *         | 'MULTIPLE_MEMO_SECTIONS'
  *         | 'DUPLICATE_MEMO_ROW',
  *     }

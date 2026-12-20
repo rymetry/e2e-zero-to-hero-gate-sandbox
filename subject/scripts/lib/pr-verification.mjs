@@ -1461,6 +1461,8 @@ export function evaluateAutoDeployReadiness({
     MISSING_MEMO_SECTION: evaluation.hasComments
       ? 'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）'
       : 'PR 本文の ### 差分検証メモに有効な記録がない',
+    INVALID_MEMO_HEADING:
+      'PR 本文の見出しは装飾せず ### 差分検証メモ と記入してください',
     MULTIPLE_MEMO_SECTIONS:
       'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
     DUPLICATE_MEMO_ROW: 'PR 本文の ### 差分検証メモに重複した項目行がある',
