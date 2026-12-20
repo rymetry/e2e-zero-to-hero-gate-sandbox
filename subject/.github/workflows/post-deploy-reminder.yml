@@ -1,0 +1,42 @@
+name: Post-deploy reminder
+
+on:
+  schedule:
+    - cron: '41 * * * *' # 毎時 41 分（直接起動漏れや部分失敗時の補完）
+  workflow_dispatch:
+
+permissions: {}
+
+# 観点 18 リマインドの投稿をこの単一ワークフローへ集約し、直接起動と定期補完の同時実行による重複投稿を防ぐ。
+concurrency:
+  group: post-deploy-reminder
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      deployments: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+      SITE_URL: ${{ vars.SITE_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Ensure the post-deploy-check label
+        run: gh label create post-deploy-check --force --color fbca04 --description '配信後の公開環境確認（観点 18）'
+
+      - name: Reconcile Viewpoint 18 reminders for actual production deployments
+        run: node scripts/post-deploy-remind.mjs

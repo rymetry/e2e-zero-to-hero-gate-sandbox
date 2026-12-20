@@ -1,0 +1,40 @@
+name: Release watch
+
+on:
+  schedule:
+    - cron: '0 0 * * 1' # 毎週月曜 09:00 JST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: release-watch
+  cancel-in-progress: false
+
+# Actions はコミットの SHA で固定する。更新は Dependabot(.github/dependabot.yml)が提案する。
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Ensure the docs-sync label
+        run: gh label create docs-sync --force --color 0075ca --description '上流 e2e リリース追従'
+
+      - name: Compare releases with the lock
+        # Issue 本文の上限は 65536 文字なので、1 行目の管理マーカーの分を空けて省略する
+        run: node scripts/release-diff.mjs --json --max-chars 60000 > release-diff.json
+
+      - name: Create or update the release issue
+        run: node scripts/release-issue.mjs release-diff.json

@@ -1,0 +1,85 @@
+name: 公開制御の読み取り検証
+on:
+  push:
+    branches: [codex/verify-gate-78]
+permissions:
+  contents: read
+  issues: read
+  deployments: read
+  pull-requests: read
+  checks: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - subject: deploy-production
+            tests: scripts/deploy-production.test.ts scripts/lib/deploy-gate.test.ts scripts/lib/release-contract.test.ts
+          - subject: deploy-production-manual
+            tests: scripts/deploy-production.test.ts scripts/lib/deploy-gate.test.ts
+          - subject: dependabot-auto-merge
+            tests: scripts/dependabot-auto-merge.test.ts scripts/lib/dependabot-policy.test.ts
+          - subject: dependabot-skill-sync
+            tests: scripts/sync-skills.test.ts scripts/lib/skill-sync-guard.test.ts scripts/lib/skill-sync-manifest.test.ts
+          - subject: post-deploy-reminder
+            tests: scripts/lib/post-deploy-reminder.test.ts
+    name: 読み取り検証 (${{ matrix.subject }})
+    defaults:
+      run:
+        working-directory: subject
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          package_json_file: subject/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: 変更していない本番用定義と処理の検査
+        env:
+          TEST_FILES: ${{ matrix.tests }}
+        run: |
+          cat ../source-commit.txt
+          pnpm exec vitest run scripts/lib/workflow-contracts.test.ts $TEST_FILES
+      - name: 同梱スキルの照合
+        if: matrix.subject == 'dependabot-skill-sync'
+        run: bash .github/scripts/sync-skills.sh --check
+      - name: 隔離環境の記録で配信前の判定のみ実行
+        if: matrix.subject != 'dependabot-skill-sync'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SUBJECT: ${{ matrix.subject }}
+          RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+          RELEASE_OWNERS: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          case "$SUBJECT" in
+            deploy-production)
+              DEPLOY_MODE=auto node scripts/deploy-production.mjs verify-and-build
+              grep -Fx 'should_deploy=false' "$GITHUB_OUTPUT"
+              grep -Fx 'skip_reason=HOLD_OPEN' "$GITHUB_OUTPUT"
+              ;;
+            deploy-production-manual)
+              if DEPLOY_MODE=catch-up DEPLOY_REASON='読み取り検証' node scripts/deploy-production.mjs verify-and-build 2> "$RUNNER_TEMP/result"; then exit 1; fi
+              cat "$RUNNER_TEMP/result"
+              grep -F 'catch-up は現在の保留状態 (OPEN)' "$RUNNER_TEMP/result"
+              ;;
+            dependabot-auto-merge)
+              node scripts/dependabot-auto-merge.mjs --pr 4 --dry-run
+              ;;
+            post-deploy-reminder)
+              node scripts/post-deploy-remind.mjs --dry-run
+              ;;
+            *) exit 1 ;;
+          esac

@@ -1,0 +1,101 @@
+name: PR verification
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+  issue_comment:
+    types: [created, edited, deleted]
+  issues:
+    types: [closed, reopened]
+  workflow_run:
+    workflows: [CI, Deploy Production, Deploy Production (Manual Operations)]
+    types: [completed]
+  deployment_status:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '30 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: '確認対象の PR 番号（空なら main 向けの open PR を全件確認）'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: pr-verification
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  check-pr:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request != null &&
+      github.event.issue.state == 'open' &&
+      github.event.sender.login != 'github-actions[bot]') ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr_number != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      deployments: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+      RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+      RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Update PR verification guide
+        run: node scripts/pr-verification-check.mjs --pr "$PR_NUMBER"
+
+  check-all:
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'issues' &&
+      format('{0}', github.event.issue.number) == vars.RELEASE_HOLD_ISSUE_NUMBER) ||
+      (github.event_name == 'deployment_status' &&
+      github.event.deployment.environment == 'production-release') ||
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      deployments: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+      RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Update verification guides for open PRs
+        run: node scripts/pr-verification-check.mjs --all-open

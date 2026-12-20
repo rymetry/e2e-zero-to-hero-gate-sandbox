@@ -1,0 +1,243 @@
+name: Deploy Production
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17,47 * * * *' # 30 分間隔の定期実行（ベストエフォート・通常 PR / Dependabot 補完＋無人照合）
+
+permissions: {}
+
+jobs:
+  verify-and-build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
+      deployments: read
+    outputs:
+      should_deploy: ${{ steps.gate.outputs.should_deploy }}
+      target_sha: ${{ steps.gate.outputs.target_sha }}
+      deploy_mode: ${{ steps.gate.outputs.deploy_mode }}
+      deploy_request_id: ${{ steps.gate.outputs.deploy_request_id }}
+      base_deployed_sha: ${{ steps.gate.outputs.base_deployed_sha }}
+      pr_number: ${{ steps.gate.outputs.pr_number }}
+      candidate_kind: ${{ steps.gate.outputs.candidate_kind }}
+      hold_event_id: ${{ steps.gate.outputs.hold_event_id }}
+      pr_body_sha256: ${{ steps.gate.outputs.pr_body_sha256 }}
+      pre_release_decision: ${{ steps.gate.outputs.pre_release_decision }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - name: Checkout trusted main scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          path: .gate
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Select highest eligible release candidate
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DEPLOY_MODE: auto
+          GIT_CWD: .gate
+          RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+          RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          node .gate/scripts/deploy-production.mjs verify-and-build
+
+      - name: Checkout pinned target SHA
+        if: steps.gate.outputs.should_deploy == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.gate.outputs.target_sha }}
+          path: .target
+          persist-credentials: false
+
+      - name: Set up pnpm
+        if: steps.gate.outputs.should_deploy == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: .target/package.json
+          cache: true
+          cache_dependency_path: .target/pnpm-lock.yaml
+
+      - name: Verify and build pinned target SHA without production secrets
+        if: steps.gate.outputs.should_deploy == 'true'
+        working-directory: .target
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          BUILD_GIT_SHA: ${{ steps.gate.outputs.target_sha }}
+          DEPLOY_REQUEST_ID: ${{ steps.gate.outputs.deploy_request_id }}
+        run: |
+          set -euo pipefail
+          bash .agents/hooks/self-test.sh
+          pnpm install --frozen-lockfile
+          bash .github/scripts/sync-skills.sh --check
+          pnpm check
+          pnpm test
+          pnpm build
+
+      - name: Write artifact manifest and SHA-256
+        id: manifest
+        if: steps.gate.outputs.should_deploy == 'true'
+        env:
+          DIST_DIR: deploy-artifact/dist
+          MANIFEST_OUT: deploy-artifact/deploy-manifest.json
+          WRANGLER_CONFIG: .target/wrangler.jsonc
+          TARGET_SHA: ${{ steps.gate.outputs.target_sha }}
+          DEPLOY_MODE: ${{ steps.gate.outputs.deploy_mode }}
+          DEPLOY_REQUEST_ID: ${{ steps.gate.outputs.deploy_request_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p deploy-artifact
+          cp -R .target/dist deploy-artifact/dist
+          node .gate/scripts/deploy-production.mjs write-artifact-manifest
+
+      - name: Upload verified build bundle
+        if: steps.gate.outputs.should_deploy == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-deploy-bundle-${{ github.run_id }}
+          path: deploy-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: verify-and-build
+    if: github.ref == 'refs/heads/main' && needs.verify-and-build.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: production-deploy
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
+      deployments: write
+    outputs:
+      outcome: ${{ steps.deploy.outputs.outcome }}
+      github_deployment_id: ${{ steps.deploy.outputs.github_deployment_id }}
+    steps:
+      - name: Checkout trusted main deploy scripts and isolated Wrangler lockfile
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          path: .gate
+          persist-credentials: false
+
+      - name: Download verified build bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-deploy-bundle-${{ github.run_id }}
+          path: deploy-bundle
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: .gate/package.json
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Install isolated deploy-only Wrangler without lifecycle scripts
+        run: |
+          set -euo pipefail
+          pnpm --dir .gate/.github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+
+      - name: Re-verify gate, Dekker fence, and deploy static assets
+        id: deploy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+          RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+          TARGET_SHA: ${{ needs.verify-and-build.outputs.target_sha }}
+          DEPLOY_MODE: ${{ needs.verify-and-build.outputs.deploy_mode }}
+          DEPLOY_REQUEST_ID: ${{ needs.verify-and-build.outputs.deploy_request_id }}
+          BASE_DEPLOYED_SHA: ${{ needs.verify-and-build.outputs.base_deployed_sha }}
+          PR_NUMBER: ${{ needs.verify-and-build.outputs.pr_number }}
+          CANDIDATE_KIND: ${{ needs.verify-and-build.outputs.candidate_kind }}
+          EXPECTED_HOLD_EVENT_ID: ${{ needs.verify-and-build.outputs.hold_event_id }}
+          EXPECTED_PR_BODY_SHA256: ${{ needs.verify-and-build.outputs.pr_body_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.verify-and-build.outputs.manifest_sha256 }}
+          PRE_RELEASE_DECISION: ${{ needs.verify-and-build.outputs.pre_release_decision }}
+          BUNDLE_DIR: deploy-bundle
+          SELF_JOB_NAME: deploy
+        run: |
+          set -euo pipefail
+          node .gate/scripts/deploy-production.mjs deploy
+
+  notify-post-deploy:
+    needs: [verify-and-build, deploy]
+    if: >-
+      needs.verify-and-build.outputs.should_deploy == 'true' &&
+      needs.deploy.result == 'success' &&
+      needs.deploy.outputs.outcome == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      deployments: read
+      actions: write
+    steps:
+      - name: Trigger post-deploy Viewpoint 18 reminder workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run post-deploy-reminder.yml --ref main
+
+  readonly-reconcile:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      deployments: read
+    steps:
+      - name: Checkout trusted main scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Run unattended read-only state and live SHA drift check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+          RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          node scripts/deploy-production.mjs readonly-reconcile
