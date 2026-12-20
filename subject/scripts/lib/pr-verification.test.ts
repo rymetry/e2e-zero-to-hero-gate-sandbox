@@ -7392,6 +7392,24 @@ describe('canonical PR guide', () => {
     },
   );
 
+  it.each([
+    ' ### 差分検証メモ',
+    '   ### 差分検証メモ ###',
+    '### 差分検証メモ ##',
+  ])('shares memo boundaries when reporting source lines for %s', (heading) => {
+    const body = makeV3PrBody({ result: 'CI は赤のまま' }).replace(
+      '### 差分検証メモ',
+      heading,
+    );
+    const line =
+      body.split('\n').findIndex((value) => value.includes('CI は赤のまま')) +
+      1;
+    const guide = render(`${body}\n\n  ## 参考\n| 影響範囲と選定理由 | 失敗 |`);
+    expect(guide).toContain('| マージ後の自動配信見込み | 自動配信対象（');
+    expect(guide).toContain(`PR 本文 ${line} 行目（確認結果・証跡リンク）`);
+    expect(guide).not.toContain('行目（影響範囲と選定理由）');
+  });
+
   it('renders a copyable memo with its own table header', () => {
     const guide = render('');
     expect(guide).toContain(

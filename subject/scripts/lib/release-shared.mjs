@@ -8,7 +8,7 @@ const SHA40_PATTERN = /^[0-9a-f]{40}$/;
 const ISO_UTC_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const MEMO_HEADING_PATTERN =
-  /^ {0,3}###[ \t]+差分検証メモ(?:[ \t]+#+)?[ \t]*\r?$/gm;
+  /^ {0,3}###[ \t]+差分検証メモ(?:[ \t]+#+)?[ \t]*\r?$/;
 const NEXT_HEADING_PATTERN = /^ {0,3}#{1,3}[ \t]+/;
 
 const EMPTY_VALUE_PATTERN = /^[\s|:：\-=_~*`\u2014\u2013・/／、。.,]*$/;
@@ -757,6 +757,10 @@ function readReleaseRows(lines, fields) {
     const raw = line.trim();
     const [label, ...cells] = splitMarkdownTableCells(raw);
     const key = label
+      .replace(
+        /\[([^[\]]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]]*\])?/g,
+        '$1',
+      )
       .replace(/<\/?[a-z][^>]*>/gi, '')
       .replace(/[\p{Cf}*_~\x60]/gu, '')
       .trim();
@@ -779,6 +783,31 @@ function readReleaseRows(lines, fields) {
 /** @param {string | undefined} value */
 function readToken(value) {
   return (value ?? '').replace(/^\x60([^\x60]+)\x60$/, '$1').trim();
+}
+
+/**
+ * 案内の行番号と公開判定が同じ範囲を指すよう、後続セクションの重複もここで調べる。
+ * @param {string} visibleBody
+ * @returns {{ok:false, reason:string} | {ok:true, lines:string[], firstLine:number}}
+ */
+export function findMemoSection(visibleBody) {
+  const lines = visibleBody.split('\n');
+  let start = -1;
+  let end = lines.length;
+  for (const [index, line] of lines.entries()) {
+    if (MEMO_HEADING_PATTERN.test(line)) {
+      if (start >= 0) return { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' };
+      start = index + 1;
+    } else if (
+      start >= 0 &&
+      end === lines.length &&
+      NEXT_HEADING_PATTERN.test(line)
+    ) {
+      end = index;
+    }
+  }
+  if (start < 0) return { ok: false, reason: 'MISSING_MEMO_SECTION' };
+  return { ok: true, lines: lines.slice(start, end), firstLine: start + 1 };
 }
 
 /**
@@ -822,26 +851,9 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   if (typeof body !== 'string' || body.trim().length === 0) {
     return { ok: false, reason: 'EMPTY_PR_BODY' };
   }
-  const visibleBody = stripVisibleMarkdownIgnoredRegions(body);
-  const headingMatches = [...visibleBody.matchAll(MEMO_HEADING_PATTERN)];
-  if (headingMatches.length === 0) {
-    return { ok: false, reason: 'MISSING_MEMO_SECTION' };
-  }
-  if (headingMatches.length > 1) {
-    return { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' };
-  }
-
-  const startOffset =
-    (headingMatches[0].index ?? 0) + headingMatches[0][0].length;
-  const remaining = visibleBody.slice(startOffset).split(/\r?\n/);
-  /** @type {string[]} */
-  const sectionLines = [];
-  for (const line of remaining) {
-    if (NEXT_HEADING_PATTERN.test(line)) break;
-    sectionLines.push(line);
-  }
-
-  const rows = readReleaseRows(sectionLines, MEMO_FIELDS);
+  const section = findMemoSection(stripVisibleMarkdownIgnoredRegions(body));
+  if (!section.ok) return section;
+  const rows = readReleaseRows(section.lines, MEMO_FIELDS);
   if (!rows) return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
 
   const lastDeployedSha = readToken(rows.get('前回配信 SHA'));

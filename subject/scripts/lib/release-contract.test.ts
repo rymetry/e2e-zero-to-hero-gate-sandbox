@@ -51,6 +51,33 @@ describe('release evidence contract', () => {
       reason: 'OK',
     });
   });
+  it.each([
+    '[公開前判定](https://github.com/owner/site/blob/main/docs/release-checklist.md)',
+    '**[公開前判定][guide]**',
+    '[公開前判定]',
+    '[公開前](https://example.org)判定',
+    '[公開前](https://example.org)[判定](https://example.org/2)',
+    '[公開前判定](https://example.org/ref(1))',
+  ])(
+    'never skips a linked decision label in a PR or an evidence comment (%s)',
+    (label) => {
+      const row = `| ${label} | 公開保留 |`;
+      const suffix = '\n\n[guide]: https://example.org';
+      expect(
+        verifyEvidenceCommentBody(
+          evidence().replace(
+            '| 公開前必須結果 | 合格 |',
+            `| 公開前必須結果 | 合格 |\n${row}`,
+          ) + suffix,
+        ),
+      ).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+      });
+      expect(check(`${memo('pnpm check 合格')}\n${row}${suffix}`)).toBe(false);
+    },
+  );
+
   it('requires an explicit result and evidence for release', () => {
     expect(check(memo('ローカル'))).toBe(true);
     expect(check(memo('公開保留中の非配信を確認し、合格'))).toBe(true);

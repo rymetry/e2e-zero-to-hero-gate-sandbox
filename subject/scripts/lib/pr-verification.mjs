@@ -5,6 +5,7 @@ import {
   evaluateHoldIssue,
   evaluateMemoForRelease,
   extractRealCfDeploymentMeta,
+  findMemoSection,
   isSha40,
   isTrustedOwner,
   parseCanonicalPrMemo,
@@ -553,11 +554,10 @@ function findReviewLines(body) {
       match.replace(/[^\n]/g, ''),
     ),
   );
+  const section = findMemoSection(visible);
+  if (!section.ok) return [];
   const warnings = [];
-  let inMemo = false;
-  for (const [index, line] of visible.split('\n').entries()) {
-    if (/^#{1,3}\s+/.test(line)) inMemo = /^###\s+差分検証メモ\s*$/.test(line);
-    if (!inMemo) continue;
+  for (const [index, line] of section.lines.entries()) {
     const row =
       /^\s*\|\s*(確認結果・証跡リンク|影響範囲と選定理由|未検証の必須項目と理由)\s*\|(.+)/.exec(
         line,
@@ -568,7 +568,7 @@ function findReviewLines(body) {
         row[2],
       )
     ) {
-      warnings.push(`PR 本文 ${index + 1} 行目（${row[1]}）`);
+      warnings.push(`PR 本文 ${section.firstLine + index} 行目（${row[1]}）`);
     }
   }
   return warnings;
