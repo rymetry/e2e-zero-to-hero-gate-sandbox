@@ -568,7 +568,7 @@ export function createDeployProductionCli(overrides = {}) {
                 id: closedEv.id ?? null,
                 createdAt: closedEv.createdAt ?? null,
                 actor: closedEv.actor?.login ?? null,
-                closer: closedEv.closer ?? null,
+                closer: closedEv.closer,
               }
             : null,
         },
@@ -665,7 +665,7 @@ export function createDeployProductionCli(overrides = {}) {
    * production-release に絞った一覧のため、判別不能な行を停止確認の対象外にできない。
    * @param {string} repo
    */
-  function fetchStopDeployments(repo) {
+  function fetchGateDeployments(repo) {
     const records = fetchReleaseDeployments(repo);
     const ids = new Set();
     for (const record of records) {
@@ -690,7 +690,7 @@ export function createDeployProductionCli(overrides = {}) {
           ].includes(latestState))
       ) {
         throw new Error(
-          '停止確認に必要な production-release の配信記録が不正です',
+          '配信と停止確認に必要な production-release の配信記録が不正です',
         );
       }
       ids.add(databaseId);
@@ -1606,7 +1606,7 @@ export function createDeployProductionCli(overrides = {}) {
     const owners = resolveOwners(repo);
 
     const holdState = fetchHoldState(repo);
-    const rawDeps = fetchReleaseDeployments(repo);
+    const rawDeps = fetchGateDeployments(repo);
     const liveState = deriveLiveDeploymentState(rawDeps);
     const mainHead = git(['rev-parse', 'HEAD'], gitCwd);
 
@@ -1859,7 +1859,7 @@ export function createDeployProductionCli(overrides = {}) {
     }
 
     // 3. 配信直前のライブ状態再検証（古い候補の実行順非依存除外・PR 本文/証跡の直前再確認）
-    const liveDeps = fetchReleaseDeployments(repo);
+    const liveDeps = fetchGateDeployments(repo);
     const liveState = deriveLiveDeploymentState(liveDeps);
     if (!liveState.ok || liveState.lastDeployed === null) {
       throw new Error(
@@ -2182,8 +2182,8 @@ export function createDeployProductionCli(overrides = {}) {
 
     const selfJobId = resolveSelfJobId(repo, selfRunId, selfJobName);
     const holdState = fetchHoldState(repo);
-    const rawDeps = fetchStopDeployments(repo);
     const activeJobs = fetchActiveDeployJobs(repo);
+    const rawDeps = fetchGateDeployments(repo);
     const stopCheck = evaluateStopConfirmation({
       holdState,
       deployments: rawDeps,
@@ -2990,20 +2990,21 @@ export function createDeployProductionCli(overrides = {}) {
       }
     }
 
-    let deployments = [];
-    let deploymentsFetchError = false;
-    try {
-      deployments = fetchStopDeployments(repo);
-    } catch (error) {
-      deploymentsFetchError = true;
-      errorLog(error instanceof Error ? error.message : String(error));
-    }
+    // 配信ジョブが記録を残して終了するため、この順で照会して終了直前の未確定記録も拾う。
     let activeDeployJobs = [];
     let jobsFetchError = false;
     try {
       activeDeployJobs = fetchActiveDeployJobs(repo);
     } catch (error) {
       jobsFetchError = true;
+      errorLog(error instanceof Error ? error.message : String(error));
+    }
+    let deployments = [];
+    let deploymentsFetchError = false;
+    try {
+      deployments = fetchGateDeployments(repo);
+    } catch (error) {
+      deploymentsFetchError = true;
       errorLog(error instanceof Error ? error.message : String(error));
     }
 

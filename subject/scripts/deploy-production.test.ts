@@ -60,7 +60,12 @@ function makeTempDir(prefix: string): string {
 }
 
 function makeHoldIssueResponse(
-  kind: 'OPEN' | 'RELEASED' | 'CLOSED_UNTRUSTED' | 'UNAVAILABLE',
+  kind:
+    | 'OPEN'
+    | 'RELEASED'
+    | 'MISSING_CLOSER'
+    | 'CLOSED_UNTRUSTED'
+    | 'UNAVAILABLE',
   holdEventId = 'CE_HOLD_10',
 ) {
   if (kind === 'UNAVAILABLE') {
@@ -122,7 +127,7 @@ function makeHoldIssueResponse(
                 id: holdEventId,
                 createdAt: '2026-12-19T02:00:00Z',
                 actor: { login: 'rymetry' },
-                closer: null,
+                ...(kind === 'MISSING_CLOSER' ? {} : { closer: null }),
               },
             ],
           },
@@ -1701,6 +1706,59 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
       );
     },
   );
+
+  it('never confirms a stop across the handoff from a running job to a pending deployment', () => {
+    let active = true;
+    const comments: string[] = [];
+    const cli = createDeployProductionCli({
+      env: {
+        GH_REPO: REPO,
+        RELEASE_HOLD_ISSUE_NUMBER: '99',
+        HOLD_STATUS_TRIGGER: 'workflow_dispatch',
+      },
+      ghJson: (args) => {
+        const query = args.join(' ');
+        if (query.includes('issue(number:'))
+          return makeHoldIssueResponse('OPEN');
+        if (query.includes('/actions/runs?'))
+          return {
+            workflow_runs: active
+              ? [
+                  {
+                    id: 5,
+                    path: '.github/workflows/deploy-production-manual.yml',
+                  },
+                ]
+              : [],
+          };
+        if (query.includes('/jobs?'))
+          return { jobs: [{ id: 6, name: 'deploy', status: 'in_progress' }] };
+        if (query.includes('deployments(')) {
+          const before = active
+            ? []
+            : [
+                makeGraphqlDeploymentNode({
+                  databaseId: 101,
+                  sha: SHA_NEW,
+                  latestState: 'QUEUED',
+                  deployMode: 'early-deploy',
+                }),
+              ];
+          active = false;
+          return makeDeploymentsGraphqlResponse(before);
+        }
+        throw new Error(query);
+      },
+      ghSend: (_method, _path, payload) =>
+        comments.push((payload as { body: string }).body),
+    });
+    cli.cmdHoldStatus();
+    cli.cmdHoldStatus();
+    expect(comments).toEqual([
+      expect.stringContaining('STOP_PENDING_IN_FLIGHT'),
+      expect.stringContaining('STOP_PENDING_IN_FLIGHT'),
+    ]);
+  });
 
   it.each([
     { run: { path: undefined } },
@@ -5346,6 +5404,10 @@ describe('catch-up deployment after approval', () => {
   );
 
   const blocked = [
+    {
+      state: makeHoldIssueResponse('MISSING_CLOSER'),
+      reason: 'HOLD_CLOSED_UNTRUSTED',
+    },
     { state: makeHoldIssueResponse('OPEN'), reason: 'HOLD_OPEN' },
     {
       state: makeHoldIssueResponse('CLOSED_UNTRUSTED'),
@@ -7655,6 +7717,8 @@ describe('Forward release', () => {
     'history-error',
     'no-comment-history',
     'no-pr-history',
+    'unknown-active-deployment',
+    'unreadable-active-deployment',
     'changed-comment',
     'no-hash',
     'held-comment',
@@ -7848,6 +7912,16 @@ describe('Forward release', () => {
               deployMode: 'rollback',
               rollbackFromSha: SHA_NEW,
             });
+          }
+          if (selected && scenario.endsWith('-active-deployment')) {
+            const pending = makeGraphqlDeploymentNode({
+              databaseId: 101,
+              sha: SHA_NEW,
+              latestState: 'IN_PROGRESS',
+            });
+            pending.payload =
+              scenario === 'unreadable-active-deployment' ? '{' : '{}';
+            return makeDeploymentsGraphqlResponse([pending, current]);
           }
           return makeDeploymentsGraphqlResponse([current]);
         }
@@ -8070,7 +8144,9 @@ describe('Forward release', () => {
         scenario,
       )
     ) {
-      if (scenario === 'missing-kind')
+      if (scenario.endsWith('-active-deployment'))
+        await expect(deploy).rejects.toThrow(/配信記録が不正/);
+      else if (scenario === 'missing-kind')
         await expect(deploy).rejects.toThrow(/CANDIDATE_KIND/);
       else if (scenario === 'merge-mismatch')
         await expect(deploy).rejects.toThrow(/直前再確認/);

@@ -13,7 +13,6 @@ import {
   isTrustedOwner,
   parseCanonicalPrMemo,
   parseDeploymentPayload,
-  parseStrictIsoMs,
   stripVisibleMarkdownIgnoredRegions,
   validateCanonicalMemoContent,
   verifyEvidenceCommentBody,
@@ -33,7 +32,7 @@ export {
  *   baseSha: string,
  *   headSha: string,
  *   baseRef?: string,
- *   audit?: { ok: boolean, reason: string, decisionEstablishedMs?: number },
+ *   audit?: { ok: boolean, reason: string, decisionEstablishedAt?: string },
  *   requiredCheckPassed?: boolean,
  *   mergeCandidateSha?: string | null,
  *   repoFullName?: string | null,
@@ -1562,9 +1561,9 @@ export function evaluateAutoDeployReadiness({
         recordedSha: memo.lastDeployedSha,
         liveSha: liveDeployed,
         baseSha: pr.baseSha.trim().toLowerCase(),
-        liveDeployedMs: parseStrictIsoMs(releaseContext.lastDeployedAt),
-        decisionEstablishedMs: pr.audit?.ok
-          ? pr.audit.decisionEstablishedMs
+        liveDeployedAt: releaseContext.lastDeployedAt,
+        decisionEstablishedAt: pr.audit?.ok
+          ? pr.audit.decisionEstablishedAt
           : undefined,
         isAncestorFn: (ancestor, descendant) => {
           if (ancestor !== liveDeployed)

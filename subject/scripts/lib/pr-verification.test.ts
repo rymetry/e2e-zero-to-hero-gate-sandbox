@@ -2882,6 +2882,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
 
   it.each([
     ['earlier', -1, true, '配信ゲート確認待ち'],
+    ['precision', 0, true, '配信ゲート確認待ち'],
     ['equal', 0, true, 'マージのみ'],
     ['later', 1, true, 'マージのみ'],
     ['diverged', -1, false, 'マージのみ'],
@@ -2895,7 +2896,9 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
         audit: {
           ok: true,
           reason: 'UNEDITED_CREATED_AT',
-          decisionEstablishedMs: Date.parse('2026-12-19T01:00:00Z') + offset,
+          decisionEstablishedAt: new Date(
+            Date.parse('2026-12-19T01:00:00Z') + offset,
+          ).toISOString(),
         },
       });
       const check = (
@@ -2906,13 +2909,18 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
           evaluation: evaluateVerificationRecords({ pr, comments: [] }),
           releaseContext: {
             ...readyReleaseContext,
+            lastDeployedAt:
+              scenario === 'precision'
+                ? '2026-12-19T01:00:00.000001Z'
+                : readyReleaseContext.lastDeployedAt,
             recordedAncestorOfLive: ancestor,
             cumulativeDiffStatus,
           },
         });
       const outcome = check('ok');
-      expect(outcome.eligible).toBe(scenario === 'earlier');
-      if (scenario === 'earlier') {
+      const eligible = scenario === 'earlier' || scenario === 'precision';
+      expect(outcome.eligible).toBe(eligible);
+      if (eligible) {
         expect(outcome.reasons).toEqual([]);
         expect(check('error').label).toMatch(/^配信ゲート確認待ち/);
       } else {

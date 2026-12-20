@@ -739,7 +739,7 @@ export function verifyReferencedEvidence(refs, ctx) {
  * 案内で確認できない条件は null で返し、配信側では true のときだけ許可する。
  * @param {{
  *   recordedSha: string, liveSha: string, baseSha: string,
- *   liveDeployedMs: number | null, decisionEstablishedMs?: number,
+ *   liveDeployedAt: string | null, decisionEstablishedAt?: string,
  *   isAncestorFn: (ancestorSha: string, descendantSha: string) => boolean | null,
  * }} input
  */
@@ -747,14 +747,14 @@ export function matchesRecordedDeployment({
   recordedSha,
   liveSha,
   baseSha,
-  liveDeployedMs,
-  decisionEstablishedMs,
+  liveDeployedAt,
+  decisionEstablishedAt,
   isAncestorFn,
 }) {
   if (recordedSha === liveSha) return true;
-  if (liveDeployedMs === null || decisionEstablishedMs === undefined)
-    return null;
-  if (!(liveDeployedMs > decisionEstablishedMs)) return false;
+  const order = compareStrictIso(liveDeployedAt, decisionEstablishedAt);
+  if (order === null) return null;
+  if (order <= 0) return false;
   const forward = isAncestorFn(recordedSha, liveSha);
   return forward === true ? isAncestorFn(liveSha, baseSha) : forward;
 }
@@ -1006,8 +1006,8 @@ export function evaluateNormalPrRelease({
       recordedSha: memo.lastDeployedSha,
       liveSha: liveState.lastDeployed.sha,
       baseSha: pr.baseSha,
-      liveDeployedMs: liveState.lastDeployed.cfDeployedMs,
-      decisionEstablishedMs: tsCheck.decisionEstablishedMs,
+      liveDeployedAt: liveState.lastDeployed.cfDeployedAt,
+      decisionEstablishedAt: tsCheck.decisionEstablishedAt,
       isAncestorFn,
     }) !== true
   ) {

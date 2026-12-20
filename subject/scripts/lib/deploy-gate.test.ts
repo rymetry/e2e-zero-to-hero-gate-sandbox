@@ -3006,6 +3006,12 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       intentionalSkip: false,
     });
 
+    expect(
+      run({
+        liveState: makeLiveState(SHA_B, '2026-12-19T02:05:00.000001Z'),
+        pr: racePr,
+      }),
+    ).toMatchObject({ ok: true, reason: 'ELIGIBLE' });
     // 並行競合の境界・前提違反（1 句ずつ違反して STALE_LAST_DEPLOYED_SHA を確認）
     // 1. cfDeployedMs === decisionEstablishedMs（同時刻は不可）
     expect(

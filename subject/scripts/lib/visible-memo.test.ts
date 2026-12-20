@@ -106,6 +106,11 @@ describe('visible release records', () => {
   it.each([
     '~~pnpm test 成功~~',
     '~合格~',
+    '~~pnpm test ~/repo の結果~~',
+    '~~pnpm test `~~` の結果~~',
+    '~~pnpm test `~~path` の結果~~',
+    '~~pnpm test `~/repo` の結果~~',
+    '~~一度目~~ ~~二度目 ~/repo~~',
     '<del>pnpm test 成功</del>',
     '<s>確認済み</s>',
     '~~旧版~~ ~~再実行~~',
@@ -119,11 +124,34 @@ describe('visible release records', () => {
 
   it.each([
     'pnpm test exit 0 [PASS]',
+    'pnpm test [PASS]: OK',
     'pnpm test 成功。`items[0]` の表示',
     'API の例 `[1,2]` を確認',
     '`~~取消の例~~`',
   ])('accepts a local note containing punctuation (%s)', (value) => {
     expect(check(memo(value))).toEqual(ok);
+  });
+
+  it.each(['> ', '- ', '1. ', '  > - '])(
+    'rejects nested reference definitions (%s)',
+    (prefix) => {
+      const body = `${memo('pnpm test [CI]')}\n\n## 参考\n\n${prefix}[CI]: https://github.com/owner/site/actions/runs/123`;
+      expect(check(body)).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+      });
+    },
+  );
+
+  it('rejects multi-line definitions of reference links', () => {
+    expect(
+      check(
+        `${memo('[CI run] 結果')}\n\n[CI\nrun]: https://github.com/owner/site/actions/runs/123`,
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_REFERENCE_INVALID',
+    });
   });
 
   it('keeps checking reference links even with a local summary', () => {

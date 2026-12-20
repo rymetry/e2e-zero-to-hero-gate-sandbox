@@ -132,14 +132,16 @@ function decodeNumericReferences(raw) {
 
 /** @param {string} value */
 function visibleCellText(value) {
+  // コード内の記号は外側の取り消し線を閉じない。装飾を取り除いた後で文字に戻す。
   const text = value
-    .replace(
-      /`+[^`]*`+|<(del|s|strike)\b[^>]*>.*?<\/\1\s*>|(?<!~)(~~?)(?![~\s])[^~]*?(?<!\s)\2(?!~)/gi,
-      (part) => (part.startsWith('`') ? part : ''),
+    .replace(/`+[^`]*`+/g, (code) =>
+      code.replaceAll('~', '&#126;').replaceAll('<', '&#60;'),
     )
-    .replace(/`+[^`]*`+|<[^<>]+>/g, (part) =>
-      part.startsWith('<') ? part.replace(HTML_TAG, '') : part,
-    );
+    .replace(
+      /<(del|s|strike)\b[^>]*>.*?<\/\1\s*>|(?<!~)(~~?)(?![~\s]).*?(?<![~\s])\2(?!~)/gi,
+      '',
+    )
+    .replace(HTML_TAG, '');
   return stripMarkdownInlineFormatting(
     decodeNumericReferences(text)
       .replace(INVISIBLE_ENTITY, '')
@@ -1036,7 +1038,10 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   const commentIds = new Set();
   const runIds = new Set();
   // リンクではない角括弧は許可する。URL と短縮 ID は装飾内も含めて元のセルから照合する。
-  const hasReferenceDefinition = /^[ \t]*\[[^\]\n]+\]:/m.test(visible);
+  // 引用やリストの中の参照定義も文書全体に適用される。
+  const hasReferenceDefinition = /^[\t >*+\d.)-]*\[(?:\\.|[^[\]\\])+\]:/m.test(
+    visible,
+  );
   const localSummary = !/(?:#issuecomment-|\/\/|www\.)/i.test(evidenceCell);
   const plainEvidence = evidenceCell
     .replace(/`+[^`]*`+/g, 'code')
