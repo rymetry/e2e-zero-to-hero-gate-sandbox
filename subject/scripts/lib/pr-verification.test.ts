@@ -6299,6 +6299,12 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
         expectedReadinessReason:
           '確認結果・証跡リンクに検証結果の要約または参照を記入してください',
       },
+      ...['TBD<br>', 'TBD<br/>', '<br />TBD'].map((result) => ({
+        label: `placeholder with a line break: ${result}`,
+        body: makeV3PrBody({ result, unverified: 'なし' }),
+        expectedReadinessReason:
+          '確認結果・証跡リンクに検証結果の要約または参照を記入してください',
+      })),
     ];
     expect(failureCases.length).toBeGreaterThan(0);
 

@@ -1476,6 +1476,8 @@ describe('planPostDeployReminders & renderReminderComment', () => {
           body: TRACKING_ISSUE_MARKER,
           user: { login: 'attacker' },
         },
+        { ...validBotIssue, number: 18, user: { login: '  ' } },
+        { ...validBotIssue, number: 19, user: { login: 'attacker' } },
       ],
       ['', '  ', `  ${POST_DEPLOY_BOT_LOGIN}  `, '  rymetry  '],
     );
