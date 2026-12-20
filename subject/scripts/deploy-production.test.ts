@@ -7487,6 +7487,8 @@ describe('Forward release', () => {
   it.each([
     'success',
     'dependabot-success',
+    'dependabot-side-live',
+    'dependabot-gap-on-recheck',
     'dependabot-ci-failed',
     'dependabot-pr-changed',
     'dependabot-advanced',
@@ -7513,9 +7515,16 @@ describe('Forward release', () => {
     const dependency = scenario.startsWith('dependabot-');
     const advanced = scenario.startsWith('dependabot-advanced');
     const rewound = scenario.startsWith('dependabot-rewound');
+    const sideLive = '7'.repeat(40);
+    const sideMerge = '8'.repeat(40);
     const firstHead = '5'.repeat(40);
     const firstTree = '6'.repeat(40);
-    const firstBase = advanced ? SHA_PREV : SHA_LIVE;
+    const firstBase =
+      scenario === 'dependabot-side-live'
+        ? sideLive
+        : advanced || scenario === 'dependabot-gap-on-recheck'
+          ? SHA_PREV
+          : SHA_LIVE;
     const lock = (v: string) => ({
       lockfileVersion: '9.0',
       settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
@@ -7664,15 +7673,19 @@ describe('Forward release', () => {
               : 'CE_HOLD_10',
           );
         if (query.includes('deployments(')) {
-          const sha = !selected
-            ? firstBase
-            : rewound
-              ? SHA_PREV
-              : scenario === 'dependabot-advanced-outside'
-                ? SHA_OTHER
-                : SHA_LIVE;
+          const sha =
+            !selected || scenario === 'dependabot-gap-on-recheck'
+              ? firstBase
+              : rewound
+                ? SHA_PREV
+                : scenario === 'dependabot-advanced-outside'
+                  ? SHA_OTHER
+                  : SHA_LIVE;
           const current = makeGraphqlDeploymentNode({ databaseId: 100, sha });
-          if (selected && scenario === 'dependabot-advanced-manual') {
+          if (
+            scenario === 'dependabot-side-live' ||
+            (selected && scenario === 'dependabot-advanced-manual')
+          ) {
             current.payload = JSON.stringify({
               ...JSON.parse(current.payload),
               deployMode: 'catch-up',
@@ -7687,6 +7700,7 @@ describe('Forward release', () => {
           }
           return makeDeploymentsGraphqlResponse([current]);
         }
+        if (query.includes(`/commits/${sideMerge}/pulls?`)) return [];
         if (query.includes(`/commits/${SHA_LIVE}/pulls?`))
           return selected && scenario === 'dependabot-rewound-unverified'
             ? []
@@ -7783,6 +7797,11 @@ describe('Forward release', () => {
       },
       git: (args: string[]) => {
         if (args[0] === 'rev-list') {
+          // 手動配信した sideLive は sideMerge の第二親で、第一親の SHA_NEW には含まれない。
+          if (args[2] === `${sideLive}..${sideMerge}`)
+            return `${sideMerge}\n${SHA_NEW}`;
+          if (selected && scenario === 'dependabot-gap-on-recheck')
+            return SHA_NEW;
           if (args[2] === `${SHA_PREV}..${SHA_NEW}`)
             return `${SHA_NEW}\n${SHA_LIVE}`;
           if (args[2] === `${SHA_LIVE}..${SHA_NEW}`) return SHA_NEW;
@@ -7790,7 +7809,8 @@ describe('Forward release', () => {
         }
         if (args[1] === `${SHA_LIVE}^1`) return SHA_PREV;
         if (args[1] === `${SHA_LIVE}^{tree}`) return firstTree;
-        if (args[1] === 'HEAD') return SHA_NEW;
+        if (args[1] === 'HEAD')
+          return scenario === 'dependabot-side-live' ? sideMerge : SHA_NEW;
         if (args[1] === `${SHA_NEW}^1`) return SHA_LIVE;
         if (args[1] === `${SHA_NEW}^{tree}`) return treeSha;
         throw new Error(`Unexpected git: ${args.join(' ')}`);
@@ -7805,6 +7825,7 @@ describe('Forward release', () => {
           return null;
         return (
           a === b ||
+          (a === sideLive && b === sideMerge) ||
           (a === SHA_LIVE && b === SHA_NEW) ||
           (a === SHA_PREV && [SHA_LIVE, SHA_OTHER, SHA_NEW].includes(b)) ||
           (a === SHA_OTHER && b === SHA_NEW)
@@ -7843,6 +7864,18 @@ describe('Forward release', () => {
       ...config,
       env: { ...sharedEnv, DEPLOY_MODE: 'auto' },
     }).cmdVerifyAndBuild();
+    if (scenario === 'dependabot-side-live') {
+      expect(outputs).toEqual({
+        should_deploy: 'false',
+        skip_reason: 'NOT_A_RELEASABLE_PR_COMMIT',
+      });
+      expect(summary).toContain(
+        '- `3333333` (dependabot-pr #42): `DEPENDABOT_RANGE_DISCONTINUITY`',
+      );
+      expect(wranglerCalls).toEqual([]);
+      expect(sent).toEqual([]);
+      return;
+    }
     expect(outputs).toMatchObject({
       should_deploy: 'true',
       target_sha: SHA_NEW,
@@ -7904,7 +7937,8 @@ describe('Forward release', () => {
               'dependabot-advanced-rollback': 'DEPENDABOT_ROLLED_BACK_RANGE',
               'dependabot-advanced-unknown-ancestry':
                 'DEPENDABOT_CANDIDATE_CHANGED',
-              'dependabot-advanced-outside': 'DEPENDABOT_CANDIDATE_CHANGED',
+              'dependabot-advanced-outside': 'DEPENDABOT_RANGE_DISCONTINUITY',
+              'dependabot-gap-on-recheck': 'DEPENDABOT_RANGE_DISCONTINUITY',
               'dependabot-rewound': 'DEPENDABOT_CANDIDATE_CHANGED',
               'dependabot-rewound-unverified':
                 'UNVERIFIED_NON_DEPENDABOT_IN_RANGE',

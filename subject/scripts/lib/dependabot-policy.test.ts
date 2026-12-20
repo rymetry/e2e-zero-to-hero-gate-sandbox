@@ -321,11 +321,9 @@ describe('constants and version helpers', () => {
   });
 });
 
-describe('npm updates and PR #39 regression', () => {
-  it('allows regular patch update and ignores unchanged @mizchi/mutator peer suffix change (PR #39 regression)', () => {
+describe('npm updates and peer resolution', () => {
+  it('allows a patch update when only the peer suffix changes for @mizchi/mutator', () => {
     const fixture = makeAstroPatchFixture();
-    // PR #39: @mizchi/mutator stays 0.5.5 with identical specifier and packages entry,
-    // while its peer suffix shifts from vite@8.4.0 to vite@8.4.2.
     fixture.headLockfile.importers['.'].devDependencies['@mizchi/mutator'] = {
       specifier: '0.5.5',
       version:

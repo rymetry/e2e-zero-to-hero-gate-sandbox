@@ -378,14 +378,25 @@ export function deriveLiveDeploymentState(deployments) {
 
 /**
  * 5 項目の判定タプル（公開可能・最新 ClosedEvent.id・base・head・前回配信 SHA）が一致するか。
- * 証跡の表示名や理由・誤字の訂正では変化させない。
+ * 証跡の表示名や理由・誤字の訂正では変化させない。解析不能な版は null を返す。
  * @param {string} body
  * @param {string} repoFullName
  * @param {{ holdEventId: string, baseSha: string, headSha: string, lastDeployedSha: string }} expected
  */
-function bodyMatchesDecisionTuple(body, repoFullName, expected) {
+function compareDecisionTuple(body, repoFullName, expected) {
   const parsed = parseCanonicalPrMemo(body, repoFullName);
-  if (!parsed.ok) return false;
+  if (!parsed.ok) {
+    // 見出しの誤字などで判定行だけが残る場合、メモの新規記入とは断定できない。
+    if (
+      parsed.reason === 'EMPTY_PR_BODY' ||
+      (parsed.reason === 'MISSING_MEMO_SECTION' &&
+        !/^ {0,3}\|\s*公開前判定\s*\|/m.test(
+          stripVisibleMarkdownIgnoredRegions(body),
+        ))
+    )
+      return false;
+    return null;
+  }
   const { memo } = parsed;
   return (
     memo.decision === '公開可能' &&
@@ -478,7 +489,7 @@ export function resolveExplicitDecisionTimestamp({
     }
   }
 
-  if (!bodyMatchesDecisionTuple(body, repoFullName, expectedTuple)) {
+  if (!compareDecisionTuple(body, repoFullName, expectedTuple)) {
     return { ok: false, reason: 'DECISION_TUPLE_MISMATCH' };
   }
 
@@ -498,21 +509,22 @@ export function resolveExplicitDecisionTimestamp({
   if (
     !lastSnap ||
     typeof lastSnap.diff !== 'string' ||
-    !bodyMatchesDecisionTuple(lastSnap.diff, repoFullName, expectedTuple)
+    !compareDecisionTuple(lastSnap.diff, repoFullName, expectedTuple)
   ) {
     return { ok: false, reason: 'EDIT_SNAPSHOT_MISMATCH' };
   }
 
   // 最終スナップショットから遡り、5 項目タプルが途切れず成立していた最初のスナップショットを特定する。
   let firstMatchingIndex = chronological.length - 1;
-  while (
-    firstMatchingIndex > 0 &&
-    bodyMatchesDecisionTuple(
+  while (firstMatchingIndex > 0) {
+    const matches = compareDecisionTuple(
       /** @type {string} */ (chronological[firstMatchingIndex - 1].diff),
       repoFullName,
       expectedTuple,
-    )
-  ) {
+    );
+    if (matches === null)
+      return { ok: false, reason: 'UNPROVABLE_EDIT_HISTORY' };
+    if (!matches) break;
     firstMatchingIndex -= 1;
   }
 
@@ -1068,6 +1080,7 @@ export function selectHighestEligibleCommit({
     };
   }
 
+  const liveSha = liveState.lastDeployed.sha;
   /** @param {string} sha */
   const isPureDependabotPrefixFrom = (sha) => {
     const idx = commitsNewestFirst.indexOf(sha);
@@ -1148,6 +1161,14 @@ export function selectHighestEligibleCommit({
         return {
           ok: false,
           reason: 'MERGE_FIRST_PARENT_MISMATCH',
+          intentionalSkip: false,
+        };
+      }
+      // 稼働版が第二親側にしかない場合も rev-list --first-parent はコミット列を返す。
+      if (dep.firstParentSha !== (commitsNewestFirst[i + 1] ?? liveSha)) {
+        return {
+          ok: false,
+          reason: 'DEPENDABOT_RANGE_DISCONTINUITY',
           intentionalSkip: false,
         };
       }

@@ -502,13 +502,12 @@ export function findTrackingIssueCandidates(
       .map((line) => line.trimEnd());
     const marker = lines.indexOf(TRACKING_ISSUE_MARKER);
     const first = lines.findIndex((line) => line !== '');
-    // 先頭への追記と他の Issue への引用を区別するため、追記時は生成した表題と見出しも照合する。
     const heading = `# ${TRACKING_ISSUE_TITLE}`;
+    const originalTitle = issue.title === TRACKING_ISSUE_TITLE;
     const atStart = marker >= 0 && marker === first;
-    if (
-      !atStart &&
-      (issue.title !== TRACKING_ISSUE_TITLE || !lines.includes(heading))
-    ) {
+    if (atStart) {
+      if (!originalTitle && lines[marker + 1] !== heading) return false;
+    } else if (!originalTitle || !lines.includes(heading)) {
       return false;
     }
     if (

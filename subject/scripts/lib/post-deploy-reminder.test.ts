@@ -1373,6 +1373,17 @@ describe('planPostDeployReminders & renderReminderComment', () => {
     },
   );
 
+  it('requires the original title or generated heading when the marker is the first line', () => {
+    const issue = {
+      number: 123,
+      title: 'Release watch',
+      body: `${TRACKING_ISSUE_MARKER}\nExample marker copied from documentation.`,
+      user: { login: POST_DEPLOY_BOT_LOGIN },
+    };
+    const renamed = { ...issue, number: 124, body: renderTrackingIssueBody() };
+    expect(findTrackingIssueCandidates([issue, renamed])).toEqual([renamed]);
+  });
+
   it('ignores copied release notes and fails before reposting when the tracking header is ambiguous', () => {
     const issue = {
       number: 17,

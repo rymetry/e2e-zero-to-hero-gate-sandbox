@@ -18,6 +18,10 @@ const NONE_VALUE_PATTERN =
 export const TEMPLATE_PLACEHOLDER_PATTERN =
   /^(?:<[^<>\n]*\p{Script=Han}[^<>\n]*>|TBD|未記入|（未記入）|\(未記入\)|<!--.*-->)$|<EV-xxxx>/u;
 const BR_TAG_PATTERN = /<br\s*\/?>/gi;
+const HTML_TAG = /<(\/?)([a-z][\w-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
+const HTML_TAG_AT = new RegExp(HTML_TAG.source, 'iy');
+const INVISIBLE_ENTITY =
+  /&(?:[a-z]*space|nbsp|ensp|emsp(?:13|14)?|thinsp|hairsp|numsp|puncsp|tab|newline|shy|zwn?j|lrm|rlm|nobreak|af|it|ic|applyfunction|invisibletimes|invisiblecomma);/gi;
 
 const COMMENT_FIELDS = new Set(['head SHA', '公開前必須結果', '公開前判定']);
 const MEMO_FIELDS = new Set([
@@ -35,8 +39,7 @@ const GITHUB_REPO_URL_PATTERN =
 const COMMENT_PATH_PATTERN =
   /^(?:issues|pull)\/[1-9]\d*\/?(?:\?[^#]*)?#issuecomment-([1-9]\d*)$/i;
 const RUN_PATH_PATTERN = /^actions\/runs\/([1-9]\d*)(?:[/?#].*)?$/i;
-const SHORT_COMMENT_REF_PATTERN =
-  /(?<![A-Za-z0-9_/-])#issuecomment-([1-9]\d*\b)?/g;
+const SHORT_COMMENT_REF_PATTERN = /#issuecomment-([1-9]\d*\b)?/g;
 const ANY_HTTP_URL_PATTERN =
   /(?:https?:\/\/|(?<![A-Za-z0-9_.:/-])(?:\/\/|www\.))(?:[^\s<>()"'`,[\]\u0080-\uffff]|\([^\s<>()"'[\]\u0080-\uffff]*\))+/gi;
 
@@ -94,6 +97,29 @@ export function parseStrictIsoMs(value) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/** @param {string} raw */
+function decodeNumericReferences(raw) {
+  return raw.replace(
+    /&#(?:x([\da-f]{1,6})|(\d{1,7}));/gi,
+    (match, hex, decimal) => {
+      const point = hex ? Number.parseInt(hex, 16) : Number(decimal);
+      return point <= 0x10ffff ? String.fromCodePoint(point) : match;
+    },
+  );
+}
+
+/** @param {string} value */
+function visibleCellText(value) {
+  const text = value.replace(/`+[^`]*`+|<[^<>]+>/g, (part) =>
+    part.startsWith('<') ? part.replace(HTML_TAG, '') : part,
+  );
+  return stripMarkdownInlineFormatting(
+    decodeNumericReferences(text)
+      .replace(INVISIBLE_ENTITY, '')
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, ''),
+  );
+}
+
 /**
  * Markdown インライン装飾（`**...**`・`__...__`・`` `...` ``・`_..._`・`~~...~~`）を反復除去する。
  * @param {string} text
@@ -123,7 +149,7 @@ function stripMarkdownInlineFormatting(text) {
  */
 export function isNoneOrEmptyValue(value) {
   if (typeof value !== 'string') return true;
-  const plain = stripMarkdownInlineFormatting(value);
+  const plain = visibleCellText(value);
   return EMPTY_VALUE_PATTERN.test(plain) || NONE_VALUE_PATTERN.test(plain);
 }
 
@@ -558,6 +584,16 @@ function findClosingBacktickRun(text, fromIndex, tickCount) {
   return -1;
 }
 
+// HTML コンテナや属性の中の見出し・判定行は通常の Markdown 表とは限らない。
+/** @param {string} line */
+function isReleaseRecordLine(line) {
+  return (
+    MEMO_HEADING_PATTERN.test(line) ||
+    (TABLE_ROW_LINE_PATTERN.test(line) &&
+      COMMENT_FIELDS.has(splitMarkdownTableCells(line)[0]))
+  );
+}
+
 /**
  * HTML コメントとコードフェンス内の例示は公開判定に使わない。
  * インラインコード内の HTML コメント記法はそのまま残す。
@@ -572,13 +608,24 @@ function scanVisibleMarkdown(markdown) {
   let state = 'normal';
   let fenceChar = '';
   let fenceLen = 0;
+  let listIndent = '';
+  let fenceIndent = '';
+  const containers = [];
+  let nestedRecord = false;
+  let htmlLine = false;
   let i = 0;
 
   while (i < len) {
     if (state === 'fence') {
       const nl = text.indexOf('\n', i);
       const lineEnd = nl === -1 ? len : nl;
-      const line = text.slice(i, lineEnd);
+      const raw = text.slice(i, lineEnd);
+      // リストの外へ戻った行までコード例に取り込むと、後続の取消を見落とす。
+      if (raw.trim() && !raw.startsWith(fenceIndent)) {
+        state = 'normal';
+        continue;
+      }
+      const line = raw.slice(fenceIndent.length);
       const closeMatch =
         fenceChar === '`'
           ? BACKTICK_FENCE_CLOSE_PATTERN.exec(line)
@@ -609,17 +656,29 @@ function scanVisibleMarkdown(markdown) {
       const nl = text.indexOf('\n', i);
       const lineEnd = nl === -1 ? len : nl;
       const line = text.slice(i, lineEnd);
+      const marker = LIST_ITEM_LINE_PATTERN.exec(line)?.[0];
+      if (marker) listIndent = ' '.repeat(marker.length);
+      else if (line.trim() && !line.startsWith(listIndent)) listIndent = '';
+      const content = line.slice(listIndent.length);
       const fenceOpen =
-        BACKTICK_FENCE_OPEN_PATTERN.exec(line) ??
-        TILDE_FENCE_OPEN_PATTERN.exec(line);
+        BACKTICK_FENCE_OPEN_PATTERN.exec(content) ??
+        TILDE_FENCE_OPEN_PATTERN.exec(content);
       if (fenceOpen) {
         state = 'fence';
+        fenceIndent = listIndent;
         fenceChar = fenceOpen[1][0];
         fenceLen = fenceOpen[1].length;
         if (nl !== -1) out.push('\n');
         i = nl === -1 ? len : nl + 1;
         continue;
       }
+
+      if (containers.length && isReleaseRecordLine(line)) nestedRecord = true;
+      htmlLine =
+        /^\s*</.test(line) &&
+        (!line.includes('>') ||
+          />\s*$/.test(line) ||
+          /^\s*<(?:pre|script|style|textarea)\b/i.test(line));
     }
 
     if (
@@ -646,6 +705,26 @@ function scanVisibleMarkdown(markdown) {
       continue;
     }
 
+    if (text[i] === '<' && (htmlLine || containers.length)) {
+      HTML_TAG_AT.lastIndex = i;
+      const tag = HTML_TAG_AT.exec(text);
+      if (tag) {
+        if (tag[0].split('\n').some(isReleaseRecordLine)) nestedRecord = true;
+        const key = tag[2].toLowerCase();
+        if (tag[1]) {
+          if (containers.at(-1) === key) containers.pop();
+        } else if (
+          !tag[0].endsWith('/>') &&
+          !/^(?:br|hr|img|input|wbr)$/.test(key)
+        ) {
+          containers.push(key);
+        }
+        out.push(tag[0]);
+        i = HTML_TAG_AT.lastIndex;
+        continue;
+      }
+    }
+
     if (text[i] === '`') {
       let runEnd = i;
       while (runEnd < len && text[runEnd] === '`') {
@@ -667,7 +746,10 @@ function scanVisibleMarkdown(markdown) {
     i += 1;
   }
 
-  return { visible: out.join(''), complete: state === 'normal' };
+  return {
+    visible: out.join(''),
+    complete: state === 'normal' && !nestedRecord,
+  };
 }
 
 /** @param {string} markdown */
@@ -733,13 +815,7 @@ function splitMarkdownTableCells(row) {
  * @param {string} reserved
  */
 function containsLabel(raw, reserved) {
-  const text = raw.replace(
-    /&#(?:x([\da-f]{1,6})|(\d{1,7}));/gi,
-    (match, hex, decimal) => {
-      const point = hex ? Number.parseInt(hex, 16) : Number(decimal);
-      return point <= 0x10ffff ? String.fromCodePoint(point) : match;
-    },
-  );
+  const text = decodeNumericReferences(raw);
   let from = 0;
   for (const char of reserved) {
     if (char === ' ') continue;
@@ -760,6 +836,11 @@ function containsLabel(raw, reserved) {
  */
 function readReleaseRows(lines, fields, memoStart) {
   const rows = new Map();
+  for (const [cell] of lines
+    .join('\n')
+    .matchAll(/<t[hd]\b[^>]*>[\s\S]*?<\/t[hd]\s*>/gi)) {
+    if ([...fields].some((field) => containsLabel(cell, field))) return null;
+  }
   // 空行・見出し・区切り行をまたいで必須項目を集めないよう、表の開始行を照合する。
   let block = 0;
   let recordBlock = memoStart;
@@ -801,7 +882,15 @@ function readReleaseRows(lines, fields, memoStart) {
       recordBlock ??= block;
       if (recordBlock !== block) return null;
     }
-    rows.set(label, cells.join(' | ').trim());
+    // 2 列の表で表示される値だけで記入の有無を判定し、後続列の参照も検査する。
+    const first = cells[0];
+    rows.set(
+      label,
+      cells.length > 1 &&
+        (isNoneOrEmptyValue(first) || isPlaceholderText(first))
+        ? first
+        : cells.join(' | ').trim(),
+    );
   }
   return rows;
 }
@@ -921,6 +1010,12 @@ export function parseCanonicalPrMemo(body, repoFullName) {
         : raw,
     );
   let invalidEvidenceReference = plainEvidence.includes('[');
+  for (const [tag, , name] of evidenceCell.matchAll(HTML_TAG)) {
+    if (name.toLowerCase() !== 'a') continue;
+    for (const [, href] of tag.matchAll(/\shref\s*=\s*["']?([^"'\s>]*)/gi)) {
+      if (!/^(?:https?:)?\/\//i.test(href)) invalidEvidenceReference = true;
+    }
+  }
 
   // URL 内のフラグメントを短縮参照として二重に拾わない。
   const withoutUrls = evidenceCell.replace(ANY_HTTP_URL_PATTERN, (url) => {
@@ -996,9 +1091,7 @@ export function validateCanonicalMemoContent({ memo }) {
     return { ok: false, reason: 'EVIDENCE_MISSING' };
   }
   if (
-    EMPTY_VALUE_PATTERN.test(
-      stripMarkdownInlineFormatting(memo.unverifiedCell),
-    ) ||
+    EMPTY_VALUE_PATTERN.test(visibleCellText(memo.unverifiedCell)) ||
     isPlaceholderText(memo.unverifiedCell)
   ) {
     return { ok: false, reason: 'UNVERIFIED_FIELD_MISSING' };

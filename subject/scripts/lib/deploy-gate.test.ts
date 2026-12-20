@@ -2347,7 +2347,6 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     });
     expect(ok.ok).toBe(true);
 
-    // 隔離環境 PR #3 相当: 記録 base とマージ第一親が異なる（879c7ac vs 1aa5bc0）
     const staleBase = evaluateNormalPrRelease({
       repoFullName: REPO,
       pr: makeValidPr({
@@ -3381,6 +3380,48 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       ],
     });
 
+    // D の第一親 C が範囲から欠落した場合、稼働版 A から連続する B までしか選べない。
+    expect(
+      selectHighestEligibleCommit({
+        repoFullName: REPO,
+        commitsNewestFirst: [SHA_D, SHA_B],
+        commitMap: new Map([
+          [SHA_B, { kind: 'dependabot-pr', dependabot: makeDep() }],
+          [
+            SHA_D,
+            {
+              kind: 'dependabot-pr',
+              dependabot: makeDep({
+                prNumber: 85,
+                firstParentSha: SHA_C,
+                baseSha: SHA_C,
+                headSha: SHA_D_HEAD,
+              }),
+            },
+          ],
+        ]),
+        holdState: hold,
+        liveState: live,
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      }),
+    ).toMatchObject({
+      eligible: true,
+      targetSha: SHA_B,
+      evaluations: [
+        {
+          sha: SHA_D,
+          eligible: false,
+          reason: 'DEPENDABOT_RANGE_DISCONTINUITY',
+        },
+        {
+          sha: SHA_B,
+          eligible: true,
+          reason: 'ELIGIBLE_DEPENDABOT_ONLY_PREFIX',
+        },
+      ],
+    });
+
     // 上位に非 PR コミット SHA_C があっても、その下の純粋 Dependabot prefix SHA_B (idx=1) を選定できる
     expect(
       selectHighestEligibleCommit({
@@ -3612,8 +3653,6 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
               kind: 'dependabot-pr',
               dependabot: makeDep({
                 mergedAt: '2026-12-19T04:00:00Z',
-                firstParentSha: SHA_D,
-                baseSha: SHA_D,
               }),
             },
           ],
@@ -3638,8 +3677,6 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
               kind: 'dependabot-pr',
               dependabot: makeDep({
                 mergedAt: '2026-12-19T04:00:01Z',
-                firstParentSha: SHA_D,
-                baseSha: SHA_D,
               }),
             },
           ],
@@ -6597,6 +6634,11 @@ describe('HTTP status, deployment history and candidate selection', () => {
         name: 'requiredCheckPassed false',
         overrides: { requiredCheckPassed: false },
         expectedReason: 'REQUIRED_CI_CHECK_NOT_PASSED',
+      },
+      {
+        name: 'first parent and PR base agree but do not match the live SHA',
+        overrides: { firstParentSha: SHA_D0, baseSha: SHA_D0 },
+        expectedReason: 'DEPENDABOT_RANGE_DISCONTINUITY',
       },
       {
         name: 'firstParentSha differs from baseSha',

@@ -1867,7 +1867,7 @@ export function createDeployProductionCli(overrides = {}) {
 
     if (deployMode === 'forward' && candidateKind === 'dependabot-pr') {
       // 途中の依存更新も含めて再照合し、古い候補への繰り下げは許さない。
-      const { selection, commitMap, commitsNewestFirst } = selectForwardRange(
+      const { selection } = selectForwardRange(
         repo,
         liveState.lastDeployed.sha,
         targetSha,
@@ -1876,14 +1876,12 @@ export function createDeployProductionCli(overrides = {}) {
         liveState,
         owners,
       );
-      // 選定した範囲の一部が先に配信されても、未配信の列が稼働版の直後から続くことを確認する。
+      // 選定後に稼働版が進んだ場合は、通常配信で進んだときだけ許可する。
       const live = liveState.lastDeployed;
       const sameOrAdvanced =
         baseDeployedSha === live.sha ||
         (live.deployMode === 'forward' &&
-          checkIsAncestor(baseDeployedSha, live.sha, gateDir) === true &&
-          commitMap.get(commitsNewestFirst.at(-1))?.dependabot
-            ?.firstParentSha === live.sha);
+          checkIsAncestor(baseDeployedSha, live.sha, gateDir) === true);
       if (
         !selection.eligible ||
         selection.targetSha !== targetSha ||

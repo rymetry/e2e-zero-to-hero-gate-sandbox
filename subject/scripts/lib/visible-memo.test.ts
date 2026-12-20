@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import {
+  evaluateMemoForRelease,
+  parseCanonicalPrMemo,
+  verifyEvidenceCommentBody,
+} from './release-shared.mjs';
+
+const repo = 'owner/site';
+const expected = {
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  holdEventId: 'CE_2',
+};
+const proof = [
+  '| 項目 | 内容 |',
+  '| --- | --- |',
+  `| head SHA | ${expected.headSha} |`,
+  '| 公開前必須結果 | 合格 |',
+].join('\n');
+const memo = (evidence = 'pnpm test 成功') =>
+  [
+    '### 差分検証メモ',
+    '',
+    proof,
+    `| 前回配信 SHA | ${'c'.repeat(40)} |`,
+    `| base SHA | ${expected.baseSha} |`,
+    `| 保留解除基準 | ${expected.holdEventId} |`,
+    '| 影響範囲と選定理由 | 文書のみ |',
+    `| 確認結果・証跡リンク | ${evidence} |`,
+    '| 未検証の必須項目と理由 | なし |',
+    '| 公開前判定 | 公開可能 |',
+  ].join('\n');
+const check = (body: string) =>
+  evaluateMemoForRelease(parseCanonicalPrMemo(body, repo), expected);
+const invalidProof = {
+  ok: false,
+  reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+};
+const ok = { ok: true, reason: 'OK' };
+
+describe('visible release records', () => {
+  it.each([
+    ['<pre><code>', '</code></pre>'],
+    ['<del>\n', '\n</del>'],
+    ['<S class="old">\n', '\n</S>'],
+    ['<details><summary>例</summary>\n', '\n</details>'],
+    ['<pre>', ''],
+    ['<div title="', '"></div>'],
+    ['<pre\n class="example">', '</pre>'],
+    ['<del>\n<!-- </del> -->\n', '\n</del>'],
+  ])('does not authorize a record inside %s', (start, end) => {
+    const wrap = (text: string) => `${start}\n${text}\n${end}`;
+    expect(check(wrap(memo()))).toEqual({
+      ok: false,
+      reason: 'INVALID_MEMO_TABLE',
+    });
+    expect(verifyEvidenceCommentBody(wrap(proof))).toEqual(invalidProof);
+  });
+
+  it.each([
+    ['- ', '```'],
+    ['1. ', '~~~'],
+  ])('ignores examples in a list item starting with %s%s', (marker, fence) => {
+    const indent = ' '.repeat(marker.length);
+    const wrap = (text: string) =>
+      `${marker}${fence}markdown\n${text.replace(/^/gm, indent)}\n${indent}  ${fence}`;
+    expect(check(wrap(memo()))).toEqual({
+      ok: false,
+      reason: 'MISSING_MEMO_SECTION',
+    });
+    expect(verifyEvidenceCommentBody(wrap(proof))).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_COMMENT_EMPTY',
+    });
+    expect(check(`${wrap(memo())}\n\n${memo()}`)).toEqual(ok);
+    expect(verifyEvidenceCommentBody(`${wrap(proof)}\n\n${proof}`)).toEqual(ok);
+  });
+
+  it('does not hide a cancellation outside a fenced list item', () => {
+    const row = '\n\n- ~~~\n  例\n| 公開前判定 | 公開保留 |';
+    expect(check(memo() + row)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+    expect(verifyEvidenceCommentBody(proof + row)).toEqual(invalidProof);
+  });
+
+  it('verifies every short ID after masking URL fragments', () => {
+    const body = memo(
+      `-#issuecomment-123 https://github.com/${repo}/pull/5#issuecomment-22`,
+    );
+    expect(parseCanonicalPrMemo(body, repo)).toMatchObject({
+      memo: {
+        invalidEvidenceReference: false,
+        evidenceRefs: [
+          { kind: 'comment', commentId: 22, repo },
+          { kind: 'comment', commentId: 123, repo },
+        ],
+      },
+    });
+    expect(check(memo('-#issuecomment-0'))).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_REFERENCE_INVALID',
+    });
+  });
+
+  it('keeps HTML in comments and technical prose separate from the release table', () => {
+    const intro = '<!-- <del> -->\n<Callout> を変更\n\n';
+    expect(check(intro + memo())).toEqual(ok);
+    expect(verifyEvidenceCommentBody(intro + proof)).toEqual(ok);
+  });
+
+  it('refuses a competing decision in a multiline HTML cell', () => {
+    const row =
+      '\n\n<table><tr><td>\n公開前判定\n</td><td>公開保留</td></tr></table>';
+    expect(check(memo() + row)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+    expect(verifyEvidenceCommentBody(proof + row)).toEqual(invalidProof);
+  });
+
+  it.each([
+    '| pnpm test 成功',
+    'なし | #issuecomment-2',
+    '&nbsp;',
+    '&#160;&#x200b;',
+    '&ThinSpace;&ZeroWidthSpace;',
+    '\u200b\u2060',
+    '<strong>&nbsp;</strong>',
+  ])('requires evidence in the displayed cell (%j)', (value) => {
+    expect(check(memo(value))).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_MISSING',
+    });
+  });
+
+  it.each([
+    '<a href="./report">結果</a>',
+    "<A title='結果' HREF = '../log'>報告</A>",
+    '<a href=/log>確認</a>',
+    '<a title=" href=https://github.com/owner/site/actions/runs/2" href="./log">確認</a>',
+  ])('rejects a relative HTML evidence link (%s)', (value) => {
+    expect(check(memo(value))).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_REFERENCE_INVALID',
+    });
+  });
+
+  it('allows ordinary prose, code, decoration, and verified link syntax', () => {
+    const url = `https://github.com/${repo}/actions/runs/123`;
+    const evidence = `<strong>成功</strong><br> \`<pre>\` と <Callout> の確認 [CI](${url}) <a href="${url}">記録</a>`;
+    const body = `<details><summary>例</summary>\n\n説明\n\n</details>\n\n${memo(evidence)}`;
+    expect(check(body)).toEqual(ok);
+    expect(parseCanonicalPrMemo(body, repo)).toMatchObject({
+      memo: { evidenceRefs: [{ kind: 'run', runId: 123, repo }] },
+    });
+  });
+});

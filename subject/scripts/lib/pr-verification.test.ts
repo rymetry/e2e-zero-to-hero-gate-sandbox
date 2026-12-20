@@ -1933,9 +1933,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
       holdFetchError: null,
     });
 
-    // Round 1 regressions (B-P1-3): stateReason: null, missing/invalid createdAt, undefined closer,
-    // corrupt trailing ClosedEvent missing id, and expectedIssueNumber/expectedRepo mismatch MUST fail closed
-    const round1HoldRejectCases: Array<{
+    const invalidHoldCases: Array<{
       label: string;
       issue: {
         isPullRequest?: boolean;
@@ -2176,7 +2174,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
         },
       },
     ];
-    for (const tc of round1HoldRejectCases) {
+    for (const tc of invalidHoldCases) {
       const res = evaluateHoldIssueState(tc.issue, ['rymetry'], tc.options);
       expect(res.holdState, tc.label).toBe('公開保留中');
       expect(res.holdEventId, tc.label).toBeNull();
@@ -3391,7 +3389,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       label: 'マージのみ（理由: 本番配信履歴が未取得）',
     });
 
-    // No deploy history yet (B-P1-1): lastDeployedSha === null MUST NEVER be eligible: true
     const firstDeployPr = makePr({
       user: { login: 'rymetry', type: 'User' },
       body: makeV3PrBody({ lastDeployedSha: 'なし' }),
@@ -3424,7 +3421,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       ]),
     );
 
-    // B-P1-2: holdState === '公開可能' with missing/null/blank holdEventId MUST fail closed
     for (const missingHoldEventId of [null, undefined, '', '   ']) {
       const missingHoldIdRes = evaluateAutoDeployReadiness({
         pr: okPr,
@@ -3441,7 +3437,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       );
     }
 
-    // B-P2-14: prAuthor not in releaseOwners MUST fail closed with UNTRUSTED_PR_AUTHOR
     const untrustedAuthorRes = evaluateAutoDeployReadiness({
       pr: okPr,
       evaluation: okEval,
@@ -4357,7 +4352,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
   });
 
   it('deployment SHA/targetSha validation, deterministic guide comment sort, and cumulativeDiffStatus indeterminate propagation', () => {
-    // 1) B-P2-14: Invalid SHA or mismatched/invalid payload.targetSha on SUCCESS record fails closed
     const validDep = {
       id: 201,
       sha: DEPLOYED_A,
@@ -4459,7 +4453,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       expect(res.reason, label).toContain('INVALID_SUCCESS_DEPLOYMENT_SHA');
     }
 
-    // 2) B-P2-10: findBotGuideComments sorts deterministically by numeric id ascending
     const unsortedBotComments: PullRequestComment[] = [
       {
         id: 503,
@@ -4507,8 +4500,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       expect(sortedPlan.deleteCommentIds).toEqual([502, 503]);
     }
 
-    // 3) B-P2-15: cumulativeDiffStatus (truncated/error/behind/diverged) makes impact indeterminate
-    //    and NEVER classifies X-04 as not-applicable (対象外)
     for (const cumulativeDiffStatus of [
       'truncated',
       'error',
