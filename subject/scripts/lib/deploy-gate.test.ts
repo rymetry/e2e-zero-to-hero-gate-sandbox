@@ -77,7 +77,7 @@ function isAncestorInChain(anc: string, desc: string): boolean | null {
 }
 
 function proofBody(detail: string) {
-  return `| head SHA | ${SHA_B_HEAD} |\n| 公開前必須結果 | 合格 |\n${detail}`;
+  return `| 項目 | 記入内容 |\n| --- | --- |\n| head SHA | ${SHA_B_HEAD} |\n| 公開前必須結果 | 合格 |\n${detail}`;
 }
 
 function makePrBody({
@@ -4465,6 +4465,16 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
         },
         'EVIDENCE_COMMENT_POST_MERGE_EDIT',
         '参照証跡コメント #issuecomment-501 がマージ後に編集されています',
+      ],
+      [
+        { editsTotalCount: 0 },
+        'EVIDENCE_COMMENT_HISTORY_INCOMPLETE',
+        '参照証跡コメント #issuecomment-501 の編集履歴が完全取得できません',
+      ],
+      [
+        { lastEditedAt: '2026-12-19T02:19:58Z' },
+        'EVIDENCE_COMMENT_HISTORY_INCOMPLETE',
+        '参照証跡コメント #issuecomment-501 の編集履歴が完全取得できません',
       ],
       [
         { editsTotalCount: 2 },

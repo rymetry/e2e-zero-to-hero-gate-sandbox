@@ -10,6 +10,8 @@ const ISO_UTC_PATTERN =
 const MEMO_HEADING_PATTERN =
   /^ {0,3}###[ \t]+差分検証メモ(?:[ \t]+#+)?[ \t]*\r?$/;
 const MEMO_HEADER = /^ {0,3}\|[ \t]*項目[ \t]*\|[ \t]*内容[ \t]*\|[ \t]*$/;
+const EVIDENCE_HEADER =
+  /^ {0,3}\|[ \t]*項目[ \t]*\|[ \t]*記入内容[ \t]*\|[ \t]*$/;
 const TABLE_DIVIDER = /^ {0,3}\|(?:[ \t]*:?-+:?[ \t]*\|){2}[ \t]*$/;
 
 const EMPTY_VALUE_PATTERN = /^[\s|:：\-=_~*`\u2014\u2013・/／、。.,]*$/;
@@ -97,6 +99,26 @@ export function parseStrictIsoMs(value) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/**
+ * @param {unknown} left
+ * @param {unknown} right
+ * @returns {number | null}
+ */
+export function compareStrictIso(left, right) {
+  const a = parseStrictIsoMs(left);
+  const b = parseStrictIsoMs(right);
+  if (a === null || b === null) return null;
+  if (a !== b) return a < b ? -1 : 1;
+  /** @param {string} value */
+  const fraction = (value) => /\.(\d+)/.exec(value.trim())?.[1].slice(3) ?? '';
+  const af = fraction(/** @type {string} */ (left));
+  const bf = fraction(/** @type {string} */ (right));
+  const length = Math.max(af.length, bf.length);
+  const ap = af.padEnd(length, '0');
+  const bp = bf.padEnd(length, '0');
+  return ap < bp ? -1 : ap > bp ? 1 : 0;
+}
+
 /** @param {string} raw */
 function decodeNumericReferences(raw) {
   return raw.replace(
@@ -110,9 +132,14 @@ function decodeNumericReferences(raw) {
 
 /** @param {string} value */
 function visibleCellText(value) {
-  const text = value.replace(/`+[^`]*`+|<[^<>]+>/g, (part) =>
-    part.startsWith('<') ? part.replace(HTML_TAG, '') : part,
-  );
+  const text = value
+    .replace(
+      /`+[^`]*`+|<(del|s|strike)\b[^>]*>.*?<\/\1\s*>|(?<!~)(~~?)(?![~\s])[^~]*?(?<!\s)\2(?!~)/gi,
+      (part) => (part.startsWith('`') ? part : ''),
+    )
+    .replace(/`+[^`]*`+|<[^<>]+>/g, (part) =>
+      part.startsWith('<') ? part.replace(HTML_TAG, '') : part,
+    );
   return stripMarkdownInlineFormatting(
     decodeNumericReferences(text)
       .replace(INVISIBLE_ENTITY, '')
@@ -879,7 +906,15 @@ function readReleaseRows(lines, fields, memoStart) {
     }
     if (!isRow || rows.has(label) || cells.length === 0) return null;
     if (memoStart !== undefined || label !== '公開前判定') {
-      recordBlock ??= block;
+      if (recordBlock === undefined) {
+        const header = lines[block - 2] ?? '';
+        if (
+          !TABLE_DIVIDER.test(lines[block - 1] ?? '') ||
+          !(MEMO_HEADER.test(header) || EVIDENCE_HEADER.test(header))
+        )
+          return null;
+        recordBlock = block;
+      }
       if (recordBlock !== block) return null;
     }
     // 2 列の表で表示される値だけで記入の有無を判定し、後続列の参照も検査する。
@@ -1000,12 +1035,17 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   const externalUrls = new Set();
   const commentIds = new Set();
   const runIds = new Set();
-  // [x] や [992 passed] は、リンク先の指定や参照定義がない場合だけメモとして扱う。
+  // リンクではない角括弧は許可する。URL と短縮 ID は装飾内も含めて元のセルから照合する。
   const hasReferenceDefinition = /^[ \t]*\[[^\]\n]+\]:/m.test(visible);
+  const localSummary = !/(?:#issuecomment-|\/\/|www\.)/i.test(evidenceCell);
   const plainEvidence = evidenceCell
+    .replace(/`+[^`]*`+/g, 'code')
     .replace(/\[[^[\]]*\]\(<?(?:https?:)?\/\//gi, '(')
     .replace(/\[([^[\]]*)\](?![[(])/g, (raw, label) =>
-      (/\s/.test(label) || /^x$/i.test(label)) && !hasReferenceDefinition
+      ((localSummary && raw !== evidenceCell) ||
+        /\s/.test(label) ||
+        /^x$/i.test(label)) &&
+      !hasReferenceDefinition
         ? ''
         : raw,
     );
@@ -1127,6 +1167,10 @@ export function verifyEvidenceCommentBody(body, expectedHeadSha) {
   return { ok: true, reason: 'OK' };
 }
 
+/**
+ * @param {{ body: unknown, issue_url?: string }} comment
+ * @param {{ headSha: string, prNumber: number }} target
+ */
 export function verifyEvidenceComment(comment, target) {
   const result = verifyEvidenceCommentBody(comment.body, target.headSha);
   if (!result.ok) return result;
@@ -1145,6 +1189,11 @@ const EVIDENCE_WORKFLOWS = new Map([
   ['.github/workflows/ci.yml', new Set(['pull_request', 'workflow_dispatch'])],
 ]);
 
+/**
+ * @param {{ repository?: {full_name?: string}, head_sha?: string, path: string, event: string }} run
+ * @param {string} repo
+ * @param {string} headSha
+ */
 // mutator-critical
 export function matchesEvidenceRun(run, repo, headSha) {
   return (
@@ -1155,6 +1204,10 @@ export function matchesEvidenceRun(run, repo, headSha) {
   );
 }
 
+/**
+ * @param {ReturnType<typeof parseCanonicalPrMemo>} parsed
+ * @param {{ baseSha: string, headSha: string, holdEventId: string }} expected
+ */
 export function evaluateMemoForRelease(parsed, expected) {
   if (!parsed.ok) return parsed;
   const { memo } = parsed;

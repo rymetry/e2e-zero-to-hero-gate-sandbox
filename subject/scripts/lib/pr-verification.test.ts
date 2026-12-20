@@ -153,7 +153,7 @@ function makePrTemplateBody({
 }
 
 function boundEvidenceBody(body: string) {
-  return `| head SHA | ${HEAD_1} |\n| 公開前必須結果 | 合格 |\n\n${body}`;
+  return `| 項目 | 記入内容 |\n| --- | --- |\n| head SHA | ${HEAD_1} |\n| 公開前必須結果 | 合格 |\n\n${body}`;
 }
 const EVIDENCE_ISSUE_URL =
   'https://api.github.com/repos/rymetry/e2e-zero-to-hero/issues/78';
@@ -2494,54 +2494,70 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
       ]),
     ).toBeNull();
 
+    const tied = [
+      {
+        id: 10,
+        sha: DEPLOYED_A,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v10 dep=d10',
+        latestStatusCreatedAt: '2026-12-19T09:00:00Z',
+        payload: {
+          schema: DEPLOY_RECORD_SCHEMA,
+          targetSha: DEPLOYED_A,
+          deployEventId: '   ',
+          deployRequestId: '   ',
+          deployMode: '  early-deploy  ',
+        },
+      },
+      {
+        id: 25,
+        sha: DEPLOYED_B,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v25 dep=d25',
+        latestStatusCreatedAt: '2026-12-19T05:00:00Z',
+        payload: {
+          schema: DEPLOY_RECORD_SCHEMA,
+          targetSha: DEPLOYED_B,
+          deployEventId: '',
+          deployRequestId: null,
+        },
+      },
+      {
+        id: 0,
+        sha: HEAD_1,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        latestState: 'SUCCESS',
+        latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v0 dep=d0',
+        latestStatusCreatedAt: '2026-12-19T05:00:00Z',
+        payload: {
+          schema: DEPLOY_RECORD_SCHEMA,
+          targetSha: HEAD_1,
+          deployEventId: '  ev-zero  ',
+        },
+      },
+    ];
+    expect(deriveGuideDeploymentState(tied)).toMatchObject({
+      ok: false,
+      reason: 'AMBIGUOUS_CF_DEPLOYED_AT',
+      lastDeployed: null,
+    });
     expect(
-      latestGuideDeployment([
-        {
-          id: 10,
-          sha: DEPLOYED_A,
-          environment: DEPLOY_RECORD_ENVIRONMENT,
-          latestState: 'SUCCESS',
-          latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v10 dep=d10',
-          latestStatusCreatedAt: '2026-12-19T09:00:00Z',
-          payload: {
-            schema: DEPLOY_RECORD_SCHEMA,
-            targetSha: DEPLOYED_A,
-            deployEventId: '   ',
-            deployRequestId: '   ',
-            deployMode: '  early-deploy  ',
-          },
-        },
-        {
-          id: 25,
-          sha: DEPLOYED_B,
-          environment: DEPLOY_RECORD_ENVIRONMENT,
-          latestState: 'SUCCESS',
-          latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v25 dep=d25',
-          latestStatusCreatedAt: '2026-12-19T05:00:00Z',
-          payload: {
-            schema: DEPLOY_RECORD_SCHEMA,
-            targetSha: DEPLOYED_B,
-            deployEventId: '',
-            deployRequestId: null,
-          },
-        },
-        {
-          id: 0,
-          sha: HEAD_1,
-          environment: DEPLOY_RECORD_ENVIRONMENT,
-          latestState: 'SUCCESS',
-          latestDescription: 'v1 at=2026-12-19T05:00:00Z ver=v0 dep=d0',
-          latestStatusCreatedAt: '2026-12-19T05:00:00Z',
-          payload: {
-            schema: DEPLOY_RECORD_SCHEMA,
-            targetSha: HEAD_1,
-            deployEventId: '  ev-zero  ',
-          },
-        },
-      ]),
+      latestGuideDeployment(
+        tied.map((entry) =>
+          entry.id === 25
+            ? {
+                ...entry,
+                latestDescription:
+                  'v1 at=2026-12-19T05:00:00.000001Z ver=v25 dep=d25',
+              }
+            : entry,
+        ),
+      ),
     ).toMatchObject({
       sha: DEPLOYED_B,
-      cfDeployedAt: '2026-12-19T05:00:00Z',
+      cfDeployedAt: '2026-12-19T05:00:00.000001Z',
       deployMode: 'unknown',
       databaseId: 25,
     });
@@ -2800,6 +2816,68 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     expect(evaluate({ requiredCheckPassed: false }).reasons).toEqual([
       '最新 head の必須 CI 成功を確認できません（REQUIRED_CI_CHECK_NOT_PASSED）',
     ]);
+  });
+
+  it.each([
+    ['UNTRUSTED_EDITOR', 'マージのみ'],
+    ['UNPROVABLE_EDIT_HISTORY', 'マージのみ'],
+    ['DECISION_BEFORE_HOLD_RELEASE', 'マージのみ'],
+    ['AUDIT_UNAVAILABLE: PR #76 GraphQL FORBIDDEN', '配信ゲート確認待ち'],
+  ])(
+    'reports both audit and CI outcomes while evidence verification is pending (%s)',
+    (auditReason, label) => {
+      const pr = makePr({
+        user: { login: 'rymetry', type: 'User' },
+        body: makeV3PrBody({ result: '#issuecomment-73' }),
+        audit: { ok: false, reason: auditReason },
+        requiredCheckPassed: false,
+      });
+      const result = evaluateAutoDeployReadiness({
+        pr,
+        evaluation: evaluateVerificationRecords({ pr, comments: [] }),
+        releaseContext: readyReleaseContext,
+        evidenceVerification: {
+          status: 'unverified',
+          reasons: ['参照証跡コメントの編集履歴を確認できません'],
+        },
+      });
+      const reasons = [
+        '参照証跡コメントの編集履歴を確認できません',
+        `PR 本文の編集履歴・判定時刻を確認できません（${auditReason}）`,
+        '最新 head の必須 CI 成功を確認できません（REQUIRED_CI_CHECK_NOT_PASSED）',
+      ];
+      expect(result).toEqual({
+        eligible: false,
+        reasons,
+        label: `${label}（理由: ${reasons.join(' / ')}）`,
+      });
+    },
+  );
+
+  it('keeps pending evidence and CI visible when the decision audit succeeds', () => {
+    const pr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody({ result: '#issuecomment-73' }),
+      requiredCheckPassed: false,
+    });
+    const result = evaluateAutoDeployReadiness({
+      pr,
+      evaluation: evaluateVerificationRecords({ pr, comments: [] }),
+      releaseContext: readyReleaseContext,
+      evidenceVerification: {
+        status: 'unverified',
+        reasons: ['参照証跡コメントの編集履歴を確認できません'],
+      },
+    });
+    const reasons = [
+      '参照証跡コメントの編集履歴を確認できません',
+      '最新 head の必須 CI 成功を確認できません（REQUIRED_CI_CHECK_NOT_PASSED）',
+    ];
+    expect(result).toEqual({
+      eligible: false,
+      reasons,
+      label: `配信ゲート確認待ち（理由: ${reasons.join(' / ')}）`,
+    });
   });
 
   it.each([

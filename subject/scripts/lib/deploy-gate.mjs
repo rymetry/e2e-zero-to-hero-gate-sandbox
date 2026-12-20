@@ -2,6 +2,7 @@
 // 外部 I/O（gh / git / fs / process / fetch）を持たず、入口スクリプトから受け取ったデータだけで決定論的に判定する。
 
 import {
+  compareStrictIso,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   evaluateHoldIssue,
@@ -239,7 +240,7 @@ export function selectPendingBaseline(records) {
       payload.sourceRunId <= 0 ||
       deployed === null ||
       claimed === null ||
-      deployed > claimed ||
+      compareStrictIso(payload.cfDeployedAt, payload.claimedAt) > 0 ||
       ![payload.cfDeploymentId, payload.cfVersionId].every(
         (id) => typeof id === 'string' && /^\S+$/.test(id),
       ) ||
@@ -359,12 +360,32 @@ export function deriveLiveDeploymentState(deployments) {
   }
 
   succeeded.sort(
-    (a, b) => a.cfDeployedMs - b.cfDeployedMs || a.databaseId - b.databaseId,
+    (a, b) =>
+      compareStrictIso(a.cfDeployedAt, b.cfDeployedAt) ||
+      a.databaseId - b.databaseId,
   );
 
   const lastDeployed = succeeded.at(-1) ?? null;
   const rollbacks = succeeded.filter((d) => d.deployMode === 'rollback');
   const lastRollback = rollbacks.at(-1) ?? null;
+  // 同時刻の履歴は一覧表示だけ ID 順にできる。現在版や切り戻し境界は一意に決まる場合だけ使う。
+  for (const records of [succeeded, rollbacks]) {
+    if (
+      records.length > 1 &&
+      compareStrictIso(
+        records.at(-1)?.cfDeployedAt,
+        records.at(-2)?.cfDeployedAt,
+      ) === 0
+    ) {
+      return {
+        ok: false,
+        reason: 'AMBIGUOUS_CF_DEPLOYED_AT',
+        lastDeployed: null,
+        lastRollback: null,
+        unresolved,
+      };
+    }
+  }
 
   return {
     ok: true,
@@ -470,7 +491,7 @@ export function resolveExplicitDecisionTimestamp({
       return { ok: false, reason: 'UNPROVABLE_EDIT_HISTORY' };
     }
   }
-  if (!Number.isInteger(editsTotalCount) || editsTotalCount > edits.length) {
+  if (editsTotalCount !== edits.length) {
     return { ok: false, reason: 'UNPROVABLE_EDIT_HISTORY' };
   }
   for (const edit of edits) {
@@ -489,6 +510,9 @@ export function resolveExplicitDecisionTimestamp({
     }
   }
 
+  if ((edits[0]?.createdAt ?? null) !== lastEditedAt) {
+    return { ok: false, reason: 'UNPROVABLE_EDIT_HISTORY' };
+  }
   if (!compareDecisionTuple(body, repoFullName, expectedTuple)) {
     return { ok: false, reason: 'DECISION_TUPLE_MISMATCH' };
   }
@@ -607,7 +631,7 @@ export function verifyReferencedEvidence(refs, ctx) {
         };
       }
       if (
-        comment.editsTotalCount > comment.edits.length ||
+        comment.editsTotalCount !== comment.edits.length ||
         (comment.lastEditedAt !== null && comment.edits.length === 0)
       ) {
         return {
@@ -649,6 +673,13 @@ export function verifyReferencedEvidence(refs, ctx) {
             detail: `参照証跡コメント #issuecomment-${ref.commentId} がマージ後に編集されています`,
           };
         }
+      }
+      if ((comment.edits[0]?.createdAt ?? null) !== comment.lastEditedAt) {
+        return {
+          ok: false,
+          reason: 'EVIDENCE_COMMENT_HISTORY_INCOMPLETE',
+          detail: `参照証跡コメント #issuecomment-${ref.commentId} の編集履歴が完全取得できません`,
+        };
       }
       const createdMs = parseStrictIsoMs(comment.createdAt);
       if (createdMs === null || createdMs >= ctx.mergedMs) {
@@ -946,7 +977,10 @@ export function evaluateNormalPrRelease({
         intentionalSkip: false,
       };
     }
-    if (isRolledBack === true || mergedMs <= rb.cfDeployedMs) {
+    if (
+      isRolledBack === true ||
+      (compareStrictIso(pr.mergedAt, rb.cfDeployedAt) ?? 0) <= 0
+    ) {
       return {
         ok: false,
         reason: 'ROLLED_BACK_CANDIDATE',
@@ -1131,7 +1165,10 @@ export function selectHighestEligibleCommit({
             intentionalSkip: false,
           };
         }
-        if (isRolledBack === true || mergedMs <= rb.cfDeployedMs) {
+        if (
+          isRolledBack === true ||
+          (compareStrictIso(dep.mergedAt, rb.cfDeployedAt) ?? 0) <= 0
+        ) {
           return {
             ok: false,
             reason: 'DEPENDABOT_ROLLED_BACK_RANGE',
@@ -1354,7 +1391,11 @@ export function evaluateCloudflareRecovery({
     }
 
     const createdMs = parseStrictIsoMs(cfDep.createdOn);
-    if (createdMs === null || createdMs < claimedMs) continue;
+    if (
+      createdMs === null ||
+      compareStrictIso(cfDep.createdOn, deployment.claimedAt) < 0
+    )
+      continue;
 
     if (
       !Array.isArray(cfDep.versions) ||

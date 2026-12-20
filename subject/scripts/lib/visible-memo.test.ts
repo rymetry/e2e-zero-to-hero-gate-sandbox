@@ -85,6 +85,60 @@ describe('visible release records', () => {
     expect(verifyEvidenceCommentBody(proof + row)).toEqual(invalidProof);
   });
 
+  it('requires a two-column evidence table in a comment', () => {
+    const rows = proof.split('\n').slice(2).join('\n');
+    for (const raw of [
+      rows,
+      `引用：\n${rows}`,
+      `| --- | --- |\n${rows}`,
+      `| 項目 | 内容 |\n${rows}`,
+      `| 項目 | 内容 | 例 |\n| --- | --- |\n${rows}`,
+      proof.replace('\n| 公開前必須結果', '\n\n| 公開前必須結果'),
+    ]) {
+      expect(verifyEvidenceCommentBody(raw), raw).toEqual(invalidProof);
+    }
+    expect(verifyEvidenceCommentBody(proof)).toEqual(ok);
+    expect(
+      verifyEvidenceCommentBody(proof.replace('内容', '記入内容')),
+    ).toEqual(ok);
+  });
+
+  it.each([
+    '~~pnpm test 成功~~',
+    '~合格~',
+    '<del>pnpm test 成功</del>',
+    '<s>確認済み</s>',
+    '~~旧版~~ ~~再実行~~',
+  ])('does not count withdrawn evidence alone (%s)', (value) => {
+    expect(check(memo(value))).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_MISSING',
+    });
+    expect(check(memo(`${value} pnpm test 成功`))).toEqual(ok);
+  });
+
+  it.each([
+    'pnpm test exit 0 [PASS]',
+    'pnpm test 成功。`items[0]` の表示',
+    'API の例 `[1,2]` を確認',
+    '`~~取消の例~~`',
+  ])('accepts a local note containing punctuation (%s)', (value) => {
+    expect(check(memo(value))).toEqual(ok);
+  });
+
+  it('keeps checking reference links even with a local summary', () => {
+    for (const v of [
+      'pnpm test [PASS](./report)',
+      'pnpm test [PASS][ref]',
+      'pnpm test [PASS]',
+    ]) {
+      expect(check(`${memo(v)}\n\n[PASS]: https://example.com`)).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+      });
+    }
+  });
+
   it('verifies every short ID after masking URL fragments', () => {
     const body = memo(
       `-#issuecomment-123 https://github.com/${repo}/pull/5#issuecomment-22`,

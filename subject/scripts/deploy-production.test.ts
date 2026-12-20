@@ -1348,6 +1348,46 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
     };
   }
 
+  it('blocks rollback before contacting Cloudflare if a queued record cannot be identified', async () => {
+    const effects: string[] = [];
+    const gh = makeRollbackBaseGhJson();
+    const queued = makeGraphqlDeploymentNode({
+      databaseId: 103,
+      sha: SHA_NEW,
+      latestState: 'QUEUED',
+    });
+    const cli = createDeployProductionCli({
+      env: {
+        GH_REPO: REPO,
+        CLOUDFLARE_ACCOUNT_ID: 'acc-1',
+        CLOUDFLARE_API_TOKEN: 'tok-1',
+        RELEASE_HOLD_ISSUE_NUMBER: '99',
+        TARGET_SHA: SHA_PREV,
+        ROLLBACK_VERSION_ID: CF_VER_PREV,
+        DEPLOY_REASON: 'Rollback test',
+        GITHUB_RUN_ID: '850',
+        SELF_JOB_NAME: 'rollback',
+      },
+      ghJson: (args) =>
+        args.join(' ').includes('deployments(')
+          ? makeDeploymentsGraphqlResponse([
+              ...historyDeployments,
+              { ...queued, payload: 'null' },
+            ])
+          : gh(args),
+      ghSend: () => effects.push('write'),
+      execWrangler: () => effects.push('rollback'),
+      fetchCloudflareState: async () => {
+        effects.push('fetch');
+        return { cfDeployments: [], cfVersions: [{ id: CF_VER_PREV }] };
+      },
+    });
+    await expect(cli.cmdRollback()).rejects.toThrow(
+      /停止確認.*production-release/,
+    );
+    expect(effects).toEqual([]);
+  });
+
   it('rejects mismatched (targetSha, rollbackVersionId) pair before creating Deployment or running wrangler rollback', async () => {
     const sent: Array<{ path: string; payload: unknown }> = [];
     const wranglerCalls: string[][] = [];
@@ -1488,7 +1528,7 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
               {
                 id: 'cfdep-rb-600',
                 createdOn: '2026-12-19T03:05:00Z',
-                message: `deployRequestId=rb-850-1-${SHA_PREV.slice(0, 12)} mode=rollback targetSha=${SHA_PREV} fromSha=${SHA_LIVE}`,
+                message: wranglerCalls[0].at(-1),
                 versions: [{ versionId: CF_VER_PREV, percentage: 100 }],
               },
             ],
@@ -1527,6 +1567,12 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
 
     const mismatch = await runRollbackWithLiveSha(SHA_LIVE);
     expect(mismatch.wranglerCalls).toHaveLength(1);
+    const rollbackArgs = mismatch.wranglerCalls[0];
+    const message = rollbackArgs[rollbackArgs.indexOf('--message') + 1];
+    expect(message.length).toBeLessThanOrEqual(120);
+    expect(message).toBe(
+      `deployRequestId=rb-850-1-${SHA_PREV.slice(0, 12)} mode=rollback targetSha=${SHA_PREV}`,
+    );
     expect(mismatch.eventOrder).toEqual([
       'probe-public-build-info',
       'post-success-status',
@@ -1627,6 +1673,106 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
 });
 
 describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () => {
+  it.each([
+    ['workflow_dispatch', '', true],
+    ['workflow_dispatch', '0', true],
+    ['workflow_dispatch', '2e1', true],
+    ['workflow_run', 'abc', true],
+    ['workflow_run', '', false],
+  ] as const)(
+    'reports invalid hold issue without API writes (%s, %j)',
+    (trigger, value, report) => {
+      const calls: unknown[] = [];
+      const errors: string[] = [];
+      const cli = createDeployProductionCli({
+        env: {
+          GH_REPO: REPO,
+          HOLD_STATUS_TRIGGER: trigger,
+          RELEASE_HOLD_ISSUE_NUMBER: value,
+        },
+        ghJson: (...args) => calls.push(args),
+        ghSend: (...args) => calls.push(args),
+        errorLog: (message) => errors.push(String(message)),
+      });
+      cli.cmdHoldStatus();
+      expect(calls).toEqual([]);
+      expect(errors).toEqual(
+        report ? [expect.stringContaining('STOP_INDETERMINATE')] : [],
+      );
+    },
+  );
+
+  it.each([
+    { run: { path: undefined } },
+    { run: { path: ' ' } },
+    { job: { name: undefined } },
+    { job: { name: ' ' } },
+    { job: { status: undefined } },
+    { job: { status: 'unknown' } },
+    { record: { databaseId: 0 } },
+    { record: { environment: undefined } },
+    { record: { payload: null } },
+    { record: { payload: '{}' } },
+    { record: { commit: { oid: SHA_OTHER } } },
+    { record: { latestStatus: { state: 'UNKNOWN' } } },
+    { record: { databaseId: 101 } },
+    { job: { status: 'waiting' }, expected: 'STOP_CONFIRMED' },
+    { job: { status: 'queued' }, expected: 'STOP_CONFIRMED' },
+    { job: { status: 'in_progress' }, expected: 'STOP_PENDING_IN_FLIGHT' },
+    { record: { latestStatus: null }, expected: 'STOP_PENDING_IN_FLIGHT' },
+  ])(
+    'checks stop status against live job and deployment data %j',
+    ({ run, job, record, expected = 'STOP_INDETERMINATE' }) => {
+      const comments: string[] = [];
+      const cli = createDeployProductionCli({
+        env: {
+          GH_REPO: REPO,
+          RELEASE_HOLD_ISSUE_NUMBER: '99',
+          HOLD_STATUS_TRIGGER: 'workflow_dispatch',
+        },
+        ghJson: (args) => {
+          const query = args.join(' ');
+          if (query.includes('issue(number:'))
+            return makeHoldIssueResponse('OPEN');
+          if (query.includes('deployments(')) {
+            const node = makeGraphqlDeploymentNode({
+              databaseId: 100,
+              sha: SHA_LIVE,
+            });
+            return makeDeploymentsGraphqlResponse([
+              Object.assign(node, record),
+              makeGraphqlDeploymentNode({
+                databaseId: 101,
+                sha: SHA_PREV,
+                latestState: 'FAILURE',
+              }),
+            ]);
+          }
+          if (query.includes('/actions/runs?'))
+            return {
+              workflow_runs: [
+                {
+                  id: 5,
+                  path: '.github/workflows/deploy-production.yml',
+                  ...run,
+                },
+              ],
+            };
+          if (query.includes('/jobs?'))
+            return {
+              jobs: [{ id: 6, name: 'deploy', status: 'completed', ...job }],
+            };
+          throw new Error(query);
+        },
+        ghSend: (_method, _path, payload) =>
+          comments.push((payload as { body: string }).body),
+        errorLog: () => {},
+      });
+      cli.cmdHoldStatus();
+      expect(comments).toEqual([expect.stringContaining(expected)]);
+    },
+  );
+
   it.each(['workflow_runs', 'jobs'] as const)(
     'rejects incomplete Actions %s list when confirming hold',
     (key) => {
@@ -7507,6 +7653,8 @@ describe('Forward release', () => {
     'deleted',
     'lookup-error',
     'history-error',
+    'no-comment-history',
+    'no-pr-history',
     'changed-comment',
     'no-hash',
     'held-comment',
@@ -7661,7 +7809,10 @@ describe('Forward release', () => {
                 lastEditedAt: null,
                 author: { login: 'rymetry' },
                 editor: null,
-                userContentEdits: { totalCount: 0, nodes: [] },
+                userContentEdits:
+                  selected && scenario === 'no-comment-history'
+                    ? null
+                    : { totalCount: 0, nodes: [] },
               },
             },
           };
@@ -7751,7 +7902,10 @@ describe('Forward release', () => {
                   },
                   author: { login: 'rymetry' },
                   editor: null,
-                  userContentEdits: { totalCount: 0, nodes: [] },
+                  userContentEdits:
+                    selected && scenario === 'no-pr-history'
+                      ? { totalCount: 0 }
+                      : { totalCount: 0, nodes: [] },
                 },
               },
             },
@@ -7945,6 +8099,8 @@ describe('Forward release', () => {
               'wrong-run': 'EVIDENCE_RUN_TARGET_MISMATCH',
               'lookup-error': 'EVIDENCE_RUN_UNAVAILABLE',
               'history-error': 'EVIDENCE_COMMENT_UNAVAILABLE',
+              'no-pr-history': 'UNPROVABLE_EDIT_HISTORY',
+              'no-comment-history': 'EVIDENCE_COMMENT_HISTORY_INCOMPLETE',
               deleted: 'EVIDENCE_RUN_MISSING',
               'held-comment': 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
             } as Record<string, string>

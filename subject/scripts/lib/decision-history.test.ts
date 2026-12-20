@@ -27,7 +27,7 @@ log
 const createdAt = '2026-12-19T02:00:00Z';
 const editedAt = '2026-12-19T02:00:01Z';
 
-function resolveHistory(prior: string, body = memo) {
+function resolveHistory(prior: string, body = memo, audit = {}) {
   const editor = 'owner';
   return resolveExplicitDecisionTimestamp({
     repoFullName: 'owner/repo',
@@ -42,6 +42,7 @@ function resolveHistory(prior: string, body = memo) {
       { createdAt, editor, deletedAt: null, diff: prior },
     ],
     editsTotalCount: 2,
+    ...audit,
     owners: [editor],
     expectedTuple: tuple,
   });
@@ -78,6 +79,17 @@ describe('explicit decision history', () => {
       reason: 'EXPLICIT_DECISION_UPDATE',
       decisionEstablishedAt: editedAt,
       decisionEstablishedMs: Date.parse(editedAt),
+    });
+  });
+
+  it.each([
+    { editsTotalCount: 1 },
+    { lastEditedAt: createdAt },
+    { lastEditedAt: null },
+  ])('refuses inconsistent timestamps or counts (%o)', (audit) => {
+    expect(resolveHistory('準備中', memo, audit)).toEqual({
+      ok: false,
+      reason: 'UNPROVABLE_EDIT_HISTORY',
     });
   });
 

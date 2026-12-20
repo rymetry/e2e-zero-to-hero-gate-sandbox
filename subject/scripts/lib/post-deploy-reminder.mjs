@@ -1,4 +1,5 @@
 import {
+  compareStrictIso,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   extractRealCfDeploymentMeta,
@@ -357,8 +358,9 @@ function isNewerTargetCandidate(candidate, existing) {
     : null;
   if (candMs !== null && existMs === null) return true;
   if (candMs === null && existMs !== null) return false;
-  if (candMs !== null && existMs !== null && candMs !== existMs) {
-    return candMs > existMs;
+  if (candMs !== null && existMs !== null) {
+    const order = compareStrictIso(candidate.deployedAt, existing.deployedAt);
+    if (order !== 0 && order !== null) return order > 0;
   }
   return (
     (candidate.githubDeploymentId ?? 0) > (existing.githubDeploymentId ?? 0)
@@ -464,6 +466,10 @@ export function collectActualDeploymentTargets({
     const ta = a.deployedAt ? (parseStrictIsoMs(a.deployedAt) ?? 0) : 0;
     const tb = b.deployedAt ? (parseStrictIsoMs(b.deployedAt) ?? 0) : 0;
     if (ta !== tb) return ta - tb;
+    if (a.deployedAt && b.deployedAt) {
+      const order = compareStrictIso(a.deployedAt, b.deployedAt);
+      if (order !== null && order !== 0) return order;
+    }
     const ga = a.githubDeploymentId ?? 0;
     const gb = b.githubDeploymentId ?? 0;
     if (ga !== gb) return ga - gb;

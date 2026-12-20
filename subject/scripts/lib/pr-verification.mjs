@@ -1590,13 +1590,17 @@ export function evaluateAutoDeployReadiness({
   }
 
   if (
-    reasons.length === 0 ||
+    onlyPendingEvidenceVerification ||
     pr.audit?.reason.startsWith('AUDIT_UNAVAILABLE')
   ) {
     if (pr.audit?.ok !== true) {
-      reasons.push(
-        `PR 本文の編集履歴・判定時刻を確認できません（${pr.audit?.reason ?? 'AUDIT_UNAVAILABLE'}）`,
-      );
+      const auditReason = pr.audit?.reason ?? 'AUDIT_UNAVAILABLE';
+      const reason = `PR 本文の編集履歴・判定時刻を確認できません（${auditReason}）`;
+      if (auditReason.startsWith('AUDIT_UNAVAILABLE')) {
+        reasons.push(reason);
+      } else {
+        pushHardReason(reason);
+      }
     }
     if (pr.requiredCheckPassed !== true) {
       reasons.push(

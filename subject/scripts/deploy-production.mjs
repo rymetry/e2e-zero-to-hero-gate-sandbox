@@ -49,6 +49,7 @@ import {
 } from './lib/deploy-gate.mjs';
 import {
   apiFailure,
+  compareStrictIso,
   isGhHttpStatus,
   resolveNextGraphqlCursor,
 } from './lib/release-shared.mjs';
@@ -661,13 +662,50 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /**
+   * production-release に絞った一覧のため、判別不能な行を停止確認の対象外にできない。
+   * @param {string} repo
+   */
+  function fetchStopDeployments(repo) {
+    const records = fetchReleaseDeployments(repo);
+    const ids = new Set();
+    for (const record of records) {
+      const { databaseId, environment, payload, latestState, sha } = record;
+      if (
+        !Number.isSafeInteger(databaseId) ||
+        databaseId < 1 ||
+        ids.has(databaseId) ||
+        environment !== DEPLOY_RECORD_ENVIRONMENT ||
+        payload?.schema !== DEPLOY_RECORD_SCHEMA ||
+        !isSha40(sha) ||
+        payload.targetSha !== sha ||
+        (latestState !== null &&
+          ![
+            'QUEUED',
+            'PENDING',
+            'IN_PROGRESS',
+            'SUCCESS',
+            'FAILURE',
+            'ERROR',
+            'INACTIVE',
+          ].includes(latestState))
+      ) {
+        throw new Error(
+          '停止確認に必要な production-release の配信記録が不正です',
+        );
+      }
+      ids.add(databaseId);
+    }
+    return records;
+  }
+
+  /**
    * 指定 Actions run の全ジョブをページネーションで取得する。
    * 非配列応答を空配列へフォールバックせず失敗させる。
    * @param {string} repo
    * @param {number} runId
    */
   function fetchRunJobs(repo, runId) {
-    return fetchCompleteActionsList(
+    const jobs = fetchCompleteActionsList(
       (page) =>
         ghJson([
           'api',
@@ -676,6 +714,24 @@ export function createDeployProductionCli(overrides = {}) {
       'jobs',
       `Actions run #${runId} のジョブ一覧`,
     );
+    for (const job of jobs) {
+      if (
+        typeof job.name !== 'string' ||
+        !job.name.trim() ||
+        job.name !== job.name.trim() ||
+        ![
+          'queued',
+          'in_progress',
+          'completed',
+          'waiting',
+          'pending',
+          'requested',
+        ].includes(job.status)
+      ) {
+        throw new Error(`Actions run #${runId} のジョブ名または状態が不正です`);
+      }
+    }
+    return jobs;
   }
 
   /**
@@ -692,20 +748,24 @@ export function createDeployProductionCli(overrides = {}) {
       'workflow_runs',
       'Actions 実行中ワークフロー一覧',
     );
-    const relevantRuns = runs.filter((run) =>
-      DEPLOY_WORKFLOW_PATHS.includes(run.path),
-    );
-
     const jobs = [];
-    for (const run of relevantRuns) {
+    for (const run of runs) {
+      if (
+        typeof run.path !== 'string' ||
+        !run.path.trim() ||
+        run.path !== run.path.trim()
+      ) {
+        throw new Error(`Actions run #${run.id} のワークフローパスが不正です`);
+      }
+      if (!DEPLOY_WORKFLOW_PATHS.includes(run.path)) continue;
       const list = fetchRunJobs(repo, run.id);
       for (const job of list) {
         jobs.push({
           workflowPath: run.path,
           runId: run.id,
           jobId: job.id,
-          jobName: job.name ?? '',
-          status: job.status ?? '',
+          jobName: job.name,
+          status: job.status,
         });
       }
     }
@@ -828,7 +888,9 @@ export function createDeployProductionCli(overrides = {}) {
             lastEditedAt: node.lastEditedAt ?? null,
             author: node.author?.login ?? null,
             editor: node.editor?.login ?? null,
-            editsTotalCount: node.userContentEdits?.totalCount ?? 0,
+            editsTotalCount: Array.isArray(node.userContentEdits?.nodes)
+              ? node.userContentEdits.totalCount
+              : null,
             edits: (node.userContentEdits?.nodes ?? []).map((e) => ({
               createdAt: e.createdAt ?? null,
               deletedAt: e.deletedAt ?? null,
@@ -954,7 +1016,9 @@ export function createDeployProductionCli(overrides = {}) {
         headTreeSha,
         author: prNode.author?.login ?? null,
         editor: prNode.editor?.login ?? null,
-        editsTotalCount: prNode.userContentEdits?.totalCount ?? 0,
+        editsTotalCount: Array.isArray(prNode.userContentEdits?.nodes)
+          ? prNode.userContentEdits.totalCount
+          : null,
         edits: (prNode.userContentEdits?.nodes ?? []).map((e) => ({
           createdAt: e.createdAt ?? null,
           deletedAt: e.deletedAt ?? null,
@@ -1670,7 +1734,10 @@ export function createDeployProductionCli(overrides = {}) {
       const requestedMs = parseStrictIsoMs(originalRun?.created_at);
       if (
         requestedMs === null ||
-        liveState.lastDeployed.cfDeployedMs >= requestedMs
+        (compareStrictIso(
+          liveState.lastDeployed.cfDeployedAt,
+          originalRun?.created_at,
+        ) ?? 0) >= 0
       ) {
         throw new Error(
           'STALE_MANUAL_DEPLOYMENT: 最初の実行要求後に稼働版が変化したため、新規 workflow_dispatch で再承認してください',
@@ -2115,7 +2182,7 @@ export function createDeployProductionCli(overrides = {}) {
 
     const selfJobId = resolveSelfJobId(repo, selfRunId, selfJobName);
     const holdState = fetchHoldState(repo);
-    const rawDeps = fetchReleaseDeployments(repo);
+    const rawDeps = fetchStopDeployments(repo);
     const activeJobs = fetchActiveDeployJobs(repo);
     const stopCheck = evaluateStopConfirmation({
       holdState,
@@ -2218,7 +2285,7 @@ export function createDeployProductionCli(overrides = {}) {
       join(gateDir, 'wrangler.jsonc'),
       '--yes',
       '--message',
-      `deployRequestId=${deployRequestId} mode=rollback targetSha=${targetSha} fromSha=${fromSha}`,
+      `deployRequestId=${deployRequestId} mode=rollback targetSha=${targetSha}`,
     ]);
 
     const { cfDeployments, cfVersions } = await fetchCloudflareState({
@@ -2354,16 +2421,20 @@ export function createDeployProductionCli(overrides = {}) {
       workerName: EXPECTED_WORKER_NAME,
       targetDeployRequestIds: [],
     });
-    const times = cfDeployments.map((dep) => parseStrictIsoMs(dep.createdOn));
-    const latest = Math.max(...times.map((time) => time ?? NaN));
-    const current = cfDeployments[times.indexOf(latest)];
+    const sorted = [...cfDeployments].sort(
+      (a, b) => compareStrictIso(b.createdOn, a.createdOn) ?? 0,
+    );
+    const current = sorted[0];
     const version = current?.versions?.[0];
-    const nowMs = parseStrictIsoMs(now());
+    const currentTime = now();
+    const nowMs = parseStrictIsoMs(currentTime);
     if (
       !current ||
       nowMs === null ||
-      latest > nowMs ||
-      times.lastIndexOf(latest) !== times.indexOf(latest) ||
+      cfDeployments.some((dep) => parseStrictIsoMs(dep.createdOn) === null) ||
+      (compareStrictIso(current.createdOn, currentTime) ?? 1) > 0 ||
+      (sorted.length > 1 &&
+        compareStrictIso(current.createdOn, sorted[1].createdOn) === 0) ||
       cfDeployments.filter((dep) => dep.id === current.id).length !== 1 ||
       !Array.isArray(current.versions) ||
       current.versions.length !== 1 ||
@@ -2405,7 +2476,7 @@ export function createDeployProductionCli(overrides = {}) {
     if (
       current.id !== cfDeploymentId ||
       version.versionId !== cfVersionId ||
-      parseStrictIsoMs(current.createdOn) !== requestedMs
+      compareStrictIso(current.createdOn, cfDeployedAt) !== 0
     ) {
       throw new Error(
         'BASELINE_CF_DEPLOYMENT_MISMATCH: 入力された Deployment ID・Version ID・実配信時刻は Cloudflare の最新 100% 配信と一致しません',
@@ -2875,7 +2946,15 @@ export function createDeployProductionCli(overrides = {}) {
     const triggerRunIdRaw = (env.TRIGGER_WORKFLOW_RUN_ID ?? '').trim();
     const rawNum = (env.RELEASE_HOLD_ISSUE_NUMBER ?? '').trim();
     const issueNum = /^\d+$/.test(rawNum) ? Number(rawNum) : NaN;
-    if (!Number.isSafeInteger(issueNum) || issueNum < 1) return;
+    if (!Number.isSafeInteger(issueNum) || issueNum < 1) {
+      if (rawNum || trigger === 'workflow_dispatch') {
+        const message =
+          'STOP_INDETERMINATE: RELEASE_HOLD_ISSUE_NUMBER に有効な管理 Issue 番号が設定されていません';
+        errorLog(message);
+        appendSummary([message]);
+      }
+      return;
+    }
 
     const holdState = fetchHoldState(repo);
     const requested = eventAction === 'reopened' && holdState.kind === 'OPEN';
@@ -2914,7 +2993,7 @@ export function createDeployProductionCli(overrides = {}) {
     let deployments = [];
     let deploymentsFetchError = false;
     try {
-      deployments = fetchReleaseDeployments(repo);
+      deployments = fetchStopDeployments(repo);
     } catch (error) {
       deploymentsFetchError = true;
       errorLog(error instanceof Error ? error.message : String(error));

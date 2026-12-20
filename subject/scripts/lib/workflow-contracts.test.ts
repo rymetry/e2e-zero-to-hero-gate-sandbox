@@ -698,6 +698,9 @@ describe('workflow contracts', () => {
     });
 
     const reportIf = String(wf.jobs.report.if ?? '');
+    expect(reportIf.trim()).toMatch(
+      /^github\.event_name == 'workflow_dispatch'\s*\|\|/,
+    );
     expect(reportIf).toContain("github.event_name == 'workflow_run'");
     expect(reportIf).toContain("github.event_name == 'workflow_dispatch'");
     expect(reportIf).toContain("github.event_name == 'issues'");

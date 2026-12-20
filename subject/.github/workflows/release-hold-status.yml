@@ -19,12 +19,10 @@ concurrency:
 jobs:
   report:
     if: >-
-      vars.RELEASE_HOLD_ISSUE_NUMBER != '' &&
-      (
-        (github.event_name == 'issues' && format('{0}', github.event.issue.number) == vars.RELEASE_HOLD_ISSUE_NUMBER) ||
-        github.event_name == 'workflow_run' ||
-        github.event_name == 'workflow_dispatch'
-      )
+      github.event_name == 'workflow_dispatch' ||
+      (vars.RELEASE_HOLD_ISSUE_NUMBER != '' &&
+        ((github.event_name == 'issues' && format('{0}', github.event.issue.number) == vars.RELEASE_HOLD_ISSUE_NUMBER) ||
+         github.event_name == 'workflow_run'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
