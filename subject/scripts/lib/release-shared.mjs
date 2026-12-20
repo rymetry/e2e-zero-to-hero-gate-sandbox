@@ -373,13 +373,8 @@ function hasUnnegatedUnconfirmedToken(text) {
   );
 }
 
-/**
- * 証跡コメント本文向けのハード不合格・失効・失敗（明示的ゼロ件・否定・章節名を除く）・未完了シグナルを判定する。
- * @param {unknown} text
- * @returns {boolean}
- */
 function hasCommandFailure(text) {
-  return /未実行|未実施|実施予定|\b[1-9]\d*\s+errors?\b|(?:リンク切れ|エラー)\s*[1-9]\d*\s*件/i.test(
+  return /未実行|未実施|実施予定|\b[1-9][\d,]*\s+errors?\b|(?:リンク切れ|エラー)\s*[1-9][\d,]*\s*件|(?:終了コード|\bexit(?:\s+code)?)\s*[:=]?\s*[1-9]\d*\b/i.test(
     text.normalize('NFKC'),
   );
 }
@@ -390,6 +385,11 @@ function isEmptyReport(text) {
   );
 }
 
+/**
+ * 証跡コメント本文向けのハード不合格・失効・失敗（明示的ゼロ件・否定・章節名を除く）・未完了シグナルを判定する。
+ * @param {unknown} text
+ * @returns {boolean}
+ */
 function hasHardFailureOrInvalid(text) {
   if (typeof text !== 'string' || isEmptyReport(text)) return false;
   if (
@@ -413,7 +413,7 @@ export function hasEvidenceFailureSignal(text) {
   if (
     UNCONDITIONAL_HARD_FAILURE_PATTERN.test(text) ||
     UPPERCASE_PENDING_TOKEN_PATTERN.test(text) ||
-    /未検証|公開保留/.test(text) ||
+    /未検証/.test(text) ||
     hasCommandFailure(text)
   ) {
     return true;
@@ -1291,27 +1291,18 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   const rows = new Map();
   for (const rawLine of sectionLines) {
     const trimmed = rawLine.trim();
-    if (trimmed.startsWith('|')) {
-      const key = trimmed.split('|', 2)[1].trim();
-      if (
-        /^(?:前回配信 SHA|base SHA|head SHA|保留解除基準|影響範囲と選定理由|公開前必須結果|確認結果・証跡リンク|未検証の必須項目と理由|公開前判定)$/.test(
-          normalizeMemoKey(key),
-        ) &&
-        (key !== normalizeMemoKey(key) ||
-          !trimmed.endsWith('|') ||
-          isEscapedAt(trimmed, trimmed.length - 1))
-      ) {
-        return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
-      }
-    }
-    if (
-      !trimmed.startsWith('|') ||
-      !trimmed.endsWith('|') ||
-      isEscapedAt(trimmed, trimmed.length - 1)
-    ) {
-      continue;
-    }
+    if (!trimmed.includes('|')) continue;
     const cells = splitMarkdownTableCells(trimmed);
+    const field = normalizeMemoKey(cells[0] ?? '');
+    if (
+      /^(?:前回配信 SHA|base SHA|head SHA|保留解除基準|影響範囲と選定理由|公開前必須結果|確認結果・証跡リンク|未検証の必須項目と理由|公開前判定)$/.test(
+        field,
+      ) &&
+      (cells[0] !== field || !isClosedTableRowLine(trimmed))
+    ) {
+      return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
+    }
+    if (!isClosedTableRowLine(trimmed)) continue;
     if (cells.length < 2) continue;
     if (
       cells.every((c) =>
@@ -1444,10 +1435,12 @@ export function validateCanonicalMemoContent(parsed) {
 }
 
 function normalizeMemoKey(key) {
-  return key.replace(/[\p{Cf}*_~\x60]/gu, '').trim();
+  return key
+    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/[\p{Cf}*_~\x60]/gu, '')
+    .trim();
 }
 
-// 詳細ログが公開判定そのものに変わらないよう、判定とリビジョンは独立した行で読む。
 export function matchesEvidenceComment(comment, target) {
   if (
     !isSha40(target.headSha) ||
@@ -1461,7 +1454,7 @@ export function matchesEvidenceComment(comment, target) {
     comment.body ?? '',
   ).split(/\r?\n/)) {
     const raw = line.trim();
-    if (!raw.startsWith('|')) continue;
+    if (!raw.includes('|')) continue;
     const cells = splitMarkdownTableCells(raw);
     const key = normalizeMemoKey(cells[0] ?? '');
     if (key !== 'head SHA' && key !== '公開前必須結果' && key !== '公開前判定')
@@ -1469,7 +1462,7 @@ export function matchesEvidenceComment(comment, target) {
     if (
       rows.has(key) ||
       cells[0] !== key ||
-      !raw.endsWith('|') ||
+      !isClosedTableRowLine(raw) ||
       cells.length !== 2
     )
       return false;
@@ -1636,6 +1629,36 @@ function isAllowedUnverifiedTableRow(cells, activeTableHeaders) {
   return true;
 }
 
+function evidenceResultCells(cells, headers) {
+  const label = stripInlineFormatting(cells[0]);
+  if (
+    headers?.[0] === '項目 ID' &&
+    headers[1] === '確認項目' &&
+    /^X-\d+$/.test(label)
+  ) {
+    const result = headers.findIndex((h) => h === '初期判定' || h === '判定');
+    if (result >= 0) {
+      const decision = stripInlineFormatting(cells[result] ?? '');
+      if (cells.length !== headers.length) return null;
+      const pendingPostDeploy =
+        label === 'X-14' &&
+        cells[headers.indexOf('区分')] === '公開時必須' &&
+        decision === '未検証';
+      if (!pendingPostDeploy && !['合格', '対象外'].includes(decision))
+        return null;
+      return cells.filter(
+        (_, index) =>
+          index !== result &&
+          !['確認項目', '確認時の要点'].includes(headers[index]),
+      );
+    }
+  }
+  if (label === '公開前判定と配信後確認' && cells.length === 2) {
+    return [cells[1].replaceAll('配信済み・未検証', '')];
+  }
+  return cells;
+}
+
 /**
  * 参照証跡コメント本文の妥当性を構造的に検証する。
  * 可視本文が空（HTML コメント、空コードフェンス、見出し・空表・空 `<details>`・前置き文のみ等）の場合は
@@ -1758,11 +1781,13 @@ export function verifyEvidenceCommentBody(commentBody) {
         return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
       }
 
-      if (cells.some((c) => c.trim().length > 0)) {
+      const firstCell = stripInlineFormatting(cells[0]);
+      if (
+        !['head SHA', '公開前必須結果', '公開前判定'].includes(firstCell) &&
+        cells.some((c) => c.trim().length > 0)
+      ) {
         hasVisibleContent = true;
       }
-
-      const firstCell = stripInlineFormatting(cells[0]);
       const hasCategoryHeader =
         activeTableHeaders?.some((h) => /区分/.test(h)) ?? false;
       if (
@@ -1792,22 +1817,15 @@ export function verifyEvidenceCommentBody(commentBody) {
         continue;
       }
 
-      // 確認項目名と実行結果を混ぜない。配信後の状態は公開前必須結果の判定対象外。
+      const results = evidenceResultCells(cells, activeTableHeaders);
       if (
-        /^X-\d+$/.test(firstCell) &&
-        cells.length >= 4 &&
-        /^(?:必須|推奨|条件付き必須)$/.test(cells[2])
+        !results ||
+        results.some((c) => hasHardFailureOrInvalid(c) || hasCommandFailure(c))
       ) {
-        cells[1] = '';
-      }
-      if (firstCell === '公開前判定と配信後確認' && cells.length === 2) {
-        cells[1] = cells[1].replaceAll('配信済み・未検証', '');
-      }
-      if (cells.some((c) => hasHardFailureOrInvalid(c))) {
         return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
       }
       if (
-        cells.some((c) => /未検証/.test(c) || hasUnnegatedUnconfirmedToken(c))
+        results.some((c) => /未検証/.test(c) || hasUnnegatedUnconfirmedToken(c))
       ) {
         if (!isAllowedUnverifiedTableRow(cells, activeTableHeaders)) {
           return {

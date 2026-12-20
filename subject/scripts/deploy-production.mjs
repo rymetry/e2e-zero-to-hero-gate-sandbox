@@ -985,7 +985,6 @@ export function createDeployProductionCli(overrides = {}) {
           continue;
         }
         const requiredCheckPassed = checkRequiredCiPassed(repo, pr.head.sha);
-        // 一致を確認した main の Git オブジェクトを読み、依存 PR ごとの Contents API 往復を省く。
         const depCtx = fetchLiveDependabotPrContext(
           repo,
           pr.number,
@@ -2211,7 +2210,17 @@ export function createDeployProductionCli(overrides = {}) {
         'seed-baseline には 40 桁 target_sha と ISO 形式 cf_deployed_at が必須です',
       );
     }
-    if (fetchReleaseDeployments(repo).length !== 0) {
+    const records = fetchReleaseDeployments(repo);
+    const existing = records[0];
+    if (
+      records.length > 1 ||
+      (existing &&
+        (existing.latestState !== null ||
+          existing.environment !== DEPLOY_RECORD_ENVIRONMENT ||
+          existing.sha !== targetSha ||
+          !Number.isSafeInteger(existing.databaseId) ||
+          existing.databaseId <= 0))
+    ) {
       throw new Error(
         'BASELINE_ALREADY_REGISTERED: production-release に既存の配信記録があります',
       );
@@ -2273,42 +2282,68 @@ export function createDeployProductionCli(overrides = {}) {
     const baselineShaVerification = legacyVerified
       ? 'legacy-build-record'
       : 'public-build-info';
-    const deployRequestId = `baseline-${targetSha.slice(0, 12)}`;
-    const created = ghSend('POST', `repos/${repo}/deployments`, {
-      ref: targetSha,
-      environment: DEPLOY_RECORD_ENVIRONMENT,
-      auto_merge: false,
-      production_environment: true,
-      required_contexts: [],
-      payload: {
-        schema: DEPLOY_RECORD_SCHEMA,
-        deployMode: 'baseline',
-        deployRequestId,
-        targetSha,
-        baseDeployedSha: null,
-        preReleaseDecision: '未確認',
-        notifyPostDeploy: false,
-        cfDeployedAt: current.createdOn,
-        claimedAt: now(),
-        baselineShaVerification,
-        ...(legacyVerified
-          ? { legacyBaselineBuildId, reason: legacyReason, sourceRunId }
-          : {}),
-      },
-    });
-    if (created?.sha !== targetSha) {
-      throw new Error(
-        `GitHub Deployment 登録 SHA 不一致: expected=${targetSha}, actual=${created?.sha}`,
-      );
+    const baselineIdentity = {
+      schema: DEPLOY_RECORD_SCHEMA,
+      deployMode: 'baseline',
+      deployRequestId: `baseline-${targetSha.slice(0, 12)}`,
+      targetSha,
+      baseDeployedSha: null,
+      preReleaseDecision: '未確認',
+      notifyPostDeploy: false,
+      cfDeployedAt: current.createdOn,
+      cfVersionId,
+      cfDeploymentId,
+      baselineShaVerification,
+      ...(legacyVerified
+        ? { legacyBaselineBuildId, reason: legacyReason }
+        : {}),
+    };
+    let deploymentId;
+    if (existing) {
+      const payload = existing.payload;
+      if (
+        !payload ||
+        Object.entries(baselineIdentity).some(
+          ([key, value]) => payload[key] !== value,
+        ) ||
+        parseStrictIsoMs(payload.claimedAt) === null ||
+        (legacyVerified &&
+          (!Number.isSafeInteger(payload.sourceRunId) ||
+            payload.sourceRunId <= 0))
+      ) {
+        throw new Error(
+          'BASELINE_ALREADY_REGISTERED: 中断した基準登録の内容が一致しません',
+        );
+      }
+      deploymentId = existing.databaseId;
+    } else {
+      const created = ghSend('POST', `repos/${repo}/deployments`, {
+        ref: targetSha,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        auto_merge: false,
+        production_environment: true,
+        required_contexts: [],
+        payload: {
+          ...baselineIdentity,
+          claimedAt: now(),
+          ...(legacyVerified ? { sourceRunId } : {}),
+        },
+      });
+      if (created?.sha !== targetSha) {
+        throw new Error(
+          `GitHub Deployment 登録 SHA 不一致: expected=${targetSha}, actual=${created?.sha}`,
+        );
+      }
+      deploymentId = created.id;
     }
-    ghSend('POST', `repos/${repo}/deployments/${created.id}/statuses`, {
+    ghSend('POST', `repos/${repo}/deployments/${deploymentId}/statuses`, {
       state: 'success',
       auto_inactive: false,
       description,
     });
     writeGithubOutputs({ outcome: 'baseline_seeded' });
     appendSummary([
-      `### Baseline Seed 完了 (Deployment #${created.id})`,
+      `### Baseline Seed 完了 (Deployment #${deploymentId})`,
       `- 基準 SHA: \`${targetSha}\``,
       `- Cloudflare 実配信時刻: \`${current.createdOn}\``,
       `- SHA 照合方式: \`${baselineShaVerification}\``,

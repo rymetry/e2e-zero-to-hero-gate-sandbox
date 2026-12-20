@@ -5274,6 +5274,7 @@ describe('Initial production baseline', () => {
     records = [] as ReturnType<typeof makeGraphqlDeploymentNode>[],
     deployments = [latest],
     publicSha = SHA_LIVE,
+    failStatus = false,
     fetchImpl = (async () =>
       makeJsonResponse({ sha: publicSha })) as typeof fetch,
   } = {}) {
@@ -5294,6 +5295,9 @@ describe('Initial production baseline', () => {
       ghJson: () => makeDeploymentsGraphqlResponse(records),
       ghSend: (_m, path, payload) => {
         sent.push({ path, payload });
+        if (path.endsWith('/statuses') && failStatus) {
+          throw new Error('temporary status API failure');
+        }
         return { id: 999, sha: SHA_LIVE };
       },
       fetchImpl,
@@ -5333,6 +5337,85 @@ describe('Initial production baseline', () => {
         description: `v1 at=${deployedAt} ver=${CF_VER_LIVE} dep=${CF_DEP_LIVE}`,
       },
     });
+  });
+  async function interruptedBaseline(input: Record<string, string> = {}) {
+    const { cli, sent } = seed({ failStatus: true, input });
+    await expect(cli.cmdSeedBaseline()).rejects.toThrow(
+      'temporary status API failure',
+    );
+    const record = {
+      ...makeGraphqlDeploymentNode({
+        databaseId: 999,
+        sha: SHA_LIVE,
+        latestState: null,
+      }),
+      payload: JSON.stringify(
+        (sent[0].payload as { payload: unknown }).payload,
+      ),
+    };
+    expect(sent).toHaveLength(2);
+    return { record, expectedStatus: sent[1] };
+  }
+
+  it('completes an interrupted baseline registration without creating another deployment', async () => {
+    const { record, expectedStatus } = await interruptedBaseline();
+    const retry = seed({ records: [record] });
+    await retry.cli.cmdSeedBaseline();
+    expect(retry.outputs).toEqual({ outcome: 'baseline_seeded' });
+    expect(retry.sent).toEqual([expectedStatus]);
+  });
+  it.each([
+    { cfDeploymentId: CF_DEP_PREV },
+    { cfVersionId: CF_VER_PREV },
+    { cfDeployedAt: '2024-02-29T12:00:01Z' },
+    { targetSha: SHA_OTHER },
+    { notifyPostDeploy: true },
+    { deployMode: 'forward' },
+    { baselineShaVerification: 'legacy-build-record' },
+  ])(
+    'refuses to complete a baseline with different recorded identity %j',
+    async (differentIdentity) => {
+      const { record } = await interruptedBaseline();
+      record.payload = JSON.stringify({
+        ...JSON.parse(record.payload),
+        ...differentIdentity,
+      });
+      const retry = seed({ records: [record] });
+      await expect(retry.cli.cmdSeedBaseline()).rejects.toThrow(
+        /BASELINE_ALREADY_REGISTERED/,
+      );
+      expect(retry.sent).toEqual([]);
+    },
+  );
+  it('revalidates the latest deployment before completing a baseline', async () => {
+    const { record } = await interruptedBaseline();
+    const retry = seed({
+      records: [record],
+      deployments: [
+        latest,
+        { ...latest, id: CF_DEP_NEW, createdOn: '2024-02-29T12:00:01Z' },
+      ],
+    });
+    await expect(retry.cli.cmdSeedBaseline()).rejects.toThrow(
+      /BASELINE_CF_DEPLOYMENT_MISMATCH/,
+    );
+    expect(retry.sent).toEqual([]);
+  });
+  it('revalidates the public SHA before completing a baseline', async () => {
+    const { record } = await interruptedBaseline();
+    const retry = seed({ records: [record], publicSha: SHA_OTHER });
+    await expect(retry.cli.cmdSeedBaseline()).rejects.toThrow(
+      /BASELINE_PUBLIC_SHA_MISMATCH/,
+    );
+    expect(retry.sent).toEqual([]);
+  });
+  it('refuses to complete a baseline when more than one record exists', async () => {
+    const { record } = await interruptedBaseline();
+    const retry = seed({ records: [record, { ...record, databaseId: 998 }] });
+    await expect(retry.cli.cmdSeedBaseline()).rejects.toThrow(
+      /BASELINE_ALREADY_REGISTERED/,
+    );
+    expect(retry.sent).toEqual([]);
   });
   it.each([
     '2026-02-30T12:00:00Z',

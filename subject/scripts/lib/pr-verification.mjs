@@ -326,7 +326,7 @@ const MATRIX_TITLE_PATTERN = /^PR\s*差分検証記録(?=$|\s|[（(])/;
 const PR_TEMPLATE_TITLE_PATTERN = /^差分検証メモ(?=$|\s|[（(])/;
 const HOLD_EVENT_ID_PATTERN =
   /(?<![A-Za-z0-9_-])(CE_[A-Za-z0-9_-]+|MDExOkNsb3NlZEV2ZW50[A-Za-z0-9+/=]+)(?![A-Za-z0-9_-])/;
-const STANDALONE_HOLD_COMMENT_PATTERN = /公開保留|取消/;
+const STANDALONE_HOLD_COMMENT_PATTERN = /公開保留|取り?消/;
 
 const FRONTMATTER_BLOCK_PATTERN = /^---\n([\s\S]*?)\n---(?=\n|$)/;
 const ASSET_CHAPTER_REF_PATTERN =

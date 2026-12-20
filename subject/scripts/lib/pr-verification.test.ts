@@ -4742,7 +4742,6 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
       expect(statusRes.reason).toBe('MISSING_OR_INVALID_CF_DEPLOYED_AT');
     }
 
-    // Noncanonical SHA does not become a valid production record; ties use the database ID.
     expect(
       latestGuideDeployment([
         {
@@ -4815,7 +4814,6 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
       databaseId: 25,
     });
 
-    // A successful record's database ID is retained by the shared state.
     expect(
       latestGuideDeployment([
         {
@@ -4906,6 +4904,11 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     const comments = [
       ownerHoldComment,
       ownerCancelComment,
+      {
+        ...ownerCancelComment,
+        id: 8031,
+        body: 'この PR の公開可能は取り消します',
+      },
       nonOwnerComment,
       matrixComment,
       botComment,
@@ -4920,6 +4923,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toEqual([
       { id: 801, authorLogin: 'rymetry' },
       { id: 802, authorLogin: 'rymetry' },
+      { id: 8031, authorLogin: 'rymetry' },
       { id: 804, authorLogin: 'rymetry' },
     ]);
 
@@ -5714,7 +5718,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       expect.arrayContaining([expect.stringContaining('UNTRUSTED_PR_AUTHOR')]),
     );
 
-    // Case-insensitive owner match succeeds; absent owners cannot authorize deployment
     expect(
       evaluateAutoDeployReadiness({
         pr: okPr,
@@ -5750,7 +5753,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       expect(untrustedPlan.body).toContain('UNTRUSTED_PR_AUTHOR');
     }
 
-    // A failed result in the canonical memo is rejected
     expect(
       evaluateAutoDeployReadiness({
         pr: { ...okPr, body: makeV3PrBody({ result: 'pnpm test 不合格' }) },
@@ -5761,7 +5763,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       '合格の確認結果・証跡が記入されていない、または失敗・失効・未完了の記述が含まれている',
     ]);
 
-    // Report the authoritative gate's first rejection for multiple invalid fields
     const noEvidenceNoDecisionPr = makePr({
       user: { login: 'rymetry', type: 'User' },
       body: makeV3PrBody({
@@ -7105,7 +7106,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     expect(gateRes.ok).toBe(false);
     expect(gateRes.reason).toBe('INVALID_SUCCESS_DEPLOYMENT_SHA');
 
-    // In-progress record retains last known deployed SHA but marks unresolved state.
     const withInProgress = deriveGuideDeploymentState([
       validDep,
       {
@@ -8427,7 +8427,6 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
         'EVIDENCE_INVALID_OR_FAILED',
       );
 
-      // The first rejection is the missing impact summary when both fields are empty
       const bothBody = makeV3PrBody({ impact: token, result: token });
       const bothPr = makePr({
         number: 78,
