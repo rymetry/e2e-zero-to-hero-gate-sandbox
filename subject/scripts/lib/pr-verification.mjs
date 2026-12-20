@@ -1481,7 +1481,7 @@ export function evaluateAutoDeployReadiness({
     EVIDENCE_MISSING:
       '確認結果・証跡リンクに検証結果の要約または参照を記入してください',
     EVIDENCE_REFERENCE_INVALID:
-      '確認結果・証跡リンクの参照先が不正です。コメント ID または Actions run URL を確認してください',
+      '確認結果・証跡リンクに照合できない参照があります。角括弧の参照形式は使わず、#issuecomment-<id> または同一リポジトリの URL を直接記入してください',
     UNVERIFIED_FIELD_MISSING: '未検証の必須項目と理由が未記入',
     REQUIRED_RESULT_NOT_PASSED: '公開前必須結果が「合格」ではない',
   };

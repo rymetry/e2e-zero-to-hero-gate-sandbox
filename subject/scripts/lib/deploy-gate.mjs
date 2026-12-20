@@ -604,6 +604,16 @@ export function verifyReferencedEvidence(refs, ctx) {
           detail: `参照証跡コメント #issuecomment-${ref.commentId} の編集履歴が完全取得できません`,
         };
       }
+      if (comment.lastEditedAt !== null) {
+        const lastEdit = parseStrictIsoMs(comment.lastEditedAt);
+        if (lastEdit === null || lastEdit >= ctx.mergedMs) {
+          return {
+            ok: false,
+            reason: 'EVIDENCE_COMMENT_POST_MERGE_EDIT',
+            detail: `参照証跡コメント #issuecomment-${ref.commentId} がマージ後に編集されています`,
+          };
+        }
+      }
       for (const e of comment.edits) {
         if (!isTrustedOwner(e.editor, ctx.owners)) {
           return {

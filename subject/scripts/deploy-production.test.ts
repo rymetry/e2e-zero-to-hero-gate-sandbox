@@ -7406,6 +7406,11 @@ describe('Periodic reconciliation alerts', () => {
 describe('Forward release', () => {
   it.each([
     'success',
+    'dependabot-success',
+    'dependabot-ci-failed',
+    'dependabot-pr-changed',
+    'missing-kind',
+    'merge-mismatch',
     'ci-failed',
     'wrong-run',
     'deleted',
@@ -7415,6 +7420,22 @@ describe('Forward release', () => {
     'held-comment',
   ])('rechecks evidence before calling Cloudflare (%s)', async (scenario) => {
     let selected = false;
+    const dependency = scenario.startsWith('dependabot-');
+    const lock = (v: string) => ({
+      lockfileVersion: '9.0',
+      settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
+      importers: {
+        '.': { dependencies: { astro: { specifier: `^${v}`, version: v } } },
+      },
+      packages: {
+        [`astro@${v}`]: {
+          resolution: {
+            integrity: 'sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+          },
+        },
+      },
+      snapshots: {},
+    });
     const summary: string[] = [];
     const evidence = [
       '| 項目 | 内容 |',
@@ -7453,6 +7474,45 @@ describe('Forward release', () => {
       deployRequestId: requestId,
     });
     const config = {
+      fetchLiveDependabotPrContext: (_repo: string, number: number) => ({
+        resolvedTagShas: {},
+        pr: {
+          number,
+          nodeId: `PR_${number}`,
+          headRef: 'dependabot/npm_and_yarn/astro-7.4.14',
+          autoMerge: null,
+          mergeableState: null,
+          changedFilesCount: 2,
+          baseSha: SHA_LIVE,
+          headSha: SHA_OTHER,
+          state: 'closed',
+          merged: true,
+          draft: false,
+          baseRef: 'main',
+          headRepoFullName: REPO,
+          user: { login: 'dependabot[bot]', type: 'Bot' },
+          commitsCount: 1,
+        },
+        commits: [
+          {
+            sha: SHA_OTHER,
+            authorLogin: 'dependabot[bot]',
+            authorType: 'Bot',
+            committerLogin: 'web-flow',
+            verified: true,
+            verificationReason: 'valid',
+          },
+        ],
+        changedFiles: ['package.json', 'pnpm-lock.yaml'],
+        diffTruncated: false,
+        repoFullName: REPO,
+        ecosystemData: {
+          basePackageJson: { dependencies: { astro: '^7.4.13' } },
+          headPackageJson: { dependencies: { astro: '^7.4.14' } },
+          baseLockfile: lock('7.4.13'),
+          headLockfile: lock('7.4.14'),
+        },
+      }),
       ghJson: (args: string[]) => {
         const query = args.join(' ');
         if (query.includes('/actions/runs/666')) {
@@ -7503,9 +7563,16 @@ describe('Forward release', () => {
           return [
             {
               merge_commit_sha: SHA_NEW,
-              base: { ref: 'main' },
-              user: { login: 'rymetry', type: 'User' },
-              number: pullNumber,
+              base: { ref: 'main', sha: SHA_LIVE },
+              head: { sha: SHA_OTHER },
+              merged_at: '2026-12-19T02:20:00Z',
+              user: dependency
+                ? { login: 'dependabot[bot]', type: 'Bot' }
+                : { login: 'rymetry', type: 'User' },
+              number:
+                selected && scenario === 'dependabot-pr-changed'
+                  ? 43
+                  : pullNumber,
             },
           ];
         if (query.includes('pullRequest(number:'))
@@ -7521,7 +7588,12 @@ describe('Forward release', () => {
                   mergedBy: { login: 'rymetry' },
                   baseRefOid: SHA_LIVE,
                   headRefOid: SHA_OTHER,
-                  mergeCommit: { oid: SHA_NEW },
+                  mergeCommit: {
+                    oid:
+                      selected && scenario === 'merge-mismatch'
+                        ? SHA_PREV
+                        : SHA_NEW,
+                  },
                   author: { login: 'rymetry' },
                   editor: null,
                   userContentEdits: { totalCount: 0, nodes: [] },
@@ -7541,7 +7613,9 @@ describe('Forward release', () => {
                 head_sha: SHA_OTHER,
                 status: 'completed',
                 conclusion:
-                  selected && scenario === 'ci-failed' ? 'failure' : 'success',
+                  selected && scenario.endsWith('ci-failed')
+                    ? 'failure'
+                    : 'success',
               },
             ],
           };
@@ -7599,7 +7673,7 @@ describe('Forward release', () => {
       deploy_mode: 'forward',
       deploy_request_id: requestId,
       pr_number: String(pullNumber),
-      candidate_kind: 'normal-pr',
+      candidate_kind: dependency ? 'dependabot-pr' : 'normal-pr',
       base_deployed_sha: SHA_LIVE,
       hold_event_id: 'CE_HOLD_10',
       pre_release_decision: '公開可能',
@@ -7620,15 +7694,20 @@ describe('Forward release', () => {
           scenario === 'no-hash' ? '' : outputs.pr_body_sha256,
         EXPECTED_COMMENTS_SHA256: outputs.comments_sha256,
         PR_NUMBER: outputs.pr_number,
-        CANDIDATE_KIND: outputs.candidate_kind,
+        CANDIDATE_KIND:
+          scenario === 'missing-kind' ? '' : outputs.candidate_kind,
         PRE_RELEASE_DECISION: outputs.pre_release_decision,
         EXPECTED_MANIFEST_SHA256: built.manifestSha256,
         BUNDLE_DIR: built.bundleDir,
         GATE_DIR: built.gateDir,
       },
     }).cmdDeploy();
-    if (scenario !== 'success') {
-      if (scenario === 'no-hash' || scenario === 'changed-comment')
+    if (scenario !== 'success' && scenario !== 'dependabot-success') {
+      if (scenario === 'missing-kind')
+        await expect(deploy).rejects.toThrow(/CANDIDATE_KIND/);
+      else if (scenario === 'merge-mismatch')
+        await expect(deploy).rejects.toThrow(/直前再確認/);
+      else if (scenario === 'no-hash' || scenario === 'changed-comment')
         await expect(deploy).rejects.toThrow(/本文/);
       else {
         await deploy;
@@ -7637,6 +7716,8 @@ describe('Forward release', () => {
           (
             {
               'ci-failed': 'REQUIRED_CI_CHECK_NOT_PASSED',
+              'dependabot-ci-failed': 'REQUIRED_CI_CHECK_NOT_PASSED',
+              'dependabot-pr-changed': 'DEPENDABOT_CANDIDATE_CHANGED',
               'wrong-run': 'EVIDENCE_RUN_TARGET_MISMATCH',
               'lookup-error': 'EVIDENCE_RUN_UNAVAILABLE',
               deleted: 'EVIDENCE_RUN_MISSING',

@@ -1200,6 +1200,19 @@ describe('planVerificationGuide', () => {
       commentId: 701,
     });
 
+    for (const separator of ['\r', '\r\n']) {
+      expect(
+        planVerificationGuide({
+          pr: basePr,
+          comments: [
+            { ...botComment, body: firstPlan.body.replaceAll('\n', separator) },
+          ],
+          evaluation: missingEval,
+          impact: docImpact,
+        }),
+      ).toEqual(secondPlan);
+    }
+
     const revisedPr = makePr({ body: makeV3PrBody() });
     const thirdPlan = planVerificationGuide({
       pr: revisedPr,
@@ -7378,6 +7391,16 @@ describe('canonical PR guide', () => {
       expect(guide).not.toContain('記録なし');
     },
   );
+
+  it('renders a copyable memo with its own table header', () => {
+    const guide = render('');
+    expect(guide).toContain(
+      '<summary>PR 本文に貼り付けられる <code>### 差分検証メモ</code> ひな形',
+    );
+    expect(guide).toContain(
+      '```markdown\n### 差分検証メモ\n\n| 項目 | 内容 |\n| --- | --- |\n| 前回配信 SHA |',
+    );
+  });
 
   it('never substitutes a legacy matrix, standalone comment, short SHA or update log for a canonical memo', () => {
     const comments = [makeComment({ body: makeV3PrBody() })];

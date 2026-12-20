@@ -1481,6 +1481,36 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
     ).toEqual({ ok: false, reason: 'EDIT_REVISION_DELETED' });
   });
 
+  it.each([' ', '  ', '   '])(
+    'rejects a second indented ATX memo (%j)',
+    (indent) => {
+      const body =
+        makePrBody() +
+        '\n\n## 関連 Issue\n\n' +
+        makePrBody({ decision: '公開保留' }).replace(
+          '### 差分検証メモ',
+          `${indent}### 差分検証メモ`,
+        );
+      expect(parseCanonicalPrMemo(body, REPO)).toEqual({
+        ok: false,
+        reason: 'MULTIPLE_MEMO_SECTIONS',
+      });
+    },
+  );
+
+  it.each([
+    `**https://github.com/${REPO}/pull/80#issuecomment-501**`,
+    `https://github.com/${REPO}/pull/80#issuecomment-501.`,
+  ])('reads a formatted comment URL (%s)', (evidence) => {
+    expect(parseCanonicalPrMemo(makePrBody({ evidence }), REPO)).toMatchObject({
+      ok: true,
+      memo: {
+        invalidEvidenceReference: false,
+        evidenceRefs: [{ kind: 'comment', commentId: 501, repo: REPO }],
+      },
+    });
+  });
+
   it('複数の ### 差分検証メモ見出しや重複行を拒否し、証跡コメント ID / Actions run URL を抽出する', () => {
     const body = makePrBody({
       evidence:
@@ -2115,6 +2145,10 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
         'https://github.com/other/project/actions/runs/1',
         'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
       ],
+      ['[検証記録][1]', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[記録][]', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[記録]', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[CI](/actions/runs/10)', 'EVIDENCE_REFERENCE_INVALID'],
       ['#issuecomment-abc', 'EVIDENCE_REFERENCE_INVALID'],
       ['#issuecomment-0', 'EVIDENCE_REFERENCE_INVALID'],
       ['#issuecomment-9007199254740992', 'EVIDENCE_REFERENCE_INVALID'],
@@ -4227,6 +4261,21 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
         { editor: 'outsider' },
         'EVIDENCE_COMMENT_EDITED_UNTRUSTED',
         '参照証跡コメント #issuecomment-501 の編集者が許可オーナー外です',
+      ],
+      [
+        {
+          lastEditedAt: mergedAt,
+          editsTotalCount: 1,
+          edits: [
+            {
+              editor: 'rymetry',
+              deletedAt: null,
+              createdAt: '2026-12-19T02:19:59Z',
+            },
+          ],
+        },
+        'EVIDENCE_COMMENT_POST_MERGE_EDIT',
+        '参照証跡コメント #issuecomment-501 がマージ後に編集されています',
       ],
       [
         { editsTotalCount: 2 },

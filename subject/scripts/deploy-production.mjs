@@ -909,7 +909,12 @@ export function createDeployProductionCli(overrides = {}) {
       `,
     ]);
     const prNode = gql?.data?.repository?.pullRequest;
-    if (!prNode) return null;
+    if (
+      !prNode ||
+      prNode.number !== prNumber ||
+      prNode.mergeCommit?.oid !== mergeCommitSha
+    )
+      return null;
 
     let firstParentSha = null;
     let mergeTreeSha = null;
@@ -1464,6 +1469,36 @@ export function createDeployProductionCli(overrides = {}) {
     }
   }
 
+  function selectForwardRange(
+    repo,
+    baseSha,
+    targetSha,
+    gitCwd,
+    holdState,
+    liveState,
+    owners,
+  ) {
+    const commitsRaw = git(
+      ['rev-list', '--first-parent', `${baseSha}..${targetSha}`],
+      gitCwd,
+    );
+    const commitsNewestFirst = commitsRaw
+      ? commitsRaw.split(/\r?\n/).filter(Boolean)
+      : [];
+    const commitMap = buildCommitContextMap(repo, commitsNewestFirst, gitCwd);
+    const selection = selectHighestEligibleCommit({
+      repoFullName: repo,
+      commitsNewestFirst,
+      commitMap,
+      holdState,
+      liveState,
+      isAncestorFn: (a, b) => checkIsAncestor(a, b, gitCwd),
+      owners,
+    });
+
+    return { selection, commitMap, commitsNewestFirst };
+  }
+
   async function cmdVerifyAndBuild() {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const mode = (env.DEPLOY_MODE ?? 'auto').trim();
@@ -1502,27 +1537,15 @@ export function createDeployProductionCli(overrides = {}) {
         return;
       }
 
-      const commitsRaw = git(
-        [
-          'rev-list',
-          '--first-parent',
-          `${liveState.lastDeployed.sha}..${mainHead}`,
-        ],
+      const { selection, commitMap, commitsNewestFirst } = selectForwardRange(
+        repo,
+        liveState.lastDeployed.sha,
+        mainHead,
         gitCwd,
-      );
-      const commitsNewestFirst = commitsRaw
-        ? commitsRaw.split(/\r?\n/).filter(Boolean)
-        : [];
-      const commitMap = buildCommitContextMap(repo, commitsNewestFirst, gitCwd);
-      const selection = selectHighestEligibleCommit({
-        repoFullName: repo,
-        commitsNewestFirst,
-        commitMap,
         holdState,
         liveState,
-        isAncestorFn: (a, b) => checkIsAncestor(a, b, gitCwd),
         owners,
-      });
+      );
 
       if (!selection.eligible || !selection.targetSha) {
         writeGithubOutputs({
@@ -1809,7 +1832,36 @@ export function createDeployProductionCli(overrides = {}) {
       }
     }
 
-    if (deployMode === 'forward' && candidateKind === 'normal-pr') {
+    if (deployMode === 'forward' && candidateKind === 'dependabot-pr') {
+      // 途中の依存更新も含めて再照合し、古い候補への繰り下げは許さない。
+      const { selection } = selectForwardRange(
+        repo,
+        liveState.lastDeployed.sha,
+        targetSha,
+        gateDir,
+        preHoldState,
+        liveState,
+        owners,
+      );
+      if (
+        !selection.eligible ||
+        selection.targetSha !== targetSha ||
+        selection.kind !== candidateKind ||
+        selection.prNumber !== prNumber ||
+        baseDeployedSha !== liveState.lastDeployed.sha
+      ) {
+        const reason = selection.eligible
+          ? 'DEPENDABOT_CANDIDATE_CHANGED'
+          : selection.reason;
+        writeGithubOutputs({ outcome: 'aborted' });
+        appendSummary([
+          `### Production Deploy: 依存更新の直前再確認で不適格 (${reason})`,
+        ]);
+        return;
+      }
+    } else if (deployMode === 'forward') {
+      if (candidateKind !== 'normal-pr')
+        throw new Error('CANDIDATE_KIND が不正です');
       if (!Number.isInteger(prNumber) || prNumber < 1) {
         throw new Error(
           `normal-pr の配信直前再確認には正の整数 PR_NUMBER が必須です (PR_NUMBER=${env.PR_NUMBER ?? ''})`,

@@ -7,8 +7,9 @@ export const DEPLOY_RECORD_SCHEMA = 'deploy-record-v2';
 const SHA40_PATTERN = /^[0-9a-f]{40}$/;
 const ISO_UTC_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
-const MEMO_HEADING_PATTERN = /^###\s+差分検証メモ\s*$/gm;
-const NEXT_HEADING_PATTERN = /^#{1,3}\s+/;
+const MEMO_HEADING_PATTERN =
+  /^ {0,3}###[ \t]+差分検証メモ(?:[ \t]+#+)?[ \t]*\r?$/gm;
+const NEXT_HEADING_PATTERN = /^ {0,3}#{1,3}[ \t]+/;
 
 const EMPTY_VALUE_PATTERN = /^[\s|:：\-=_~*`\u2014\u2013・/／、。.,]*$/;
 const NONE_VALUE_PATTERN =
@@ -856,11 +857,16 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   const externalUrls = new Set();
   const commentIds = new Set();
   const runIds = new Set();
-  let invalidEvidenceReference = false;
+  // 参照形式のリンクは定義がメモ外にあり、セル単体では照合できない。
+  const plainEvidence = evidenceCell.replace(
+    /\[[^[\]]*\]\(<?(?:https?:)?\/\//gi,
+    '(',
+  );
+  let invalidEvidenceReference = plainEvidence.includes('[');
 
   // URL 内のフラグメントを短縮参照として二重に拾わない。
   const withoutUrls = evidenceCell.replace(ANY_HTTP_URL_PATTERN, (url) => {
-    const github = GITHUB_REPO_URL_PATTERN.exec(url);
+    const github = GITHUB_REPO_URL_PATTERN.exec(url.replace(/[*.~!;:]+$/, ''));
     if (!github || github[1].toLowerCase() !== repo) {
       externalUrls.add(url);
     } else {

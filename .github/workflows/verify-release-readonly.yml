@@ -95,7 +95,13 @@ jobs:
               grep -F 'catch-up は現在の保留状態 (OPEN)' "$RUNNER_TEMP/result"
               ;;
             dependabot-auto-merge)
-              node scripts/dependabot-auto-merge.mjs --pr 4 --dry-run
+              # 隔離先の既定ブランチには対象のワークフローがない。取得不能時の中止だけを検査する。
+              result="$RUNNER_TEMP/dependabot"
+              if node scripts/dependabot-auto-merge.mjs --pr 4 --dry-run > "$result" 2>&1; then exit 1; else status=$?; fi
+              cat "$result"
+              test "$status" -eq 1
+              grep -F 'PAUSE_STATUS_UNKNOWN:' "$result"
+              grep -F 'gh: Not Found (HTTP 404)' "$result"
               ;;
             post-deploy-reminder)
               node scripts/post-deploy-remind.mjs --dry-run
