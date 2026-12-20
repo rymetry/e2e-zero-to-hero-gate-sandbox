@@ -53,6 +53,7 @@ const ATX_HEADING_PATTERN = /^ {0,3}#{1,6}(?:\s|$)/;
 const HTML_COMMENT_LINE_START_PATTERN = /^ {0,3}<!--/;
 const TABLE_ROW_LINE_PATTERN = /^ {0,3}\|/;
 const BLOCKQUOTE_LINE_PATTERN = /^ {0,3}>/;
+const QUOTE_MARKER = /^ {0,3}>[ \t]?/;
 const LIST_ITEM_LINE_PATTERN = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/;
 const THEMATIC_BREAK_LINE_PATTERN =
   /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
@@ -639,6 +640,8 @@ function scanVisibleMarkdown(markdown) {
   let fenceLen = 0;
   let listIndent = '';
   let fenceIndent = '';
+  let quotedFence = false;
+  let indentedExample = false;
   const containers = [];
   let nestedRecord = false;
   let htmlLine = false;
@@ -649,12 +652,14 @@ function scanVisibleMarkdown(markdown) {
       const nl = text.indexOf('\n', i);
       const lineEnd = nl === -1 ? len : nl;
       const raw = text.slice(i, lineEnd);
-      // リストの外へ戻った行までコード例に取り込むと、後続の取消を見落とす。
-      if (raw.trim() && !raw.startsWith(fenceIndent)) {
+      // リストや引用を出た行までコード例に取り込むと、後続の取消を見落とす。
+      const content = raw.slice(fenceIndent.length);
+      const quote = quotedFence ? QUOTE_MARKER.exec(content)?.[0] : '';
+      if ((raw.trim() && !raw.startsWith(fenceIndent)) || quote === undefined) {
         state = 'normal';
         continue;
       }
-      const line = raw.slice(fenceIndent.length);
+      const line = content.slice(quote.length);
       const closeMatch =
         fenceChar === '`'
           ? BACKTICK_FENCE_CLOSE_PATTERN.exec(line)
@@ -688,13 +693,25 @@ function scanVisibleMarkdown(markdown) {
       const marker = LIST_ITEM_LINE_PATTERN.exec(line)?.[0];
       if (marker) listIndent = ' '.repeat(marker.length);
       else if (line.trim() && !line.startsWith(listIndent)) listIndent = '';
-      const content = line.slice(listIndent.length);
+      // 空行から始まる字下げ例だけを除き、表直後の取消行は残す。
+      indentedExample =
+        !listIndent &&
+        /^(?: {4}| {0,3}\t)/.test(line) &&
+        (indentedExample || text[i - 2] === '\n');
+      if (indentedExample) {
+        if (nl !== -1) out.push('\n');
+        i = nl === -1 ? len : nl + 1;
+        continue;
+      }
+      const quote = QUOTE_MARKER.exec(line.slice(listIndent.length))?.[0] ?? '';
+      const content = line.slice(listIndent.length + quote.length);
       const fenceOpen =
         BACKTICK_FENCE_OPEN_PATTERN.exec(content) ??
         TILDE_FENCE_OPEN_PATTERN.exec(content);
       if (fenceOpen) {
         state = 'fence';
         fenceIndent = listIndent;
+        quotedFence = Boolean(quote);
         fenceChar = fenceOpen[1][0];
         fenceLen = fenceOpen[1].length;
         if (nl !== -1) out.push('\n');
@@ -775,10 +792,20 @@ function scanVisibleMarkdown(markdown) {
     i += 1;
   }
 
-  return {
-    visible: out.join(''),
-    complete: state === 'normal' && !nestedRecord,
-  };
+  const visible = out.join('');
+  // GFM は HTML コメントより先に表を列へ分割する。非表示の列から値を補わない。
+  const sourceLines = text.split('\n');
+  const shifted = visible.split('\n').some((line, index) => {
+    const source = sourceLines[index];
+    return (
+      line !== source &&
+      TABLE_ROW_LINE_PATTERN.test(line) &&
+      (!TABLE_ROW_LINE_PATTERN.test(source) ||
+        splitMarkdownTableCells(source).length !==
+          splitMarkdownTableCells(line).length)
+    );
+  });
+  return { visible, complete: state === 'normal' && !nestedRecord && !shifted };
 }
 
 /** @param {string} markdown */
@@ -974,7 +1001,6 @@ export function findMemoSection(visibleBody) {
 function referenceLabel(label) {
   return label
     .replace(/\n[\t >]*/g, ' ')
-    .replace(/`+[^`]*`+/g, 'code')
     .replace(/\s+/g, ' ')
     .trim()
     .toUpperCase()
@@ -1055,19 +1081,27 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   )) {
     definitions.add(referenceLabel(label));
   }
-  const localSummary = !/(?:#issuecomment-|\/\/|www\.)/i.test(evidenceCell);
-  const plainEvidence = evidenceCell
-    .replace(/`+[^`]*`+/g, 'code')
-    .replace(/\[[^[\]]*\]\(<?(?:https?:)?\/\//gi, '(')
-    .replace(/\[([^[\]]*)\](?![[(])/g, (raw, label) =>
-      ((localSummary && raw !== evidenceCell) ||
-        /\s/.test(label) ||
-        /^x$/i.test(label)) &&
-      !definitions.has(referenceLabel(label))
-        ? ''
-        : raw,
+  // URL と短縮参照を境に要約を分け、参照だけの欄で未解決のラベルを見逃さない。
+  const summaries = evidenceCell
+    .replace(/\[[^[\]]*\]\(<?(?=(?:https?:)?\/\/)/gi, '')
+    .replace(ANY_HTTP_URL_PATTERN, '\n')
+    .replace(SHORT_COMMENT_REF_PATTERN, '\n')
+    .split('\n');
+  let invalidEvidenceReference = summaries.some((summary) => {
+    const hasText = /[\p{L}\p{N}]/u.test(
+      summary.replace(HTML_TAG, '').replace(/\[[^[\]]*\]/g, ''),
     );
-  let invalidEvidenceReference = plainEvidence.includes('[');
+    const plain = summary
+      .replace(/`+[^`]*`+/g, (part) => ' '.repeat(part.length))
+      .replace(/\[[^[\]]*\](?![[(])/g, (raw, offset) => {
+        const label = summary.slice(offset + 1, offset + raw.length - 1);
+        return (hasText || /\s/.test(label) || /^x$/i.test(label)) &&
+          !definitions.has(referenceLabel(label))
+          ? ''
+          : raw;
+      });
+    return plain.includes('[');
+  });
   for (const [tag, , name] of evidenceCell.matchAll(HTML_TAG)) {
     if (name.toLowerCase() !== 'a') continue;
     for (const [, href] of tag.matchAll(/\shref\s*=\s*["']?([^"'\s>]*)/gi)) {

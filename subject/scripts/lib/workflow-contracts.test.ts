@@ -116,6 +116,37 @@ const releaseReadPermissions = {
 };
 
 describe('workflow contracts', () => {
+  it('keeps the documented Actions policy scoped to the audited workflows and their triggers', () => {
+    const docs = readFileSync('docs/release-gate-operations.md', 'utf8');
+    const payload = /<<'JSON'\n(\{[\s\S]*?\})\nJSON/.exec(docs)?.[1];
+    if (!payload) throw new Error('Actions policy example missing');
+    const policy = JSON.parse(payload);
+    const audited = [
+      'dependabot-auto-merge.yml',
+      'dependabot-skill-sync.yml',
+      'pr-verification.yml',
+    ];
+    const targets = readdirSync('.github/workflows').filter(
+      (file) =>
+        /\.ya?ml$/.test(file) &&
+        'pull_request_target' in getTriggers(loadWorkflow(file)),
+    );
+    expect(targets.sort()).toEqual(audited);
+    expect(policy.enforcement).toBe('active');
+    expect(policy.conditions.workflow_path.exclude).toEqual([]);
+    expect(policy.conditions.workflow_path.include.sort()).toEqual(
+      audited.map((file) => `.github/workflows/${file}`),
+    );
+    const events = new Set(
+      audited.flatMap((file) => Object.keys(getTriggers(loadWorkflow(file)))),
+    );
+    expect(policy.rules).toHaveLength(1);
+    expect(policy.rules[0].type).toBe('restrict_action_events');
+    expect(policy.rules[0].parameters.allowed_events.sort()).toEqual(
+      [...events].sort(),
+    );
+  });
+
   it('all workflows pin external actions, disable checkout credentials, and keep expressions out of shell scripts', () => {
     const files = readdirSync('.github/workflows').filter((file) =>
       /\.ya?ml$/.test(file),

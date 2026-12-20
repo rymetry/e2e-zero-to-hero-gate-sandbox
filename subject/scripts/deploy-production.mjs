@@ -499,7 +499,7 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /** @param {string} repo */
-  function fetchHoldState(repo) {
+  function fetchHoldState(repo, bindOpenPeriod = false) {
     const owners = resolveOwners(repo);
     const rawNum = (env.RELEASE_HOLD_ISSUE_NUMBER ?? '').trim();
     const issueNum = /^\d+$/.test(rawNum) ? Number(rawNum) : NaN;
@@ -531,6 +531,7 @@ export function createDeployProductionCli(overrides = {}) {
                 stateReason
                 author { login }
                 timelineItems(itemTypes: [CLOSED_EVENT], last: 1) {
+                  totalCount
                   nodes {
                     ... on ClosedEvent {
                       id
@@ -554,7 +555,7 @@ export function createDeployProductionCli(overrides = {}) {
         );
       }
       const closedEv = issue.timelineItems?.nodes?.[0] ?? null;
-      return evaluateHoldIssue(
+      const state = evaluateHoldIssue(
         {
           fetchError: false,
           isPullRequest: false,
@@ -574,6 +575,32 @@ export function createDeployProductionCli(overrides = {}) {
         },
         { expectedRepo: repo, expectedIssueNumber: issueNum, owners },
       );
+      if (!bindOpenPeriod || state.kind !== 'OPEN') return state;
+      // 初回の保留と履歴を取得できない場合を区別する。クローズの理由を問わず再オープンは別の保留として扱う。
+      const { nodes, totalCount } = issue.timelineItems ?? {};
+      if (
+        !Number.isSafeInteger(totalCount) ||
+        totalCount < 0 ||
+        !Array.isArray(nodes) ||
+        nodes.length !== Math.min(totalCount, 1) ||
+        (totalCount > 0 &&
+          (typeof closedEv?.id !== 'string' ||
+            !/^\S+$/.test(closedEv.id) ||
+            parseStrictIsoMs(closedEv.createdAt) === null))
+      ) {
+        return evaluateHoldIssue(
+          { fetchError: true },
+          { expectedRepo: repo, expectedIssueNumber: issueNum, owners },
+        );
+      }
+      return {
+        ...state,
+        holdEventId:
+          totalCount === 0
+            ? `open:${issueNum}:initial`
+            : `open:${issueNum}:after:${closedEv.id}`,
+        lastClosedAt: closedEv?.createdAt ?? null,
+      };
     } catch {
       return evaluateHoldIssue(
         { fetchError: true },
@@ -1622,7 +1649,7 @@ export function createDeployProductionCli(overrides = {}) {
     const gitCwd = env.GIT_CWD || '.';
     const owners = resolveOwners(repo);
 
-    const holdState = fetchHoldState(repo);
+    const holdState = fetchHoldState(repo, mode === 'early-deploy');
     const rawDeps = fetchGateDeployments(repo);
     const liveState = deriveLiveDeploymentState(rawDeps);
     const mainHead = git(['rev-parse', 'HEAD'], gitCwd);
@@ -1755,6 +1782,16 @@ export function createDeployProductionCli(overrides = {}) {
         'api',
         `repos/${repo}/actions/runs/${env.GITHUB_RUN_ID}`,
       ]);
+      if (
+        'lastClosedAt' in holdState &&
+        holdState.lastClosedAt !== null &&
+        (compareStrictIso(holdState.lastClosedAt, originalRun?.created_at) ??
+          0) >= 0
+      ) {
+        throw new Error(
+          'HOLD_EVENT_ID_MISMATCH: 最初の実行要求後に保留が切り替わったため、新規 workflow_dispatch で再承認してください',
+        );
+      }
       const requestedMs = parseStrictIsoMs(originalRun?.created_at);
       if (
         requestedMs === null ||
@@ -1820,6 +1857,22 @@ export function createDeployProductionCli(overrides = {}) {
     const manifestSha256 = sha256Hex(json);
     writeGithubOutputs({ manifest_sha256: manifestSha256 });
     log(`deploy-manifest: ${files.length} files, sha256=${manifestSha256}`);
+  }
+
+  /**
+   * @param {ReturnType<typeof fetchHoldState>} holdState
+   * @param {string | null} expectedHoldEventId
+   */
+  function recheckEarlyDeployHold(holdState, expectedHoldEventId) {
+    const gate = evaluateManualDeployHoldGate({
+      mode: 'early-deploy',
+      holdState,
+    });
+    if (!gate.ok) return gate;
+    if (!expectedHoldEventId || holdState.holdEventId !== expectedHoldEventId) {
+      return { ok: false, reason: 'HOLD_EVENT_ID_MISMATCH' };
+    }
+    return gate;
   }
 
   async function cmdDeploy() {
@@ -1936,12 +1989,12 @@ export function createDeployProductionCli(overrides = {}) {
       return;
     }
 
-    const preHoldState = fetchHoldState(repo);
+    const preHoldState = fetchHoldState(repo, deployMode === 'early-deploy');
     if (deployMode === 'early-deploy') {
-      const preManualGate = evaluateManualDeployHoldGate({
-        mode: 'early-deploy',
-        holdState: preHoldState,
-      });
+      const preManualGate = recheckEarlyDeployHold(
+        preHoldState,
+        expectedHoldEventId,
+      );
       if (!preManualGate.ok) {
         writeGithubOutputs({ outcome: 'aborted' });
         appendSummary([
@@ -2081,12 +2134,12 @@ export function createDeployProductionCli(overrides = {}) {
     });
 
     // Dekker フェンス: queued 永続化後に保留管理 Issue をライブ再読込する
-    const fenceHold = fetchHoldState(repo);
+    const fenceHold = fetchHoldState(repo, deployMode === 'early-deploy');
     if (deployMode === 'early-deploy') {
-      const fenceManualGate = evaluateManualDeployHoldGate({
-        mode: 'early-deploy',
-        holdState: fenceHold,
-      });
+      const fenceManualGate = recheckEarlyDeployHold(
+        fenceHold,
+        expectedHoldEventId,
+      );
       if (!fenceManualGate.ok) {
         ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
           state: 'failure',
@@ -2216,7 +2269,7 @@ export function createDeployProductionCli(overrides = {}) {
     }
 
     const selfJobId = resolveSelfJobId(repo, selfRunId, selfJobName);
-    const holdState = fetchHoldState(repo);
+    const holdState = fetchHoldState(repo, true);
     const activeJobs = fetchActiveDeployJobs(repo);
     const rawDeps = fetchGateDeployments(repo);
     const stopCheck = evaluateStopConfirmation({
@@ -2294,16 +2347,23 @@ export function createDeployProductionCli(overrides = {}) {
       description: `v1 phase=${PHASE_PRE_FENCE}`,
     });
 
-    // Phase 2 直前にもう一度保留状態が OPEN であることを検証
-    const recheckHold = fetchHoldState(repo);
-    if (recheckHold.kind !== 'OPEN') {
+    const recheckHold = fetchHoldState(repo, true);
+    if (
+      recheckHold.kind !== 'OPEN' ||
+      recheckHold.holdEventId !== holdState.holdEventId
+    ) {
       ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
         state: 'failure',
         auto_inactive: false,
-        description: 'ABORTED_HOLD_NOT_OPEN',
+        description:
+          recheckHold.kind === 'OPEN'
+            ? 'HOLD_EVENT_ID_MISMATCH'
+            : 'ABORTED_HOLD_NOT_OPEN',
       });
       throw new Error(
-        '切り戻し直前に保留管理 Issue が OPEN でなくなったため中止しました',
+        recheckHold.kind === 'OPEN'
+          ? 'HOLD_EVENT_ID_MISMATCH: 切り戻し直前に保留期間が変わりました'
+          : '切り戻し直前に保留管理 Issue が OPEN でなくなったため中止しました',
       );
     }
 
@@ -2917,15 +2977,19 @@ export function createDeployProductionCli(overrides = {}) {
     let liveState = deriveLiveDeploymentState(records);
     let publicSha = await probePublicBuildSha(siteUrl);
     let inFlight = false;
+    let changedDuringCheck = false;
     if (
       publicSha &&
       liveState.lastDeployed &&
       publicSha !== liveState.lastDeployed.sha
     ) {
+      const observedDeployment = liveState.lastDeployed.databaseId;
+      publicSha = await probePublicBuildSha(siteUrl);
       const jobs = fetchActiveDeployJobs(repo);
       records = fetchReleaseDeployments(repo);
       liveState = deriveLiveDeploymentState(records);
-      publicSha = await probePublicBuildSha(siteUrl);
+      changedDuringCheck =
+        observedDeployment !== liveState.lastDeployed?.databaseId;
       inFlight =
         liveState.unresolved.some(
           (dep) =>
@@ -2964,7 +3028,11 @@ export function createDeployProductionCli(overrides = {}) {
         liveState.lastDeployed?.sha &&
         publicSha !== liveState.lastDeployed.sha,
     );
-    if (liveShaDrift && inFlight) {
+    if (liveShaDrift && changedDuringCheck) {
+      lines.push(
+        '照合中に稼働版の配信記録が変わりました。次回の定期照合で稼働 SHA を再照合します。',
+      );
+    } else if (liveShaDrift && inFlight) {
       lines.push(
         '配信ジョブが実行中、または未確定の Deployment があります。完了または復旧後に稼働 SHA を再照合します。',
       );
@@ -2989,7 +3057,7 @@ export function createDeployProductionCli(overrides = {}) {
     }
     appendSummary(lines);
     log(lines.join('\n'));
-    if (liveShaDrift && !inFlight) {
+    if (liveShaDrift && !inFlight && !changedDuringCheck) {
       throw new Error(
         'LIVE_SHA_DRIFT: 公開 URL と GitHub 配信記録が一致しません',
       );
@@ -3014,7 +3082,7 @@ export function createDeployProductionCli(overrides = {}) {
       return;
     }
 
-    const holdState = fetchHoldState(repo);
+    let holdState = fetchHoldState(repo, true);
     const requested = eventAction === 'reopened' && holdState.kind === 'OPEN';
     if (requested) log('[hold-status] HOLD_REQUESTED');
     if (trigger === 'workflow_run' && holdState.kind === 'RELEASED') {
@@ -3066,13 +3134,19 @@ export function createDeployProductionCli(overrides = {}) {
       errorLog(error instanceof Error ? error.message : String(error));
     }
 
-    const stop = evaluateStopConfirmation({
-      holdState,
-      deployments,
-      deploymentsFetchError,
-      activeDeployJobs,
-      jobsFetchError,
-    });
+    // 一覧取得中に解除・再保留された場合、前の保留期間の観測で停止を確定しない。
+    const initialPeriod = holdState.holdEventId;
+    if (holdState.kind === 'OPEN') holdState = fetchHoldState(repo, true);
+    const stop =
+      holdState.kind === 'OPEN' && initialPeriod !== holdState.holdEventId
+        ? { status: 'STOP_INDETERMINATE', reason: 'HOLD_EVENT_ID_MISMATCH' }
+        : evaluateStopConfirmation({
+            holdState,
+            deployments,
+            deploymentsFetchError,
+            activeDeployJobs,
+            jobsFetchError,
+          });
     const nowIso = now();
 
     /** @type {string[]} */
@@ -3113,7 +3187,7 @@ export function createDeployProductionCli(overrides = {}) {
           '### 停止確認未確定 (STOP_INDETERMINATE)',
           `- 確認時刻: \`${nowIso}\``,
           `- 理由: \`${stop.reason}\``,
-          '- 自動配信は安全側で停止していますが、保留状態・実行中処理の取得を確認してください。',
+          '- 保留状態と実行中の処理を確認し、停止確認を再実行してください。',
         );
       }
     } else if (eventAction === 'closed') {
