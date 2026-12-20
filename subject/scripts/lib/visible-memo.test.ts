@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   evaluateMemoForRelease,
+  isPlaceholderText,
   parseCanonicalPrMemo,
   verifyEvidenceCommentBody,
 } from './release-shared.mjs';
@@ -142,6 +143,28 @@ describe('visible release records', () => {
       });
     },
   );
+
+  it('distinguishes a local result from an unrelated reference label', () => {
+    for (const prefix of ['', '- ', '> ']) {
+      const other = `\n\n## 参考\n\n${prefix}[CI]: https://github.com/owner/site/actions/runs/123\n\n[CI]`;
+      expect(check(memo('pnpm test exit 0 [PASS]') + other)).toEqual(ok);
+      expect(check(memo('pnpm test exit 0 [ci]') + other)).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+      });
+    }
+    expect(
+      check(
+        `${memo('テスト [CI run]')}\n\n> [ci\n>   RUN]: https://example.org`,
+      ),
+    ).toEqual({ ok: false, reason: 'EVIDENCE_REFERENCE_INVALID' });
+  });
+
+  it('continues to recognize placeholders surrounded by formatting', () => {
+    expect(isPlaceholderText('~~未記入~~')).toBe(true);
+    expect(isPlaceholderText('~~TBD~~')).toBe(true);
+    expect(isPlaceholderText('~~検査済み~~')).toBe(false);
+  });
 
   it('rejects multi-line definitions of reference links', () => {
     expect(

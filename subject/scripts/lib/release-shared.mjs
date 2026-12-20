@@ -970,6 +970,17 @@ export function findMemoSection(visibleBody) {
   return { ok: true, lines: lines.slice(start, end), firstLine: start + 1 };
 }
 
+/** @param {string} label */
+function referenceLabel(label) {
+  return label
+    .replace(/\n[\t >]*/g, ' ')
+    .replace(/`+[^`]*`+/g, 'code')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase()
+    .toLowerCase();
+}
+
 /**
  * PR 本文の単一可視セクション `### 差分検証メモ` を厳格に解析する。
  * HTML コメントやコードブロック内の例示は除外し、同一リポジトリ以外の URL は
@@ -1037,11 +1048,13 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   const externalUrls = new Set();
   const commentIds = new Set();
   const runIds = new Set();
-  // リンクではない角括弧は許可する。URL と短縮 ID は装飾内も含めて元のセルから照合する。
-  // 引用やリストの中の参照定義も文書全体に適用される。
-  const hasReferenceDefinition = /^[\t >*+\d.)-]*\[(?:\\.|[^[\]\\])+\]:/m.test(
-    visible,
-  );
+  // 引用・リスト内も含め、証跡欄のラベルと対応する参照定義だけを検出する。
+  const definitions = new Set();
+  for (const [, label] of visible.matchAll(
+    /^[\t >*+\d.)-]*\[((?:\\.|[^[\]\\])+)\]:/gm,
+  )) {
+    definitions.add(referenceLabel(label));
+  }
   const localSummary = !/(?:#issuecomment-|\/\/|www\.)/i.test(evidenceCell);
   const plainEvidence = evidenceCell
     .replace(/`+[^`]*`+/g, 'code')
@@ -1050,7 +1063,7 @@ export function parseCanonicalPrMemo(body, repoFullName) {
       ((localSummary && raw !== evidenceCell) ||
         /\s/.test(label) ||
         /^x$/i.test(label)) &&
-      !hasReferenceDefinition
+      !definitions.has(referenceLabel(label))
         ? ''
         : raw,
     );

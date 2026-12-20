@@ -986,6 +986,41 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
 });
 
 describe('early-deploy hold validation at all 3 checkpoints and BUNDLE_DIR', () => {
+  it.each(['early-deploy', 'catch-up'])(
+    'refuses a main side branch without the live version in %s',
+    async (mode) => {
+      const cli = createDeployProductionCli({
+        env: {
+          GH_REPO: REPO,
+          DEPLOY_MODE: mode,
+          TARGET_SHA: SHA_NEW,
+          DEPLOY_REASON: '確認',
+          RELEASE_HOLD_ISSUE_NUMBER: '99',
+          RELEASE_OWNERS: 'rymetry',
+        },
+        ghJson: (args) => {
+          if (args.join(' ').includes('issue(number:'))
+            return makeHoldIssueResponse(
+              mode === 'early-deploy' ? 'OPEN' : 'RELEASED',
+            );
+          if (args.join(' ').includes('deployments('))
+            return makeDeploymentsGraphqlResponse([
+              makeGraphqlDeploymentNode({ databaseId: 101, sha: SHA_LIVE }),
+            ]);
+          throw new Error(args.join(' '));
+        },
+        git: () => SHA_OTHER,
+        checkIsAncestor: (a: string, b: string) =>
+          a === SHA_NEW && b === SHA_OTHER,
+        writeOutputs: () => {},
+        appendSummary: () => {},
+      });
+      await expect(cli.cmdVerifyAndBuild()).rejects.toThrow(
+        /MANUAL_TARGET_NOT_FORWARD/,
+      );
+    },
+  );
+
   it('cmdVerifyAndBuild allows early-deploy only when Hold Issue is OPEN and rejects RELEASED, CLOSED_UNTRUSTED, and UNAVAILABLE', async () => {
     const runManualVerify = async (
       holdKind: 'OPEN' | 'RELEASED' | 'CLOSED_UNTRUSTED' | 'UNAVAILABLE',
@@ -1088,7 +1123,8 @@ describe('early-deploy hold validation at all 3 checkpoints and BUNDLE_DIR', () 
         return {};
       },
       git: () => SHA_NEW,
-      checkIsAncestor: () => false,
+      checkIsAncestor: (a: string, b: string) =>
+        a === SHA_LIVE && b === SHA_NEW,
       execWrangler: (args) => {
         wranglerCalls.push(args);
       },
@@ -1164,7 +1200,8 @@ describe('early-deploy hold validation at all 3 checkpoints and BUNDLE_DIR', () 
         return {};
       },
       git: () => SHA_NEW,
-      checkIsAncestor: () => false,
+      checkIsAncestor: (a: string, b: string) =>
+        a === SHA_LIVE && b === SHA_NEW,
       execWrangler: (args) => {
         wranglerCalls.push(args);
       },
@@ -1250,7 +1287,8 @@ describe('early-deploy hold validation at all 3 checkpoints and BUNDLE_DIR', () 
         return {};
       },
       git: () => SHA_NEW,
-      checkIsAncestor: () => false,
+      checkIsAncestor: (a: string, b: string) =>
+        a === SHA_LIVE && b === SHA_NEW,
       execWrangler: (args) => {
         wranglerCalls.push(args);
       },
@@ -3235,6 +3273,45 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
 });
 
 describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdReadonlyReconcile', () => {
+  it.each(['wrong-sha', 'missing-schema', 'duplicate'])(
+    'rejects an unidentifiable pending deployment before recovery (%s)',
+    async (kind) => {
+      const pending = makeGraphqlDeploymentNode({
+        databaseId: 201,
+        sha: SHA_LIVE,
+        payloadTargetSha: kind === 'wrong-sha' ? SHA_OTHER : SHA_LIVE,
+        latestState: 'IN_PROGRESS',
+      });
+      if (kind === 'missing-schema') pending.payload = '{}';
+      const sent: unknown[] = [];
+      const summary: string[] = [];
+      const outputs: Record<string, string> = {};
+      const cli = createDeployProductionCli({
+        env: { GH_REPO: REPO, GITHUB_RUN_ID: '910' },
+        ghJson: (args) => {
+          if (!args.join(' ').includes('deployments('))
+            throw new Error(args.join(' '));
+          return makeDeploymentsGraphqlResponse(
+            kind === 'duplicate' ? [pending, pending] : [pending],
+          );
+        },
+        ghSend: (...args) => sent.push(args),
+        writeOutputs: (out) => Object.assign(outputs, out),
+        appendSummary: (lines) => summary.push(...lines),
+        log: () => {},
+      });
+      await expect(cli.cmdReconcile()).rejects.toThrow(
+        /production-release.*配信記録が不正/,
+      );
+      expect(outputs).toEqual({ outcome: 'indeterminate' });
+      await expect(cli.cmdReadonlyReconcile()).rejects.toThrow(
+        /production-release.*配信記録が不正/,
+      );
+      expect(summary.join('\n')).toContain('未確定 Deployment 件数: 取得不可');
+      expect(sent).toEqual([]);
+    },
+  );
+
   it('cmdReconcile fails closed with outcome indeterminate when corrupt SUCCESS exists with 0 unresolved deployments, and returns noop when healthy', async () => {
     const corruptCases = [
       {
@@ -4606,7 +4683,8 @@ describe('Cloudflare pagination & completeness guarantee', () => {
         return {};
       },
       git: () => SHA_NEW,
-      checkIsAncestor: () => false,
+      checkIsAncestor: (a: string, b: string) =>
+        a === SHA_LIVE && b === SHA_NEW,
       execWrangler: () => {},
       fetchImpl: async (url) => {
         const href = String(url);
@@ -5276,6 +5354,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
 describe('catch-up deployment after approval', () => {
   const released = makeHoldIssueResponse('RELEASED');
   async function deploy({
+    includesLive = true,
     before = released,
     after = released,
     baseSha = SHA_PREV,
@@ -5357,7 +5436,8 @@ describe('catch-up deployment after approval', () => {
         return {};
       },
       git: () => SHA_NEW,
-      checkIsAncestor: () => false,
+      checkIsAncestor: (a: string, b: string) =>
+        includesLive && a === SHA_LIVE && b === SHA_NEW,
       execWrangler: (args) => wrangler.push(args),
       fetchCloudflareState: async (query) => {
         cfReads.push(query);
@@ -5381,6 +5461,15 @@ describe('catch-up deployment after approval', () => {
     await cli.cmdDeploy();
     return { outputs, sent, wrangler, cfReads, summary: summary.join('\n') };
   }
+
+  it('stops catch-up if the live version changed to a different branch during approval', async () => {
+    const result = await deploy({ includesLive: false });
+    expect(result.outputs).toEqual({ outcome: 'aborted' });
+    expect(result.summary).toContain('MANUAL_TARGET_NOT_FORWARD');
+    expect(result.sent).toEqual([]);
+    expect(result.wrangler).toEqual([]);
+    expect(result.cfReads).toEqual([]);
+  });
 
   it.each([SHA_PREV, ''])(
     'records the latest live SHA and preserves the selected base when supplied (%s)',

@@ -661,19 +661,38 @@ export function createDeployProductionCli(overrides = {}) {
     return all;
   }
 
-  /**
-   * production-release に絞った一覧のため、判別不能な行を停止確認の対象外にできない。
-   * @param {string} repo
-   */
+  /** @param {string} repo */
   function fetchGateDeployments(repo) {
     const records = fetchReleaseDeployments(repo);
+    assertDeploymentRecords(records);
+    return records;
+  }
+
+  /**
+   * 復旧時だけは別の確定済み記録の破損を理由に、有効な未確定記録の照合を止めない。
+   * @param {ReturnType<typeof fetchReleaseDeployments>} records
+   * @param {{ pendingOnly?: boolean }} options
+   */
+  function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
     const ids = new Set();
     for (const record of records) {
       const { databaseId, environment, payload, latestState, sha } = record;
       if (
         !Number.isSafeInteger(databaseId) ||
         databaseId < 1 ||
-        ids.has(databaseId) ||
+        ids.has(databaseId)
+      ) {
+        throw new Error(
+          'production-release の配信記録が不正です（ID の重複または欠損）',
+        );
+      }
+      ids.add(databaseId);
+      if (
+        pendingOnly &&
+        ['SUCCESS', 'FAILURE', 'ERROR', 'INACTIVE'].includes(latestState)
+      )
+        continue;
+      if (
         environment !== DEPLOY_RECORD_ENVIRONMENT ||
         payload?.schema !== DEPLOY_RECORD_SCHEMA ||
         !isSha40(sha) ||
@@ -693,9 +712,7 @@ export function createDeployProductionCli(overrides = {}) {
           '配信と停止確認に必要な production-release の配信記録が不正です',
         );
       }
-      ids.add(databaseId);
     }
-    return records;
   }
 
   /**
@@ -1720,6 +1737,13 @@ export function createDeployProductionCli(overrides = {}) {
         '未確定の in_progress/queued 配信が残っているため開始できません',
       );
     }
+    if (
+      checkIsAncestor(liveState.lastDeployed.sha, targetSha, gitCwd) !== true
+    ) {
+      throw new Error(
+        'MANUAL_TARGET_NOT_FORWARD: 現行稼働版を含む配信先を指定してください。旧版への復帰には rollback を使います',
+      );
+    }
     const manualHoldGate = evaluateManualDeployHoldGate({ mode, holdState });
     if (!manualHoldGate.ok) {
       throw new Error(
@@ -1897,6 +1921,17 @@ export function createDeployProductionCli(overrides = {}) {
       appendSummary([
         '### Production Deploy: `STALE_MANUAL_DEPLOYMENT`',
         '- 選定時点から稼働版が変化したか、選定時の配信記録が不明です。新規 workflow_dispatch で再承認してください。',
+      ]);
+      return;
+    }
+
+    if (
+      (deployMode === 'early-deploy' || deployMode === 'catch-up') &&
+      checkIsAncestor(liveState.lastDeployed.sha, targetSha, gateDir) !== true
+    ) {
+      writeGithubOutputs({ outcome: 'aborted' });
+      appendSummary([
+        '### Production Deploy: 現行稼働版を含むことを確認できないため開始前中止 (`MANUAL_TARGET_NOT_FORWARD`)',
       ]);
       return;
     }
@@ -2651,6 +2686,15 @@ export function createDeployProductionCli(overrides = {}) {
       return;
     }
     const liveState = deriveLiveDeploymentState(rawDeps);
+    try {
+      assertDeploymentRecords(rawDeps, { pendingOnly: true });
+    } catch (error) {
+      writeGithubOutputs({ outcome: 'indeterminate' });
+      appendSummary([
+        '### Reconcile: 未確定の配信記録を識別できないため停止を維持します',
+      ]);
+      throw error;
+    }
     const corruptSuccessSummaryLines = !liveState.ok
       ? [
           `### Reconcile: 本番配信履歴に不正な SUCCESS レコードがあります (\`${liveState.reason}\`)`,
@@ -2869,7 +2913,8 @@ export function createDeployProductionCli(overrides = {}) {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const siteUrl = (env.SITE_URL ?? '').trim();
     const holdState = fetchHoldState(repo);
-    let liveState = deriveLiveDeploymentState(fetchReleaseDeployments(repo));
+    let records = fetchReleaseDeployments(repo);
+    let liveState = deriveLiveDeploymentState(records);
     let publicSha = await probePublicBuildSha(siteUrl);
     let inFlight = false;
     if (
@@ -2878,7 +2923,8 @@ export function createDeployProductionCli(overrides = {}) {
       publicSha !== liveState.lastDeployed.sha
     ) {
       const jobs = fetchActiveDeployJobs(repo);
-      liveState = deriveLiveDeploymentState(fetchReleaseDeployments(repo));
+      records = fetchReleaseDeployments(repo);
+      liveState = deriveLiveDeploymentState(records);
       publicSha = await probePublicBuildSha(siteUrl);
       inFlight =
         liveState.unresolved.some(
@@ -2892,6 +2938,12 @@ export function createDeployProductionCli(overrides = {}) {
         );
     }
 
+    let pendingError = null;
+    try {
+      assertDeploymentRecords(records, { pendingOnly: true });
+    } catch (error) {
+      pendingError = error;
+    }
     const liveShaLabel = !liveState.ok
       ? `取得不可 (${liveState.reason})`
       : (liveState.lastDeployed?.sha ?? '未登録');
@@ -2900,7 +2952,7 @@ export function createDeployProductionCli(overrides = {}) {
       `- 公開状態: \`${holdState.kind}\` (${holdState.reason})`,
       `- GitHub 記録の最新稼働 SHA: \`${liveShaLabel}\``,
       `- 公開 URL \`/build-info.json\` SHA: \`${publicSha ?? '未取得'}\``,
-      `- 未確定 Deployment 件数: ${liveState.unresolved.length}`,
+      `- 未確定 Deployment 件数: ${pendingError ? '取得不可' : liveState.unresolved.length}`,
     ];
     if (!liveState.ok) {
       lines.push(
@@ -2925,6 +2977,11 @@ export function createDeployProductionCli(overrides = {}) {
         '> 警告: 公開 URL の稼働 SHA と GitHub 配信記録が一致していません。保留管理 Issue を再オープンし、Cloudflare Dashboard の実配信 ID・Version・時刻と GitHub の配信記録を照合してください。未確定 Deployment がない場合、reconcile では修復されません。未確定がないことを確認し、承認付き `rollback` で記録済みの SHA・Version ID へ復帰させるか、実配信履歴を個別に確認して復旧してください。',
       );
     }
+    if (pendingError) {
+      lines.push(
+        '> 警告: 配信記録を識別できません。未確定の配信がないとは判断できないため、履歴を確認してください。',
+      );
+    }
     if (liveState.unresolved.length > 0) {
       lines.push(
         `> 警告: 未確定 Deployment (${liveState.unresolved.map((d) => `#${d.databaseId}`).join(', ')}) が存在します。通常配信は自動停止中です。`,
@@ -2937,6 +2994,7 @@ export function createDeployProductionCli(overrides = {}) {
         'LIVE_SHA_DRIFT: 公開 URL と GitHub 配信記録が一致しません',
       );
     }
+    if (pendingError) throw pendingError;
   }
 
   function cmdHoldStatus() {
