@@ -584,6 +584,71 @@ describe('workflow contracts', () => {
     expect(deployIf).toContain("inputs.mode == 'reconcile'");
   });
 
+  it('limits the seven-day cooldown to Actions and the deployment tool', () => {
+    const config = parseYamlSafe(
+      readFileSync('.github/dependabot.yml', 'utf8'),
+    ) as {
+      updates: Array<{
+        'package-ecosystem': string;
+        directory: string;
+        cooldown?: unknown;
+      }>;
+    };
+    expect(config.updates).toHaveLength(3);
+    expect(
+      config.updates.map((update) => [
+        update['package-ecosystem'],
+        update.directory,
+        update.cooldown,
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        ['github-actions', '/', { 'default-days': 7 }],
+        ['npm', '/.github/wrangler', { 'default-days': 7 }],
+        ['npm', '/', undefined],
+      ]),
+    );
+  });
+
+  it('restricts automatic evaluation to non-draft same-repository Dependabot PRs', () => {
+    const job = loadWorkflow('dependabot-auto-merge.yml').jobs['auto-merge'];
+    expect(job.if?.replace(/\s+/g, ' ').trim()).toBe(
+      "github.event_name == 'workflow_dispatch' || " +
+        "(github.event.pull_request.user.login == 'dependabot[bot]' && " +
+        "github.event.pull_request.user.type == 'Bot' && " +
+        'github.event.pull_request.head.repo.full_name == github.repository && ' +
+        'github.event.pull_request.draft == false)',
+    );
+  });
+
+  it('checks the manual build ref and passes the approved mode and legacy evidence', () => {
+    const jobs = loadWorkflow('deploy-production-manual.yml').jobs;
+    expect(jobs['verify-and-build'].if?.trim()).toBe(
+      "github.ref == 'refs/heads/main' && (inputs.mode == 'catch-up' || inputs.mode == 'early-deploy')",
+    );
+    expect(
+      jobs.deploy.steps?.find((step) => step.id === 'execute')?.env,
+    ).toMatchObject({
+      MODE: ghaExpr('inputs.mode'),
+      LEGACY_BASELINE_BUILD_ID: ghaExpr('inputs.legacy_baseline_build_id'),
+      DEPLOY_REASON: ghaExpr('inputs.reason'),
+    });
+  });
+
+  it('requests reminders only after successful automatic deployment and serializes all senders', () => {
+    const notify = loadWorkflow('deploy-production.yml').jobs[
+      'notify-post-deploy'
+    ];
+    expect(notify.if?.replace(/\s+/g, ' ').trim()).toBe(
+      "needs.verify-and-build.outputs.should_deploy == 'true' && " +
+        "needs.deploy.result == 'success' && needs.deploy.outputs.outcome == 'success'",
+    );
+    expect(loadWorkflow('post-deploy-reminder.yml').concurrency).toEqual({
+      group: 'post-deploy-reminder',
+      'cancel-in-progress': false,
+    });
+  });
+
   it('dependabot-auto-merge.yml grants actions: read and supports emergency-stop dispatch mode', () => {
     const wf = loadWorkflow('dependabot-auto-merge.yml');
     const triggers = getTriggers(wf);

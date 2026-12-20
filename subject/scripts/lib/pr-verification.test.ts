@@ -2804,6 +2804,74 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     ]);
   });
 
+  it.each([
+    ['earlier', -1, true, '配信ゲート確認待ち'],
+    ['equal', 0, true, 'マージのみ'],
+    ['later', 1, true, 'マージのみ'],
+    ['diverged', -1, false, 'マージのみ'],
+    ['unknown', -1, null, '配信ゲート確認待ち'],
+  ] as const)(
+    'checks the audited decision against a changed deployment (%s)',
+    (scenario, offset, ancestor, label) => {
+      const pr = makePr({
+        user: { login: 'rymetry', type: 'User' },
+        body: makeV3PrBody({ lastDeployedSha: DEPLOYED_B }),
+        audit: {
+          ok: true,
+          reason: 'UNEDITED_CREATED_AT',
+          decisionEstablishedMs: Date.parse('2026-12-19T01:00:00Z') + offset,
+        },
+      });
+      const check = (
+        cumulativeDiffStatus: ReleaseContext['cumulativeDiffStatus'],
+      ) =>
+        evaluateAutoDeployReadiness({
+          pr,
+          evaluation: evaluateVerificationRecords({ pr, comments: [] }),
+          releaseContext: {
+            ...readyReleaseContext,
+            recordedAncestorOfLive: ancestor,
+            cumulativeDiffStatus,
+          },
+        });
+      const outcome = check('ok');
+      expect(outcome.eligible).toBe(scenario === 'earlier');
+      if (scenario === 'earlier') {
+        expect(outcome.reasons).toEqual([]);
+        expect(check('error').label).toMatch(/^配信ゲート確認待ち/);
+      } else {
+        expect(outcome.label.startsWith(label)).toBe(true);
+        expect(outcome.label).toContain('前回配信 SHA');
+      }
+    },
+  );
+
+  it('discloses a GraphQL audit error even with another pending check, without copying private response data', () => {
+    const pr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody({ result: '#issuecomment-73' }),
+    });
+    const audit = auditPrDecision(
+      pr,
+      { lastDeployedSha: DEPLOYED_A },
+      {
+        ...readyReleaseContext,
+        repoFullName: 'rymetry/e2e-zero-to-hero',
+        holdReleasedAt: '2026-12-19T01:00:00Z',
+      },
+      () => ({ errors: [{ type: 'FORBIDDEN', message: 'private response' }] }),
+    );
+    const result = evaluateAutoDeployReadiness({
+      pr: { ...pr, audit },
+      evaluation: evaluateVerificationRecords({ pr, comments: [] }),
+      releaseContext: readyReleaseContext,
+    });
+    expect(result.label).toMatch(/^配信ゲート確認待ち/);
+    expect(result.label).toContain('PR #76 GraphQL FORBIDDEN');
+    expect(result.label).toContain('参照証跡');
+    expect(result.label).not.toContain('private response');
+  });
+
   it('checks the decision timestamp and trusts only the latest successful mandatory check at the head', () => {
     const repoFullName = 'rymetry/e2e-zero-to-hero';
     const pr = makePr({
@@ -3571,7 +3639,9 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       }),
     ).toMatchObject({
       eligible: false,
-      reasons: ['PR 本文の ### 差分検証メモに重複した項目行がある'],
+      reasons: [
+        'PR 本文の差分検証メモに重複または装飾した項目があります。見出し直下の表に各項目を一度だけ記入してください',
+      ],
     });
 
     const missingImpactPr = makePr({
@@ -5170,13 +5240,13 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
         expectedGateReason: 'EVIDENCE_MISSING',
       },
       {
-        label: '例: placeholder in impact summary',
+        label: 'example in a free text impact summary',
         body: makeV3PrBody({
           impact: '例: docs/release-checklist.md の変更',
         }),
-        expectedRecordStatus: 'missing',
-        expectedAutoDeploy: false,
-        expectedGateReason: 'IMPACT_SUMMARY_MISSING',
+        expectedRecordStatus: 'current',
+        expectedAutoDeploy: true,
+        expectedGateReason: 'ELIGIBLE',
       },
       {
         label: 'TBD placeholder in evidence',
@@ -5660,7 +5730,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     });
     expect(unverifiedRunRes.status).toBe('unverified');
     expect(unverifiedRunRes.reasons).toEqual([
-      '参照 Actions run #9005 を未照合（マージ後の配信ゲートで確認されます）',
+      '参照 Actions run #9005 を未照合（HTTP 403、マージ後の配信ゲートで確認されます）',
     ]);
 
     // 13) Mixed invalid + unverified -> status: 'invalid' with all reasons
@@ -7404,10 +7474,138 @@ describe('canonical PR guide', () => {
     const line =
       body.split('\n').findIndex((value) => value.includes('CI は赤のまま')) +
       1;
-    const guide = render(`${body}\n\n  ## 参考\n| 影響範囲と選定理由 | 失敗 |`);
+    const duplicate = render(
+      `${body}\n\n  ## 参考\n| 影響範囲と選定理由 | 失敗 |`,
+    );
+    expect(duplicate).toContain(
+      'マージのみ（理由: PR 本文の差分検証メモに重複または装飾した項目があります',
+    );
+    expect(duplicate).not.toContain('行目（影響範囲と選定理由）');
+    const guide = render(`${body}\n\n  ## 参考\n| 過去の影響範囲 | 失敗 |`);
     expect(guide).toContain('| マージ後の自動配信見込み | 自動配信対象（');
     expect(guide).toContain(`PR 本文 ${line} 行目（確認結果・証跡リンク）`);
     expect(guide).not.toContain('行目（影響範囲と選定理由）');
+  });
+
+  it.each(['`<!--`', '<!-->', '\\<!--'])(
+    'preserves the source line after a literal HTML marker %s',
+    (extraBody) => {
+      const body = makeV3PrBody({ extraBody, result: 'CI は赤のまま' });
+      const line =
+        body.split('\n').findIndex((line) => line.includes('赤のまま')) + 1;
+      expect(render(body)).toContain(
+        `PR 本文 ${line} 行目（確認結果・証跡リンク）`,
+      );
+    },
+  );
+
+  it.each([
+    '例: docs の変更',
+    'TBD だった X-05',
+    '<Callout> を更新',
+    '未記入だった箇所を確認',
+  ])(
+    'flags possible template text in prose without changing eligibility (%s)',
+    (impact) => {
+      const body = makeV3PrBody({ impact });
+      const guide = render(body);
+      const line =
+        body.split('\n').findIndex((line) => line.includes(impact)) + 1;
+      expect(guide).toContain(`PR 本文 ${line} 行目（影響範囲と選定理由）`);
+      expect(guide).toContain('| マージ後の自動配信見込み | 自動配信対象（');
+    },
+  );
+
+  it('recognizes a completed pre-baseline memo without authorizing deployment', () => {
+    const pr = makePr({
+      user: { login: 'rymetry', type: 'User' },
+      body: makeV3PrBody({
+        lastDeployedSha: 'なし（基準登録後に再記入）',
+        holdEventId: '公開保留中',
+        decision: '公開保留',
+      }),
+    });
+    const guide = renderVerificationGuide({
+      pr,
+      comments: [],
+      evaluation: evaluateVerificationRecords({ pr, comments: [] }),
+      releaseContext: {
+        ...context,
+        lastDeployedSha: null,
+        holdState: '公開保留中',
+        holdEventId: null,
+      },
+      impact: analyzeImpact({
+        prFiles: [],
+        diffStatus: 'ok',
+        chapterOrder: CHAPTER_ORDER,
+      }),
+    });
+    expect(guide).toContain(
+      '| 記録状態 | 記録あり（前回配信 SHA の記入待ち） |',
+    );
+    expect(guide).toContain('BASELINE_NOT_ESTABLISHED');
+    expect(guide).not.toContain('記録なし');
+    expect(guide).not.toContain('| マージ後の自動配信見込み | 自動配信対象');
+    expect(
+      render(
+        makeV3PrBody({
+          lastDeployedSha: 'なし（基準登録後に再記入）',
+          impact: '',
+        }),
+      ),
+    ).toContain('| 記録状態 | 記録なし |');
+  });
+
+  it('names only verifiable targets when an evidence URL is invalid', () => {
+    const guide = render(
+      makeV3PrBody({
+        result: 'https://github.com/rymetry/e2e-zero-to-hero/issues/77',
+      }),
+    );
+    expect(guide).toContain('同じ PR の証跡コメント');
+    expect(guide).toContain('同一リポジトリの許可された Actions run');
+    expect(guide).toContain('## 参考');
+    expect(guide).not.toContain('同一リポジトリの URL を直接記入');
+  });
+
+  it('distinguishes owner requests to stop a release from references, negations and evidence rows', () => {
+    const evidence = boundEvidenceBody(makeMatrixRecord());
+    const requests = [
+      '公開保留',
+      '公開を保留します',
+      '本番配信を停止してください',
+      '公開取り下げ',
+      'デプロイを止めます',
+      '自動配信は中止',
+      'リリースをキャンセル',
+      '公開許可を撤回します',
+      '| 公開前判定 | 公開保留 |',
+      `${evidence}\n公開を保留します`,
+    ];
+    const notes = [
+      '> 公開保留',
+      '公開保留ではありません',
+      '公開保留を解除しました',
+      '公開保留管理 Issue を確認',
+      '公開保留の手順',
+      '取消しません',
+      'テストを取り消します',
+      '取り消し線を修正',
+      '`公開保留` の動作を検証',
+      evidence,
+    ];
+    const comments = [...requests, ...notes].map((body, id) =>
+      makeComment({ id: id + 1, body }),
+    );
+    expect(
+      findStandaloneOwnerHoldComments({ comments, prBodyDecision: '公開可能' }),
+    ).toEqual(
+      requests.map((_, index) => ({
+        id: index + 1,
+        authorLogin: 'author-user',
+      })),
+    );
   });
 
   it('renders a copyable memo with its own table header', () => {

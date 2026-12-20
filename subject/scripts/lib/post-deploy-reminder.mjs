@@ -489,13 +489,37 @@ export function findTrackingIssueCandidates(
   const allowed = new Set(
     allowedAuthors.map((login) => login.trim().toLowerCase()).filter(Boolean),
   );
-  return issues.filter(
-    (issue) =>
-      !issue.pull_request &&
-      issue.body?.split(/\r?\n/, 1)[0] === TRACKING_ISSUE_MARKER &&
-      typeof issue.user?.login === 'string' &&
-      allowed.has(issue.user.login.trim().toLowerCase()),
-  );
+  return issues.filter((issue) => {
+    if (
+      issue.pull_request ||
+      typeof issue.user?.login !== 'string' ||
+      !allowed.has(issue.user.login.trim().toLowerCase())
+    )
+      return false;
+
+    const lines = (issue.body ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd());
+    const marker = lines.indexOf(TRACKING_ISSUE_MARKER);
+    const first = lines.findIndex((line) => line !== '');
+    // 先頭への追記と他の Issue への引用を区別するため、追記時は生成した表題と見出しも照合する。
+    const heading = `# ${TRACKING_ISSUE_TITLE}`;
+    const atStart = marker >= 0 && marker === first;
+    if (
+      !atStart &&
+      (issue.title !== TRACKING_ISSUE_TITLE || !lines.includes(heading))
+    ) {
+      return false;
+    }
+    if (
+      marker < 0 ||
+      marker !== lines.lastIndexOf(TRACKING_ISSUE_MARKER) ||
+      (!atStart && lines[marker + 1] !== heading)
+    ) {
+      throw new Error(`追跡 Issue #${issue.number} の識別行を確認してください`);
+    }
+    return true;
+  });
 }
 
 /**
@@ -784,7 +808,7 @@ export function renderReminderComment(target, extra = {}) {
 export function renderTrackingIssueBody() {
   return [
     TRACKING_ISSUE_MARKER,
-    '# 配信後確認（観点 18）: 本番配信版の追跡',
+    `# ${TRACKING_ISSUE_TITLE}`,
     '',
     'この Issue は実際の本番配信（通常配信・先行配信・再配信・切り戻し）1 回につき 1 件の観点 18 確認リマインドを集約して追跡します。',
     '未配信の `main` マージ（公開保留中の Dependabot 自動マージ等）に対しては通知を発行しません。',

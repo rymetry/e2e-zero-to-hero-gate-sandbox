@@ -1511,7 +1511,7 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
     });
   });
 
-  it('複数の ### 差分検証メモ見出しや重複行を拒否し、証跡コメント ID / Actions run URL を抽出する', () => {
+  it('rejects multiple memo headings and extracts comment and run IDs', () => {
     const body = makePrBody({
       evidence:
         '詳細 #issuecomment-501 と https://github.com/rymetry/e2e-zero-to-hero/actions/runs/7777',
@@ -1554,12 +1554,10 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
       });
     }
 
-    // 見出し行の連続空白・末尾空白・直後テーブル・インデント行・不正行無視・サブ表のヘッダ/区切りスキップ・次見出しでの打ち切り
     const richBody = [
       '###  差分検証メモ   ',
-      '注記 ## 途中見出しは区切りにしない',
       '| 項目 | 内容 |',
-      '| -  -  - | --- |',
+      '| --- | --- |',
       `  | 前回配信 SHA | \` ${SHA_A} \` |  `,
       `| base SHA | \`${SHA_A}\` |`,
       `| head SHA | \`${SHA_B_HEAD}\` |`,
@@ -1568,14 +1566,8 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
       '| 確認結果・証跡リンク | 変更 `foo` |',
       '| 未検証の必須項目と理由 | なし |',
       '| 公開前判定 | 公開可能 |',
-      '| 項目だけ |',
-      '| 補足 | 末尾パイプなし',
-      'x前回配信 SHA | 先頭パイプなし |',
-      '| 項目 | 補足 |',
-      '| -  -  - | --- |',
-      '| 補足確認 | OK |',
       '## 次のセクション',
-      '| 公開前判定 | 公開保留 |',
+      '| 補足 | 更新の記録 |',
     ].join('\n');
     const richParsed = parseCanonicalPrMemo(richBody, REPO);
     expect(richParsed).toEqual({
@@ -1597,21 +1589,8 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
     });
 
     expect(parseCanonicalPrMemo('### 差分検証メモ\n\nメモのみ', REPO)).toEqual({
-      ok: true,
-      memo: {
-        lastDeployedSha: '',
-        baseSha: '',
-        headSha: '',
-        holdEventId: '',
-        impactSummary: '',
-        requiredResult: '',
-        evidenceCell: '',
-        unverifiedCell: '',
-        decision: '',
-        evidenceRefs: [],
-        externalEvidenceUrls: [],
-        invalidEvidenceReference: false,
-      },
+      ok: false,
+      reason: 'INVALID_MEMO_TABLE',
     });
 
     const memoWithNotes = makePrBody().replace(
@@ -1970,6 +1949,13 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       '観点 18 は配信後、X-04 変異テスト未検証',
       '確認中の証跡は失効。再検証で 1 failed, 2 passed',
       'ログでは不合格と表示されることを確認',
+      '<Callout> を変更',
+      'Astro の <slot /> を変更',
+      '所要 <2 分、カバレッジ >80%',
+      'Map<string, number> の型を修正',
+      '影響先（例: 第 03 章）を確認',
+      'TBD だった項目、未記入 だった項目を確認',
+      '<u>下線</u>',
     ])(
       'keeps the decision independent of prose in each memo field and comment: %s',
       (text) => {
@@ -1998,6 +1984,154 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       },
     );
 
+    it.each([
+      '| 公開前判定&nbsp; | 公開保留 |',
+      '| 公開前判定\ufe0e | 公開保留 |',
+      '| 公開\u3164前判定 | 公開保留 |',
+      '| 公開前![注](image)判定 | 公開保留 |',
+      '| 公開前判定[^1] | 公開保留 |',
+      '> | 公開前判定 | 公開保留 |',
+      '- | 公開前必須結果 | 不合格 |',
+      '<table><tr><td>公開前判定</td><td>公開保留</td></tr></table>',
+      '## 取消\n\n| 公開前判定 | 公開保留 |',
+    ])('rejects competing rows anywhere in either record: %s', (row) => {
+      for (const document of [`${body}\n\n${row}`, `${row}\n\n${body}`]) {
+        expect(evaluate(document)).toEqual({
+          ok: false,
+          reason: 'DUPLICATE_MEMO_ROW',
+          intentionalSkip: false,
+        });
+      }
+      expect(verifyEvidenceCommentBody(proofBody(row))).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+      });
+    });
+
+    it.each([
+      '## 差分検証メモ',
+      '#### 差分検証メモ',
+      '### 差分検証メモ（更新）',
+      '### 差分検証メモ&nbsp;',
+      '<h3>差分検証メモ</h3>',
+      '差分検証メモ\n=======',
+    ])(
+      'rejects a competing heading on either side of the memo: %s',
+      (heading) => {
+        const held = `${heading}\n\n| 公開前判定 | 公開保留 |`;
+        for (const document of [`${body}\n\n${held}`, `${held}\n\n${body}`]) {
+          expect(evaluate(document)).toEqual({
+            ok: false,
+            reason: 'INVALID_MEMO_HEADING',
+            intentionalSkip: false,
+          });
+        }
+      },
+    );
+
+    it.each(['~~~', '<!--'])(
+      'refuses to hide a cancellation after an unclosed %s',
+      (start) => {
+        const withdrawal = `${start}\n| 公開前判定 | 公開保留 |`;
+        expect(evaluate(`${body}\n\n${withdrawal}`)).toEqual({
+          ok: false,
+          reason: 'INVALID_MEMO_TABLE',
+          intentionalSkip: false,
+        });
+        expect(verifyEvidenceCommentBody(proofBody(withdrawal))).toEqual({
+          ok: false,
+          reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+        });
+      },
+    );
+
+    it.each([
+      '#### 参考\n\n| 項目 | 内容 |\n| --- | --- |',
+      '| 項目 | 内容 |\n| --- | --- |',
+      '',
+      '途中の注記',
+    ])(
+      'never completes the release tuple from another table: %j',
+      (separator) => {
+        const split = body.replace(
+          '| 公開前判定 |',
+          `${separator}\n| 公開前判定 |`,
+        );
+        expect(evaluate(split)).toEqual({
+          ok: false,
+          reason: 'DUPLICATE_MEMO_ROW',
+          intentionalSkip: false,
+        });
+        const comment = proofBody(evidence).replace(
+          '| 公開前必須結果 |',
+          `${separator}\n| 公開前必須結果 |`,
+        );
+        expect(verifyEvidenceCommentBody(comment)).toEqual({
+          ok: false,
+          reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+        });
+      },
+    );
+
+    it.each([
+      '#### 参考\n| 項目 | 内容 |\n| --- | --- |',
+      '先に別の文章\n| 項目 | 内容 |\n| --- | --- |',
+      '| 項目 | 内容 |\n| -  -  - | --- |',
+      '| 分類 | 値 |\n| --- | --- |',
+      '',
+    ])(
+      'requires the template table immediately below the heading: %j',
+      (header) => {
+        expect(
+          evaluate(body.replace('| 項目 | 内容 |\n| --- | --- |', header)),
+        ).toEqual({
+          ok: false,
+          reason: 'INVALID_MEMO_TABLE',
+          intentionalSkip: false,
+        });
+      },
+    );
+
+    it('allows unrelated tables and bracketed text, but verifies every link', () => {
+      const summary = 'pnpm test [992 passed] - [x] pnpm check 成功';
+      expect(
+        evaluate(
+          `${makePrBody({ evidence: summary })}\n\n#### 更新ログ\n| 日時 | 内容 |\n| --- | --- |\n| 今日 | 確認済み |`,
+        ),
+      ).toMatchObject({
+        ok: true,
+        reason: 'ELIGIBLE',
+      });
+      const url = `www.github.com/${REPO}`;
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({
+          evidence: `${summary} ${url}/actions/runs/77 ${url}/pull/80#issuecomment-31 #issuecomment-43`,
+        }),
+        REPO,
+      );
+      expect(parsed).toMatchObject({
+        ok: true,
+        memo: {
+          invalidEvidenceReference: false,
+          externalEvidenceUrls: [],
+          evidenceRefs: [
+            { kind: 'comment', commentId: 31, repo: REPO },
+            { kind: 'comment', commentId: 43, repo: REPO },
+            { kind: 'run', runId: 77, repo: REPO },
+          ],
+        },
+      });
+      expect(
+        evaluate(
+          `${makePrBody({ evidence: summary })}\n\n[992 PASSED]: https://example.org`,
+        ),
+      ).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+        intentionalSkip: false,
+      });
+    });
+
     it('requires each memo row exactly once, including empty or disguised duplicates', () => {
       const fields = body
         .split('\n')
@@ -2017,7 +2151,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       expect(fields).toHaveLength(missingReasons.size);
       for (const row of fields) {
         const key = row.split('|')[1].trim();
-        expect(evaluate(body.replace(row, '')), row).toEqual({
+        expect(evaluate(body.replace(`${row}\n`, '')), row).toEqual({
           ok: false,
           reason: missingReasons.get(key),
           intentionalSkip: false,
@@ -2145,6 +2279,24 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
         'https://github.com/other/project/actions/runs/1',
         'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
       ],
+      ['www.example.com/report', 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE'],
+      [
+        'www.github.com/elsewhere/site/actions/runs/12',
+        'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+      ],
+      ['http://localhost:8787/', 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE'],
+      [`https://github.com/${REPO}/pull/80`, 'EVIDENCE_REFERENCE_INVALID'],
+      [`https://github.com/${REPO}/issues/77`, 'EVIDENCE_REFERENCE_INVALID'],
+      [
+        `https://github.com/${REPO}/commit/${SHA_A}`,
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+      [
+        'ftp://github.com/other/repo/actions/runs/999',
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+      ['[記録](docs/release-checklist.md)', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[992 passed][ref]', 'EVIDENCE_REFERENCE_INVALID'],
       ['[検証記録][1]', 'EVIDENCE_REFERENCE_INVALID'],
       ['[記録][]', 'EVIDENCE_REFERENCE_INVALID'],
       ['[記録]', 'EVIDENCE_REFERENCE_INVALID'],
@@ -4770,7 +4922,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     expect(res.status).toBe('STOP_CONFIRMED');
   });
 
-  it('parseCloudflareApiList, evaluateManualDeployHoldGate, validateRollbackTarget, and evaluateManualReconcileOverride enforce fail-closed boundaries (Findings 4, 5, 6)', () => {
+  it('parseCloudflareApiList, evaluateManualDeployHoldGate, validateRollbackTarget, and evaluateManualReconcileOverride enforce fail-closed boundaries', () => {
     expect(() =>
       parseCloudflareApiList(
         { success: true, result: { weird: 1 } },
@@ -4936,12 +5088,12 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
   });
 });
 
-describe('self-review round 1 regressions', () => {
+describe('Markdown evidence and deployment records', () => {
   it('single-pass Markdown scanner gives HTML comments precedence over fences, enforces CommonMark backtick info-string rule, and preserves inline code spans', () => {
     // 1a. HTML comment wrapping ``` must NOT swallow visible failure text after -->
     const commentWithFence = '<!--\n```\n-->\n不合格: X-01 が失敗';
     expect(stripVisibleMarkdownIgnoredRegions(commentWithFence)).toBe(
-      '\n不合格: X-01 が失敗',
+      '\n\n\n不合格: X-01 が失敗',
     );
 
     // 1b. Backtick fence info string cannot contain backticks (CommonMark)
@@ -4995,19 +5147,19 @@ describe('self-review round 1 regressions', () => {
     // 1d. Stray unclosed backtick must NEVER disable subsequent <!-- ... --> stripping
     const strayTickBeforeComment = 'メモ ` 未閉鎖 <!--\n不合格\n--> 確認完了';
     expect(stripVisibleMarkdownIgnoredRegions(strayTickBeforeComment)).toBe(
-      'メモ ` 未閉鎖  確認完了',
+      'メモ ` 未閉鎖 \n\n 確認完了',
     );
 
     // Stray backtick in an earlier paragraph or before a line-start HTML comment block must NOT swallow <!-- ... -->
     const strayTickAcrossParagraphs =
       '段落1 ` 未閉鎖\n\n<!--\n不合格\n-->\n\n`ok`';
     expect(stripVisibleMarkdownIgnoredRegions(strayTickAcrossParagraphs)).toBe(
-      '段落1 ` 未閉鎖\n\n\n\n`ok`',
+      '段落1 ` 未閉鎖\n\n\n\n\n\n`ok`',
     );
 
     const strayTickBeforeHtmlBlock = '行1 ` 未閉鎖\n<!--\n不合格\n-->\n`ok`';
     expect(stripVisibleMarkdownIgnoredRegions(strayTickBeforeHtmlBlock)).toBe(
-      '行1 ` 未閉鎖\n\n`ok`',
+      '行1 ` 未閉鎖\n\n\n\n`ok`',
     );
 
     // 1e. Unclosed HTML comment strips to EOF, while <!-- inside a fence does NOT bleed outside
@@ -5417,7 +5569,7 @@ describe('self-review round 1 regressions', () => {
   });
 });
 
-describe('self-review round 2 regressions', () => {
+describe('Evidence boundaries, ownership and rollback ancestry', () => {
   it('handles protocol-relative URLs, balanced query parens, numeric ID word boundaries, and terminator-aware URL masking', () => {
     // 1a. Markdown link followed by Japanese or ASCII punctuation + #issuecomment-777 extracts both refs
     const linkFollowedByShortRefCases: Array<{
@@ -5987,7 +6139,7 @@ describe('self-review round 2 regressions', () => {
   });
 });
 
-describe('final P2 fixes (Batch 1)', () => {
+describe('HTTP status, deployment history and candidate selection', () => {
   it('extractGhHttpStatus parses JSON stdout/stderr (whole or line-by-line) and multiline trailing (HTTP ddd) in stderr/message with Buffer support', () => {
     const extractCases: Array<{
       name: string;
@@ -6789,7 +6941,6 @@ describe('Unverified items, evidence comments and page metadata', () => {
       '<公開前必須の対象・観点・項目 ID（例 X-11）>',
       '<40桁の完全 SHA>',
       '<!-- 未記入 -->',
-      '例: 第 03 章',
       '(未記入)',
       'TBD',
     ];
@@ -7382,7 +7533,6 @@ describe('Unverified items, evidence comments and page metadata', () => {
       });
     }
 
-    // Re-review 24b6355 P1-2: result_info.count mismatch and fetchedCount > targetTotalCount fail closed
     expect(() =>
       parseCloudflareApiPage(
         {
@@ -7513,9 +7663,11 @@ describe('Unverified items, evidence comments and page metadata', () => {
 });
 
 describe('Evidence classification and page cursors', () => {
-  it('fixes 例: left boundary, detects full-width/standalone 未記入, and ignores inline code and standard HTML tags in isPlaceholderText', () => {
+  it('distinguishes empty fields from examples and technical terms', () => {
     const allowedSamples = [
       '解答例: tsc -p tsconfig.solutions.json 合格',
+      '例: 第 03 章',
+      '（例: 第 03 章）',
       '実行例: pnpm test 合格',
       'src/layouts/Base.astro の `<title>` 修正',
       '`Map<string, number>`',
@@ -7531,6 +7683,8 @@ describe('Evidence classification and page cursors', () => {
     // Memo cells with technical inline code or 解答例: must pass validateCanonicalMemoContent
     for (const memoSample of [
       '解答例: tsc -p tsconfig.solutions.json 合格',
+      '例: 第 03 章',
+      '（例: 第 03 章）',
       'src/layouts/Base.astro の `<title>` 修正',
       '`Map<string, number>`',
     ]) {
@@ -7548,14 +7702,11 @@ describe('Evidence classification and page cursors', () => {
     }
 
     const rejectedSamples = [
-      '例: 第 03 章',
-      '（例: 第 03 章）',
       '未記入',
       '（未記入）',
       '(未記入)',
       '**未記入**',
       '`未記入`',
-      '<details><summary>結果</summary>未記入</details>',
       '<変更箇所、影響する章・機能・経路と選定理由>',
       '<実施した確認結果と証跡要約または証跡リンク>',
       '<EV-xxxx>',
@@ -8221,7 +8372,6 @@ describe('Cross-page data integrity', () => {
       });
     }
 
-    // Re-review 24b6355 P1-2: result_info.count mismatch and fetchedCount > targetTotalCount fail closed
     expect(() =>
       parseCloudflareApiPage(
         {

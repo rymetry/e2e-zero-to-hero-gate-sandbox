@@ -1,4 +1,7 @@
-import { deriveLiveDeploymentState } from './deploy-gate.mjs';
+import {
+  deriveLiveDeploymentState,
+  matchesRecordedDeployment,
+} from './deploy-gate.mjs';
 import {
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
@@ -10,6 +13,7 @@ import {
   isTrustedOwner,
   parseCanonicalPrMemo,
   parseDeploymentPayload,
+  parseStrictIsoMs,
   stripVisibleMarkdownIgnoredRegions,
   validateCanonicalMemoContent,
   verifyEvidenceCommentBody,
@@ -29,7 +33,7 @@ export {
  *   baseSha: string,
  *   headSha: string,
  *   baseRef?: string,
- *   audit?: { ok: boolean, reason: string },
+ *   audit?: { ok: boolean, reason: string, decisionEstablishedMs?: number },
  *   requiredCheckPassed?: boolean,
  *   mergeCandidateSha?: string | null,
  *   repoFullName?: string | null,
@@ -51,7 +55,7 @@ export {
  * }} PullRequestComment
  *
  * @typedef {{
- *   status: 'current' | 'stale-base' | 'stale-head' | 'missing',
+ *   status: 'current' | 'baseline-pending' | 'stale-base' | 'stale-head' | 'missing',
  *   parsedMemo: ReturnType<typeof parseCanonicalPrMemo>,
  *   hasComments: boolean,
  *   lastRecordedHeadSha: string | null,
@@ -139,6 +143,8 @@ export {
  *   holdEventId?: string | null,
  *   lastDeployedSha?: string | null,
  *   lastDeployedAt?: string | null,
+ *   recordedAncestorOfLive?: boolean | null,
+ *   recordedAncestryError?: string | null,
  *   undeployedCommits?: readonly UndeployedCommit[],
  *   undeployedPullRequests?: readonly UndeployedPullRequest[],
  *   cumulativeDiffStatus?: CumulativeDiffStatus,
@@ -220,7 +226,9 @@ export const COMMENT_BODY_LIMIT = 65536;
 
 const BOT_COMMENT_PREFIXES = [GUIDE_MARKER_PREFIX, '<!-- post-deploy-check:'];
 
-const STANDALONE_HOLD_COMMENT_PATTERN = /公開保留|取り?消/;
+const BASELINE_PENDING = 'なし（基準登録後に再記入）';
+const STANDALONE_HOLD_COMMENT_PATTERN =
+  /(?:(?:公開(?:前判定|可能|許可)?|配信|リリース|デプロイ)(?:を|は|の|に)?(?:一時|いったん|一旦)?(?:保留|取り?消|撤回|中止|停止|キャンセル|止め|取り?下げ|見送り?)|^取り?消)(?!し?線|管理|(?:を|の)?解除|の手順|では|し?(?:ない|ません)|しなく|を取り?消)/;
 
 const FRONTMATTER_BLOCK_PATTERN = /^---\n([\s\S]*?)\n---(?=\n|$)/;
 const ASSET_CHAPTER_REF_PATTERN =
@@ -409,6 +417,7 @@ const STATIC_IMPACT_RULES = [
 /** @type {Readonly<Record<RecordEvaluation["status"], string>>} */
 const STATUS_LABELS = {
   current: '有効な記録を確認済み',
+  'baseline-pending': '記録あり（前回配信 SHA の記入待ち）',
   missing: '記録なし',
   'stale-head': '追加 push 後の旧記録',
   'stale-base': 'base 更新に伴う最新候補の再確認待ち',
@@ -541,19 +550,18 @@ export function evaluateVerificationRecords({ pr, comments }) {
     (content.ok || content.reason === 'REQUIRED_RESULT_NOT_PASSED') &&
     ['合格', '不合格', '未検証'].includes(parsedMemo.memo.requiredResult) &&
     ['公開可能', '公開保留'].includes(parsedMemo.memo.decision) &&
-    isSha40(parsedMemo.memo.lastDeployedSha) &&
     Boolean(parsedMemo.memo.holdEventId);
-  return { ...result, status: complete ? 'current' : 'missing' };
+  if (!complete) return { ...result, status: 'missing' };
+  const recorded = parsedMemo.memo.lastDeployedSha;
+  if (recorded === BASELINE_PENDING || recorded === 'なし')
+    return { ...result, status: 'baseline-pending' };
+  return { ...result, status: isSha40(recorded) ? 'current' : 'missing' };
 }
 
 /** @param {string} body */
 function findReviewLines(body) {
   // 案内の行番号は Markdown ソースを基準にする。
-  const visible = stripVisibleMarkdownIgnoredRegions(
-    normalizeNewlines(body).replace(/<!--[\s\S]*?(?:-->|$)/g, (match) =>
-      match.replace(/[^\n]/g, ''),
-    ),
-  );
+  const visible = stripVisibleMarkdownIgnoredRegions(normalizeNewlines(body));
   const section = findMemoSection(visible);
   if (!section.ok) return [];
   const warnings = [];
@@ -564,7 +572,7 @@ function findReviewLines(body) {
       );
     if (
       row &&
-      /赤のまま|失敗|未実施|失効|不合格|未検証|未確認|\bfail(?:ed|ure|ures)?\b|exit\s+[1-9]/i.test(
+      /例[:：]|未記入|\bTBD\b|<(?!https?:\/\/)[^<>]+>|赤のまま|失敗|未実施|失効|不合格|未検証|未確認|\bfail(?:ed|ure|ures)?\b|exit\s+[1-9]/i.test(
         row[2],
       )
     ) {
@@ -1298,7 +1306,24 @@ export function findStandaloneOwnerHoldComments({
     if (!isOwner) continue;
 
     const cleaned = stripVisibleMarkdownIgnoredRegions(body);
-    if (!STANDALONE_HOLD_COMMENT_PATTERN.test(cleaned)) continue;
+    // 証跡表の「未検証の理由」などに含まれる説明は、単独の停止依頼と区別する。
+    const evidence =
+      /^\s*\|\s*head SHA\s*\|/m.test(cleaned) &&
+      /^\s*\|\s*公開前必須結果\s*\|/m.test(cleaned);
+    const requested = cleaned.split('\n').some((line) => {
+      const text = line.trim();
+      if (text.startsWith('>')) return false;
+      if (
+        evidence &&
+        text.startsWith('|') &&
+        !/^\|\s*公開前判定\s*\|/.test(text)
+      )
+        return false;
+      return STANDALONE_HOLD_COMMENT_PATTERN.test(
+        text.replace(/`[^`]+`/g, ' ').replace(/[\s*_~]/g, ''),
+      );
+    });
+    if (!requested) continue;
 
     matches.push({ id: comment.id, authorLogin });
   }
@@ -1465,7 +1490,10 @@ export function evaluateAutoDeployReadiness({
       'PR 本文の見出しは装飾せず ### 差分検証メモ と記入してください',
     MULTIPLE_MEMO_SECTIONS:
       'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
-    DUPLICATE_MEMO_ROW: 'PR 本文の ### 差分検証メモに重複した項目行がある',
+    INVALID_MEMO_TABLE:
+      '差分検証メモの見出し直下に、ひな形の列見出しと区切り行を含む表を記入してください',
+    DUPLICATE_MEMO_ROW:
+      'PR 本文の差分検証メモに重複または装飾した項目があります。見出し直下の表に各項目を一度だけ記入してください',
     PR_DECISION_HOLD: 'PR 本文の公開前判定が「公開保留」',
     PR_DECISION_NOT_RELEASABLE:
       'PR 本文の公開前判定には「公開可能」か「公開保留」を記入してください',
@@ -1483,7 +1511,7 @@ export function evaluateAutoDeployReadiness({
     EVIDENCE_MISSING:
       '確認結果・証跡リンクに検証結果の要約または参照を記入してください',
     EVIDENCE_REFERENCE_INVALID:
-      '確認結果・証跡リンクに照合できない参照があります。角括弧の参照形式は使わず、#issuecomment-<id> または同一リポジトリの URL を直接記入してください',
+      '確認結果・証跡リンクには検証結果の要約、同じ PR の証跡コメント（`#issuecomment-<id>` または URL）、同一リポジトリの許可された Actions run の URL が使えます。リンク先は同じ欄に直接記入し、その他のリンクはメモ外の `## 参考` に移してください',
     UNVERIFIED_FIELD_MISSING: '未検証の必須項目と理由が未記入',
     REQUIRED_RESULT_NOT_PASSED: '公開前必須結果が「合格」ではない',
   };
@@ -1528,15 +1556,43 @@ export function evaluateAutoDeployReadiness({
     if (
       !releaseContext.deployFetchError &&
       liveDeployed &&
-      memo.lastDeployedSha !== liveDeployed
+      isSha40(memo.lastDeployedSha)
     ) {
-      pushHardReason(
-        'PR 本文の前回配信 SHA が最新の本番配信 SHA（40 桁）と一致しない',
-      );
+      const match = matchesRecordedDeployment({
+        recordedSha: memo.lastDeployedSha,
+        liveSha: liveDeployed,
+        baseSha: pr.baseSha.trim().toLowerCase(),
+        liveDeployedMs: parseStrictIsoMs(releaseContext.lastDeployedAt),
+        decisionEstablishedMs: pr.audit?.ok
+          ? pr.audit.decisionEstablishedMs
+          : undefined,
+        isAncestorFn: (ancestor, descendant) => {
+          if (ancestor !== liveDeployed)
+            return releaseContext.recordedAncestorOfLive ?? null;
+          if (
+            ancestor === descendant ||
+            releaseContext.cumulativeDiffStatus === 'ok'
+          )
+            return true;
+          return null;
+        },
+      });
+      const mismatch =
+        'PR 本文の前回配信 SHA が最新の本番配信 SHA（40 桁）と一致しない';
+      if (match === false) pushHardReason(mismatch);
+      if (match === null) {
+        const detail = releaseContext.recordedAncestryError;
+        reasons.push(
+          `${mismatch}ため、並行配信の時刻と祖先関係の確認待ちです${detail ? `（${detail}）` : ''}`,
+        );
+      }
     }
   }
 
-  if (reasons.length === 0) {
+  if (
+    reasons.length === 0 ||
+    pr.audit?.reason.startsWith('AUDIT_UNAVAILABLE')
+  ) {
     if (pr.audit?.ok !== true) {
       reasons.push(
         `PR 本文の編集履歴・判定時刻を確認できません（${pr.audit?.reason ?? 'AUDIT_UNAVAILABLE'}）`,
@@ -1611,7 +1667,7 @@ function renderPrTemplateSnippet({ pr, releaseContext }) {
     ? `\`${releaseContext.lastDeployedSha}\``
     : releaseContext.deployFetchError
       ? '未取得'
-      : 'なし（基準登録後に再記入）';
+      : BASELINE_PENDING;
 
   const baselineNote =
     !releaseContext.lastDeployedSha && !releaseContext.deployFetchError
@@ -1700,7 +1756,11 @@ export function renderVerificationGuide({
   ];
 
   const memo = evaluation.parsedMemo.ok ? evaluation.parsedMemo.memo : null;
-  if (evaluation.status === 'current' && memo) {
+  if (
+    (evaluation.status === 'current' ||
+      evaluation.status === 'baseline-pending') &&
+    memo
+  ) {
     statusRows.push(
       '| 確認した記録 | PR 本文 |',
       `| 公開前必須結果 | ${memo.requiredResult} |`,
@@ -1756,7 +1816,7 @@ export function renderVerificationGuide({
         ? `（#${releaseContext.holdIssueNumber}）`
         : '';
       blocks.push(
-        `> **注意（単独コメントでは自動配信は取り消されません）**: オーナーによる単独コメント（${refs}）に「公開保留」または「取消」が含まれていますが、PR 本文の \`### 差分検証メモ\` にある \`公開前判定\` は依然として \`公開可能\` のままです。単独コメントは自動配信の正式な取消になりません。マージ前にこの PR の自動配信を止めるには PR 本文の \`### 差分検証メモ\` の \`公開前判定\` を \`公開保留\` へ更新してください。全体の配信停止やマージ後の停止には固定の公開保留管理 Issue${holdIssueRef} を reopen してください。`,
+        `> **注意（単独コメントでは自動配信は取り消されません）**: オーナーによる単独コメント（${refs}）に公開の保留や配信停止に関する記述がありますが、PR 本文の \`### 差分検証メモ\` にある \`公開前判定\` は依然として \`公開可能\` のままです。単独コメントは自動配信の正式な取消になりません。マージ前にこの PR の自動配信を止めるには PR 本文の \`### 差分検証メモ\` の \`公開前判定\` を \`公開保留\` へ更新してください。全体の配信停止やマージ後の停止には固定の公開保留管理 Issue${holdIssueRef} を reopen してください。`,
       );
     }
 
@@ -1935,6 +1995,9 @@ export function renderVerificationGuide({
       : 'Dependabot の更新内容を手動で確認し、必要な検証結果を記録してください。スキルの同期コミットがある場合は、そのコミットを含む最新 head の CI を確認してください。';
   } else if (evaluation.status === 'current') {
     nextAction = '現在の `base`・`head` に対する差分検証記録を確認済みです。';
+  } else if (evaluation.status === 'baseline-pending') {
+    nextAction =
+      '基準登録後に `前回配信 SHA` を最新の 40 桁 SHA に更新し、保留解除後に `保留解除基準` と公開判定を再確認してください。';
   } else if (evaluation.status === 'missing') {
     nextAction =
       'PR 本文の `### 差分検証メモ` を記入するとこの案内が更新されます。長い証跡はコメントに記載し、本文からコメント ID を参照できます。新しい記録には 40 文字の完全な SHA（比較元 `base` と対象 `head`）を記入してください。';

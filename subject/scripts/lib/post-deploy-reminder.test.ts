@@ -1309,59 +1309,92 @@ describe('planPostDeployReminders & renderReminderComment', () => {
     ]).toEqual([`deploy-run-50:${SHA_C}`]);
   });
 
-  it('finds a tracking issue without its label on a later page', () => {
-    const unlabelled = {
-      number: 79,
-      title: TRACKING_ISSUE_TITLE,
-      body: `${TRACKING_ISSUE_MARKER}\r\noperator note`,
-      user: { login: POST_DEPLOY_BOT_LOGIN },
-      labels: [],
-      state: 'open',
-    };
-    const unrelated = { ...unlabelled, number: 78, body: 'unrelated' };
-    const result = fetchTrackingIssues([POST_DEPLOY_BOT_LOGIN], (args) => {
-      const query = new URL(args[1], 'https://api.github.com').searchParams;
-      const page = query.get('page');
-      expect(query.get('state')).toBe('all');
-      return page === '1'
-        ? [unrelated]
-        : page === '2' && !query.has('labels')
-          ? [unlabelled]
-          : [];
-    });
-    expect(result).toEqual([unlabelled]);
-    const targets = collectActualDeploymentTargets({
-      githubDeployments: [
-        {
-          id: 71,
-          sha: SHA_A,
-          environment: DEPLOY_RECORD_ENVIRONMENT,
-          latestState: 'success',
-          latestDescription:
-            'v1 at=2026-12-19T02:00:00Z ver=cf-ver-71 dep=cf-dep-71',
-          payload: makePayload(),
-        },
-      ],
-    });
-    expect(targets).toHaveLength(1);
-    expect(
-      planPostDeployReminders({
-        targets,
-        trackingIssueCandidates: result,
-        allTrackingIssueComments: [
+  it.each([
+    ['no label', `${TRACKING_ISSUE_MARKER}\r\noperator note`],
+    ['leading blank', `\r\n${renderTrackingIssueBody()}`],
+    ['trailing space', `${TRACKING_ISSUE_MARKER} \r\noperator note`],
+    ['operator note above', `記録を追記します\n${renderTrackingIssueBody()}`],
+    ['operator note below', `${renderTrackingIssueBody()}\n追記`],
+  ])(
+    'preserves reminder history on later pages after an edit: %s',
+    (_, body) => {
+      const unlabelled = {
+        number: 79,
+        title: TRACKING_ISSUE_TITLE,
+        body,
+        user: { login: POST_DEPLOY_BOT_LOGIN },
+        labels: [],
+        state: 'open',
+      };
+      const unrelated = { ...unlabelled, number: 78, body: 'unrelated' };
+      const result = fetchTrackingIssues([POST_DEPLOY_BOT_LOGIN], (args) => {
+        const query = new URL(args[1], 'https://api.github.com').searchParams;
+        const page = query.get('page');
+        expect(query.get('state')).toBe('all');
+        return page === '1'
+          ? [unrelated]
+          : page === '2' && !query.has('labels')
+            ? [unlabelled]
+            : [];
+      });
+      expect(result).toEqual([unlabelled]);
+      const targets = collectActualDeploymentTargets({
+        githubDeployments: [
           {
-            user: { login: POST_DEPLOY_BOT_LOGIN },
-            body: `operator note\n${formatReminderMarker('deploy-run-1', SHA_A)}`,
+            id: 71,
+            sha: SHA_A,
+            environment: DEPLOY_RECORD_ENVIRONMENT,
+            latestState: 'success',
+            latestDescription:
+              'v1 at=2026-12-19T02:00:00Z ver=cf-ver-71 dep=cf-dep-71',
+            payload: makePayload(),
           },
         ],
-      }),
-    ).toEqual([]);
+      });
+      expect(targets).toHaveLength(1);
+      expect(
+        planPostDeployReminders({
+          targets,
+          trackingIssueCandidates: result,
+          allTrackingIssueComments: [
+            {
+              user: { login: POST_DEPLOY_BOT_LOGIN },
+              body: `operator note\n${formatReminderMarker('deploy-run-1', SHA_A)}`,
+            },
+          ],
+        }),
+      ).toEqual([]);
+      expect(
+        planPostDeployReminders({
+          targets,
+          trackingIssueCandidates: result,
+        }),
+      ).toMatchObject([{ kind: 'comment-tracking-issue', issueNumber: 79 }]);
+    },
+  );
+
+  it('ignores copied release notes and fails before reposting when the tracking header is ambiguous', () => {
+    const issue = {
+      number: 17,
+      title: TRACKING_ISSUE_TITLE,
+      body: renderTrackingIssueBody(),
+      user: { login: POST_DEPLOY_BOT_LOGIN },
+    };
     expect(
-      planPostDeployReminders({
-        targets,
-        trackingIssueCandidates: result,
-      }),
-    ).toMatchObject([{ kind: 'comment-tracking-issue', issueNumber: 79 }]);
+      findTrackingIssueCandidates([
+        { ...issue, title: 'Release Watch', body: `お知らせ\n${issue.body}` },
+        { ...issue, body: `> ${TRACKING_ISSUE_MARKER}` },
+        { ...issue, body: `追記\n${issue.body}`, user: { login: 'reader' } },
+      ]),
+    ).toEqual([]);
+    for (const body of [
+      `${issue.body}\n${TRACKING_ISSUE_MARKER}`,
+      issue.body.replace(TRACKING_ISSUE_MARKER, ''),
+    ]) {
+      expect(() => findTrackingIssueCandidates([{ ...issue, body }])).toThrow(
+        '追跡 Issue #17 の識別行を確認してください',
+      );
+    }
   });
 
   it('filters tracking issue candidates strictly and plans empty/deduped/rendered edge cases accurately', () => {

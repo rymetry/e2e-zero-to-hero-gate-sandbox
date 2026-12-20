@@ -165,7 +165,7 @@ describe('checkLivePausedStatus', () => {
     expect(called).toBe(false);
   });
 
-  it.each(['TRUE', 'True', '1', 'yes', 'on', 'tru'])(
+  it.each(['TRUE', 'True', '1', 'yes', 'on', 'tru', '0', 'no', 'off'])(
     'pauses when the variable is %s in either source',
     (value) => {
       const ghJson = (args: string[]) => {

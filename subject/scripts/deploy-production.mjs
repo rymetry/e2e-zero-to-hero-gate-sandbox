@@ -48,6 +48,7 @@ import {
   verifyArtifactManifestBinding,
 } from './lib/deploy-gate.mjs';
 import {
+  apiFailure,
   isGhHttpStatus,
   resolveNextGraphqlCursor,
 } from './lib/release-shared.mjs';
@@ -835,6 +836,9 @@ export function createDeployProductionCli(overrides = {}) {
             })),
           });
         } catch (error) {
+          errorLog(
+            `参照コメント #${ref.commentId} の取得失敗（${apiFailure(error)}）`,
+          );
           commentsById.set(ref.commentId, {
             exists: false,
             body: null,
@@ -851,6 +855,9 @@ export function createDeployProductionCli(overrides = {}) {
         ]);
         runsById.set(ref.runId, { ...run, exists: true });
       } catch (error) {
+        errorLog(
+          `参照 Actions run #${ref.runId} の取得失敗（${apiFailure(error)}）`,
+        );
         runsById.set(ref.runId, {
           exists: false,
           unavailable: !isGhHttpStatus(error, 404),
@@ -1440,33 +1447,62 @@ export function createDeployProductionCli(overrides = {}) {
       headers: { 'cache-control': 'no-cache' },
       redirect: /** @type {const} */ ('error'),
     };
-    try {
-      const response = await fetchImpl(`${baseUrl}/build-info.json`, options);
-      if (response.status === 404) return { sha: null, legacy: 'http-404' };
-      if (response.status !== 200) return { sha: null, legacy: null };
-      if (
-        response.headers
-          .get('content-type')
-          ?.toLowerCase()
-          .startsWith('text/html')
-      ) {
-        const html = await response.text();
-        const root = await fetchImpl(`${baseUrl}/`, options);
-        const sameLegacyHtml =
-          root.status === 200 &&
-          root.headers
-            .get('content-type')
-            ?.toLowerCase()
-            .startsWith('text/html') &&
-          /<html[\s>]/i.test(html) &&
-          html === (await root.text());
-        return { sha: null, legacy: sameLegacyHtml ? 'root-html' : null };
+    /** @param {string} path */
+    async function read(path) {
+      let response;
+      let body;
+      try {
+        response = await fetchImpl(`${baseUrl}${path}`, options);
+        if (response.status === 404 && path === '/build-info.json') return null;
+        if (response.status === 200) body = await response.text();
+      } catch (error) {
+        throw new Error(
+          `BASELINE_PUBLIC_SHA_UNAVAILABLE: 公開 ${path} の通信失敗`,
+          { cause: error },
+        );
       }
-      const json = await response.json();
-      return { sha: isSha40(json?.sha) ? json.sha : null, legacy: null };
-    } catch {
-      return { sha: null, legacy: null };
+      if (body === undefined) {
+        throw new Error(
+          `BASELINE_PUBLIC_SHA_UNAVAILABLE: 公開 ${path} の取得失敗（HTTP ${response.status}）`,
+        );
+      }
+      const html = response.headers
+        .get('content-type')
+        ?.toLowerCase()
+        .startsWith('text/html');
+      return { body, html };
     }
+
+    const info = await read('/build-info.json');
+    if (!info) return { sha: null, legacy: 'http-404' };
+    if (info.html) {
+      const root = await read('/');
+      if (
+        !root?.html ||
+        !/<html[\s>]/i.test(info.body) ||
+        info.body !== root.body
+      ) {
+        throw new Error(
+          'BASELINE_PUBLIC_SHA_INVALID: 公開 /build-info.json がルートと同じ HTML ではありません',
+        );
+      }
+      return { sha: null, legacy: 'root-html' };
+    }
+    let json;
+    try {
+      json = JSON.parse(info.body);
+    } catch (error) {
+      throw new Error(
+        'BASELINE_PUBLIC_SHA_INVALID: 公開 /build-info.json の JSON が不正です',
+        { cause: error },
+      );
+    }
+    if (!isSha40(json?.sha)) {
+      throw new Error(
+        'BASELINE_PUBLIC_SHA_INVALID: 公開 /build-info.json の sha が不正です',
+      );
+    }
+    return { sha: json.sha, legacy: null };
   }
 
   function selectForwardRange(
@@ -1820,13 +1856,10 @@ export function createDeployProductionCli(overrides = {}) {
         ]);
         return;
       }
-      if (
-        expectedHoldEventId !== null &&
-        preHoldState.holdEventId !== expectedHoldEventId
-      ) {
+      if (preHoldState.holdEventId !== expectedHoldEventId) {
         writeGithubOutputs({ outcome: 'aborted' });
         appendSummary([
-          '### Production Deploy: 保留解除 ID 変化のため開始前中止',
+          '### Production Deploy: 保留解除 ID が一致しないため開始前中止 (`HOLD_EVENT_ID_MISMATCH`)',
         ]);
         return;
       }
@@ -1834,7 +1867,7 @@ export function createDeployProductionCli(overrides = {}) {
 
     if (deployMode === 'forward' && candidateKind === 'dependabot-pr') {
       // 途中の依存更新も含めて再照合し、古い候補への繰り下げは許さない。
-      const { selection } = selectForwardRange(
+      const { selection, commitMap, commitsNewestFirst } = selectForwardRange(
         repo,
         liveState.lastDeployed.sha,
         targetSha,
@@ -1843,12 +1876,20 @@ export function createDeployProductionCli(overrides = {}) {
         liveState,
         owners,
       );
+      // 選定した範囲の一部が先に配信されても、未配信の列が稼働版の直後から続くことを確認する。
+      const live = liveState.lastDeployed;
+      const sameOrAdvanced =
+        baseDeployedSha === live.sha ||
+        (live.deployMode === 'forward' &&
+          checkIsAncestor(baseDeployedSha, live.sha, gateDir) === true &&
+          commitMap.get(commitsNewestFirst.at(-1))?.dependabot
+            ?.firstParentSha === live.sha);
       if (
         !selection.eligible ||
         selection.targetSha !== targetSha ||
         selection.kind !== candidateKind ||
         selection.prNumber !== prNumber ||
-        baseDeployedSha !== liveState.lastDeployed.sha
+        !sameOrAdvanced
       ) {
         const reason = selection.eligible
           ? 'DEPENDABOT_CANDIDATE_CHANGED'
@@ -1959,22 +2000,25 @@ export function createDeployProductionCli(overrides = {}) {
         ]);
         return;
       }
-    } else if (
-      fenceHold.blocksDeploy ||
-      (expectedHoldEventId !== null &&
-        fenceHold.holdEventId !== expectedHoldEventId)
-    ) {
-      ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-        state: 'failure',
-        auto_inactive: false,
-        description: 'ABORTED_BY_CONCURRENT_HOLD',
-      });
-      writeGithubOutputs({ outcome: 'aborted' });
-      appendSummary([
-        `### Production Deploy: Dekker フェンスで中止 (Deployment #${depId})`,
-        `- 公開状態: \`${fenceHold.kind}\` (${fenceHold.reason})`,
-      ]);
-      return;
+    } else {
+      const conflict = fenceHold.blocksDeploy
+        ? fenceHold.reason
+        : fenceHold.holdEventId !== expectedHoldEventId
+          ? 'HOLD_EVENT_ID_MISMATCH'
+          : null;
+      if (conflict) {
+        ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
+          state: 'failure',
+          auto_inactive: false,
+          description: 'ABORTED_BY_CONCURRENT_HOLD',
+        });
+        writeGithubOutputs({ outcome: 'aborted' });
+        appendSummary([
+          `### Production Deploy: Dekker フェンスで中止 (Deployment #${depId})`,
+          `- 公開状態: \`${fenceHold.kind}\` (${conflict})`,
+        ]);
+        return;
+      }
     }
 
     // 5. Phase 2: Cloudflare 呼出直前に in_progress (phase=cf-dispatch-started) へ遷移
@@ -2382,7 +2426,9 @@ export function createDeployProductionCli(overrides = {}) {
       legacyReason.length > 0;
     if (publicBuild.sha !== targetSha && !legacyVerified) {
       throw new Error(
-        'BASELINE_PUBLIC_SHA_MISMATCH: 公開 URL の稼働 SHA が取得できないか、入力された SHA が一致しません。旧版に限り確認済みの Workers Builds ID と理由を指定してください',
+        publicBuild.legacy
+          ? 'BASELINE_PUBLIC_SHA_MISMATCH: 旧版のため確認済みの Workers Builds ID と理由を指定してください'
+          : 'BASELINE_PUBLIC_SHA_MISMATCH: 公開 URL の稼働 SHA が入力された SHA と一致しません',
       );
     }
     const baselineShaVerification = legacyVerified
@@ -2500,18 +2546,25 @@ export function createDeployProductionCli(overrides = {}) {
         );
       }
       const sourceRunId = pending.payload.sourceRunId;
-      const run = ghJson(['api', `repos/${repo}/actions/runs/${sourceRunId}`]);
+      let run;
+      try {
+        run = ghJson(['api', `repos/${repo}/actions/runs/${sourceRunId}`]);
+      } catch (error) {
+        const missing = isGhHttpStatus(error, 404);
+        const reason = missing
+          ? 'BASELINE_SOURCE_RUN_MISSING'
+          : 'BASELINE_SOURCE_RUN_UNAVAILABLE';
+        throw new Error(
+          `${reason}: 基準登録 #${pending.databaseId} の実行元 run #${sourceRunId} を取得できません（${missing ? 'HTTP 404' : apiFailure(error)}）。実行元の終了を確認できないため停止を維持します。閲覧権限と run の有無を確認してください。稼働版が同じ場合は元の入力で seed-baseline を再実行できます。`,
+          { cause: error },
+        );
+      }
       if (run?.id !== sourceRunId || run.status !== 'completed') {
         throw new Error(
           'BASELINE_SOURCE_RUN_PENDING: 基準登録の実行元が終了したことを確認できません',
         );
       }
       const { current, version, publicBuild } = await readLiveBaseline();
-      if (!publicBuild.sha && !publicBuild.legacy) {
-        throw new Error(
-          'BASELINE_PUBLIC_SHA_MISMATCH: 公開 URL の稼働版を確認できません',
-        );
-      }
       ghSend(
         'POST',
         `repos/${repo}/deployments/${pending.databaseId}/statuses`,
@@ -2759,7 +2812,10 @@ export function createDeployProductionCli(overrides = {}) {
       liveState = deriveLiveDeploymentState(fetchReleaseDeployments(repo));
       publicSha = await probePublicBuildSha(siteUrl);
       inFlight =
-        liveState.unresolved.length > 0 ||
+        liveState.unresolved.some(
+          (dep) =>
+            dep.sha === publicSha && dep.payload?.targetSha === publicSha,
+        ) ||
         jobs.some(
           (job) =>
             DEPLOY_MUTATING_JOB_NAMES.includes(job.jobName) &&
@@ -2790,6 +2846,10 @@ export function createDeployProductionCli(overrides = {}) {
     if (liveShaDrift && inFlight) {
       lines.push(
         '配信ジョブが実行中、または未確定の Deployment があります。完了または復旧後に稼働 SHA を再照合します。',
+      );
+    } else if (liveShaDrift && liveState.unresolved.length > 0) {
+      lines.push(
+        '> 警告: 公開 URL の稼働 SHA が最新の GitHub 配信記録にも未確定の配信対象にも一致しません。保留管理 Issue を再オープンし、Cloudflare の実配信履歴を確認して承認付き `reconcile` で未確定の記録を解消してください。',
       );
     } else if (liveShaDrift) {
       lines.push(

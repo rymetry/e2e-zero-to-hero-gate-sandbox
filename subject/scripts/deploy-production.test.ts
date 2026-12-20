@@ -3474,7 +3474,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
 });
 
 describe('Cloudflare pagination & completeness guarantee', () => {
-  it('reproduces reviewer scenario: fetches page 2 of /deployments (11 items, total_pages=2), detects CONFLICT_MULTIPLE_MATCHES, writes zero statuses, and throws', async () => {
+  it('fetches page 2 of /deployments (11 items, total_pages=2), detects CONFLICT_MULTIPLE_MATCHES, writes zero statuses, and throws', async () => {
     const requestId = 'fwd-1100-1-333333333333';
     const sent: Array<{ method: string; path: string; payload: unknown }> = [];
     const outputs: Record<string, string> = {};
@@ -5069,13 +5069,22 @@ describe('Cloudflare pagination & completeness guarantee', () => {
   });
 });
 
-describe('accurate baseDeployedSha in consecutive deployments', () => {
-  it('stores liveState.lastDeployed.sha (B) as baseDeployedSha and preserves build-time BASE_DEPLOYED_SHA (A) as candidateBaseDeployedSha', async () => {
+describe('catch-up deployment after approval', () => {
+  const released = makeHoldIssueResponse('RELEASED');
+  async function deploy({
+    before = released,
+    after = released,
+    baseSha = SHA_PREV,
+    expectedHold = 'CE_HOLD_10',
+  } = {}) {
+    const summary: string[] = [];
+    const wrangler: string[][] = [];
+    const cfReads: unknown[] = [];
     const requestId = 'catchup-1200-1-333333333333';
     const { bundleDir, gateDir, manifestSha256 } = prepareBundleAndGateDirs({
       bundleSubdir: 'deploy-bundle',
-      targetSha: SHA_NEW, // C
-      deployMode: 'catchup-deploy',
+      targetSha: SHA_NEW,
+      deployMode: 'catch-up',
       deployRequestId: requestId,
     });
     const sent: Array<{ method: string; path: string; payload: unknown }> = [];
@@ -5088,10 +5097,11 @@ describe('accurate baseDeployedSha in consecutive deployments', () => {
         CLOUDFLARE_API_TOKEN: 'tok-1',
         RELEASE_HOLD_ISSUE_NUMBER: '99',
         RELEASE_OWNERS: 'rymetry',
-        TARGET_SHA: SHA_NEW, // C
-        DEPLOY_MODE: 'catchup-deploy',
+        TARGET_SHA: SHA_NEW,
+        DEPLOY_MODE: 'catch-up',
         DEPLOY_REQUEST_ID: requestId,
-        BASE_DEPLOYED_SHA: SHA_PREV, // A was live at verify-and-build time
+        ...(baseSha && { BASE_DEPLOYED_SHA: baseSha }),
+        EXPECTED_HOLD_EVENT_ID: expectedHold,
         EXPECTED_MANIFEST_SHA256: manifestSha256,
         PRE_RELEASE_DECISION: '公開可能',
         GITHUB_RUN_ID: '1200',
@@ -5102,14 +5112,13 @@ describe('accurate baseDeployedSha in consecutive deployments', () => {
       ghJson: (args) => {
         const query = args.join(' ');
         if (query.includes('issue(number:')) {
-          return makeHoldIssueResponse('RELEASED');
+          return sent.length < 2 ? before : after;
         }
         if (query.includes('deployments(')) {
-          // B deployed first while C was waiting for the exclusive production-deploy lock
           return makeDeploymentsGraphqlResponse([
             makeGraphqlDeploymentNode({
               databaseId: 102,
-              sha: SHA_LIVE, // B
+              sha: SHA_LIVE,
               latestDescription: formatSuccessStatusDescription({
                 cfDeployedAt: '2026-12-19T02:00:00Z',
                 cfVersionId: CF_VER_LIVE,
@@ -5118,7 +5127,7 @@ describe('accurate baseDeployedSha in consecutive deployments', () => {
             }),
             makeGraphqlDeploymentNode({
               databaseId: 101,
-              sha: SHA_PREV, // A
+              sha: SHA_PREV,
               latestDescription: formatSuccessStatusDescription({
                 cfDeployedAt: '2026-12-19T01:00:00Z',
                 cfVersionId: CF_VER_PREV,
@@ -5145,125 +5154,122 @@ describe('accurate baseDeployedSha in consecutive deployments', () => {
       },
       git: () => SHA_NEW,
       checkIsAncestor: () => false,
-      execWrangler: () => {},
-      fetchCloudflareState: async () => ({
-        cfDeployments: [
-          {
-            id: CF_DEP_NEW,
-            createdOn: '2026-12-19T03:01:00Z',
-            message: `deployRequestId=${requestId} mode=catch-up targetSha=${SHA_NEW}`,
-            versions: [{ versionId: CF_VER_NEW, percentage: 100 }],
-          },
-        ],
-        cfVersions: [{ id: CF_VER_NEW, tag: requestId }],
-      }),
+      execWrangler: (args) => wrangler.push(args),
+      fetchCloudflareState: async (query) => {
+        cfReads.push(query);
+        return {
+          cfDeployments: [
+            {
+              id: CF_DEP_NEW,
+              createdOn: '2026-12-19T03:01:00Z',
+              message: `deployRequestId=${requestId} mode=catch-up targetSha=${SHA_NEW}`,
+              versions: [{ versionId: CF_VER_NEW, percentage: 100 }],
+            },
+          ],
+          cfVersions: [{ id: CF_VER_NEW, tag: requestId }],
+        };
+      },
       writeOutputs: (out) => Object.assign(outputs, out),
-      appendSummary: () => {},
+      appendSummary: (lines) => summary.push(...lines),
       now: () => '2026-12-19T03:00:00Z',
     });
 
     await cli.cmdDeploy();
-    expect(outputs.outcome).toBe('success');
-    const createCall = sent.find((s) => s.path === `repos/${REPO}/deployments`);
-    expect(createCall).toBeDefined();
-    if (!createCall) throw new Error('Expected deployment creation call');
-    const depPayload = (
-      createCall.payload as { payload: Record<string, unknown> }
-    ).payload;
-    expect(depPayload.baseDeployedSha).toBe(SHA_LIVE);
-    expect(depPayload.candidateBaseDeployedSha).toBe(SHA_PREV);
+    return { outputs, sent, wrangler, cfReads, summary: summary.join('\n') };
+  }
 
-    // When BASE_DEPLOYED_SHA is omitted, both fall back to liveState.lastDeployed.sha
-    const fallbackRequestId = 'catchup-1201-1-333333333333';
-    const fallbackDirs = prepareBundleAndGateDirs({
-      bundleSubdir: 'deploy-bundle',
-      targetSha: SHA_NEW,
-      deployMode: 'catchup-deploy',
-      deployRequestId: fallbackRequestId,
-    });
-    const fallbackSent: Array<{ path: string; payload: unknown }> = [];
-    const fallbackCli = createDeployProductionCli({
-      env: {
-        GH_REPO: REPO,
-        CLOUDFLARE_ACCOUNT_ID: 'acc-1',
-        CLOUDFLARE_API_TOKEN: 'tok-1',
-        RELEASE_HOLD_ISSUE_NUMBER: '99',
-        RELEASE_OWNERS: 'rymetry',
-        TARGET_SHA: SHA_NEW,
-        DEPLOY_MODE: 'catchup-deploy',
-        DEPLOY_REQUEST_ID: fallbackRequestId,
-        EXPECTED_MANIFEST_SHA256: fallbackDirs.manifestSha256,
-        PRE_RELEASE_DECISION: '公開可能',
-        GITHUB_RUN_ID: '1201',
-        SELF_JOB_NAME: 'deploy',
-        BUNDLE_DIR: fallbackDirs.bundleDir,
-        GATE_DIR: fallbackDirs.gateDir,
-      },
-      ghJson: (args) => {
-        const query = args.join(' ');
-        if (query.includes('issue(number:')) {
-          return makeHoldIssueResponse('RELEASED');
-        }
-        if (query.includes('deployments(')) {
-          return makeDeploymentsGraphqlResponse([
-            makeGraphqlDeploymentNode({
-              databaseId: 102,
-              sha: SHA_LIVE,
-              latestDescription: formatSuccessStatusDescription({
-                cfDeployedAt: '2026-12-19T02:00:00Z',
-                cfVersionId: CF_VER_LIVE,
-                cfDeploymentId: CF_DEP_LIVE,
-              }),
-            }),
-          ]);
-        }
-        if (
-          args[1] === `repos/${REPO}/actions/runs/1201/jobs?per_page=100&page=1`
-        ) {
-          return {
-            jobs: [{ id: 12011, name: 'deploy', status: 'in_progress' }],
-          };
-        }
-        throw new Error(`Unexpected ghJson: ${query}`);
-      },
-      ghSend: (_m, path, payload) => {
-        fallbackSent.push({ path, payload });
-        if (path === `repos/${REPO}/deployments`) {
-          return { id: 1206, sha: SHA_NEW };
-        }
-        return {};
-      },
-      git: () => SHA_NEW,
-      checkIsAncestor: () => false,
-      execWrangler: () => {},
-      fetchCloudflareState: async () => ({
-        cfDeployments: [
-          {
-            id: CF_DEP_NEW,
-            createdOn: '2026-12-19T03:01:00Z',
-            message: `deployRequestId=${fallbackRequestId} mode=catch-up targetSha=${SHA_NEW}`,
-            versions: [{ versionId: CF_VER_NEW, percentage: 100 }],
+  it.each([SHA_PREV, ''])(
+    'records the latest live SHA and preserves the selected base when supplied (%s)',
+    async (baseSha) => {
+      const { outputs, sent, wrangler, cfReads } = await deploy({ baseSha });
+      expect(outputs.outcome).toBe('success');
+      expect(wrangler).toHaveLength(1);
+      expect(cfReads).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        method: 'POST',
+        path: `repos/${REPO}/deployments`,
+        payload: {
+          payload: {
+            deployMode: 'catch-up',
+            baseDeployedSha: SHA_LIVE,
+            candidateBaseDeployedSha: baseSha || SHA_LIVE,
           },
-        ],
-        cfVersions: [{ id: CF_VER_NEW, tag: fallbackRequestId }],
-      }),
-      writeOutputs: () => {},
-      appendSummary: () => {},
-      now: () => '2026-12-19T03:00:00Z',
-    });
+        },
+      });
+    },
+  );
 
-    await fallbackCli.cmdDeploy();
-    const fallbackCreate = fallbackSent.find(
-      (s) => s.path === `repos/${REPO}/deployments`,
-    );
-    expect(fallbackCreate).toBeDefined();
-    if (!fallbackCreate) throw new Error('Expected fallback deployment call');
-    const fallbackPayload = (
-      fallbackCreate.payload as { payload: Record<string, unknown> }
-    ).payload;
-    expect(fallbackPayload.baseDeployedSha).toBe(SHA_LIVE);
-    expect(fallbackPayload.candidateBaseDeployedSha).toBe(SHA_LIVE);
+  const blocked = [
+    { state: makeHoldIssueResponse('OPEN'), reason: 'HOLD_OPEN' },
+    {
+      state: makeHoldIssueResponse('CLOSED_UNTRUSTED'),
+      reason: 'HOLD_CLOSED_UNTRUSTED',
+    },
+    {
+      state: makeHoldIssueResponse('UNAVAILABLE'),
+      reason: 'HOLD_ISSUE_UNAVAILABLE',
+    },
+    {
+      state: makeHoldIssueResponse('RELEASED', 'CE_HOLD_11'),
+      reason: 'HOLD_EVENT_ID_MISMATCH',
+    },
+  ];
+
+  it('refuses a released issue without the selected hold event ID', async () => {
+    const result = await deploy({ expectedHold: '' });
+    expect(result.outputs).toEqual({ outcome: 'aborted' });
+    expect(result.summary).toContain('HOLD_EVENT_ID_MISMATCH');
+    expect(result.sent).toEqual([]);
+    expect(result.wrangler).toEqual([]);
+    expect(result.cfReads).toEqual([]);
   });
+  it.each(blocked)(
+    'aborts before claiming a deployment on $reason',
+    async (test) => {
+      const result = await deploy({ before: test.state });
+      expect(result.outputs).toEqual({ outcome: 'aborted' });
+      expect(result.summary).toContain(test.reason);
+      expect(result.sent).toEqual([]);
+      expect(result.wrangler).toEqual([]);
+      expect(result.cfReads).toEqual([]);
+    },
+  );
+
+  it.each(blocked)(
+    'marks the queued claim as failed before dispatch on $reason',
+    async ({ state, reason }) => {
+      const result = await deploy({ after: state });
+      expect(result.outputs).toEqual({ outcome: 'aborted' });
+      expect(result.summary).toContain(reason);
+      expect(result.sent).toEqual([
+        {
+          method: 'POST',
+          path: `repos/${REPO}/deployments`,
+          payload: expect.objectContaining({ ref: SHA_NEW }),
+        },
+        {
+          method: 'POST',
+          path: `repos/${REPO}/deployments/1205/statuses`,
+          payload: {
+            state: 'queued',
+            auto_inactive: false,
+            description: 'v1 phase=pre-fence',
+          },
+        },
+        {
+          method: 'POST',
+          path: `repos/${REPO}/deployments/1205/statuses`,
+          payload: {
+            state: 'failure',
+            auto_inactive: false,
+            description: 'ABORTED_BY_CONCURRENT_HOLD',
+          },
+        },
+      ]);
+      expect(result.wrangler).toEqual([]);
+      expect(result.cfReads).toEqual([]);
+    },
+  );
 });
 
 describe('Initial production baseline', () => {
@@ -5282,6 +5288,7 @@ describe('Initial production baseline', () => {
     failStatus = false,
     createdId = 999,
     runStatus = 'completed',
+    runError = undefined as Error | undefined,
     restStatuses = undefined as unknown,
     fetchImpl = (async () =>
       makeJsonResponse({ sha: publicSha })) as typeof fetch,
@@ -5306,6 +5313,7 @@ describe('Initial production baseline', () => {
         const url = args[1];
         if (url === 'graphql') return makeDeploymentsGraphqlResponse(records);
         if (url === `repos/${REPO}/actions/runs/700`) {
+          if (runError) throw runError;
           return { id: 700, status: runStatus };
         }
         const deployment = records.find((record) =>
@@ -5495,6 +5503,32 @@ describe('Initial production baseline', () => {
       });
       await expect(attempt.cli.cmdReconcile()).rejects.toThrow(/BASELINE_/);
       expect(attempt.sent).toEqual([]);
+    },
+  );
+
+  it.each([
+    [404, 'BASELINE_SOURCE_RUN_MISSING'],
+    [403, 'BASELINE_SOURCE_RUN_UNAVAILABLE'],
+    [502, 'BASELINE_SOURCE_RUN_UNAVAILABLE'],
+  ] as const)(
+    'keeps an unconfirmed baseline on source run HTTP %i',
+    async (status, code) => {
+      const { record } = await interruptedBaseline();
+      const attempt = seed({
+        ...changed,
+        input: reconcileInput,
+        records: [record],
+        runError: Object.assign(new Error('gh'), {
+          stderr: `gh: private text (HTTP ${status})`,
+        }),
+      });
+      await expect(attempt.cli.cmdReconcile()).rejects.toThrow(
+        new RegExp(
+          `^${code}: 基準登録 #999 の実行元 run #700 .*HTTP ${status}.*停止を維持`,
+        ),
+      );
+      expect(attempt.sent).toEqual([]);
+      expect(attempt.outputs).toEqual({});
     },
   );
 
@@ -5852,12 +5886,34 @@ describe('Initial production baseline', () => {
     },
     {
       fetchImpl: async () => new Response('', { status: 403 }),
+      error: /BASELINE_PUBLIC_SHA_UNAVAILABLE: .*HTTP 403/,
       input: legacyInput,
     },
     {
       fetchImpl: async () => {
         throw new Error('network error');
       },
+      error: /BASELINE_PUBLIC_SHA_UNAVAILABLE: .*通信失敗/,
+      input: legacyInput,
+    },
+    {
+      fetchImpl: async () => new Response('broken json'),
+      error: /BASELINE_PUBLIC_SHA_INVALID: .*JSON/,
+      input: legacyInput,
+    },
+    {
+      fetchImpl: async () => new Response('', { status: 502 }),
+      error: /BASELINE_PUBLIC_SHA_UNAVAILABLE: .*HTTP 502/,
+      input: legacyInput,
+    },
+    {
+      fetchImpl: async (url: Parameters<typeof fetch>[0]) =>
+        String(url).endsWith('/build-info.json')
+          ? new Response('<html>home</html>', {
+              headers: { 'content-type': 'text/html' },
+            })
+          : new Response('', { status: 503 }),
+      error: /BASELINE_PUBLIC_SHA_UNAVAILABLE: .*HTTP 503/,
       input: legacyInput,
     },
     {
@@ -5866,6 +5922,7 @@ describe('Initial production baseline', () => {
     },
     {
       fetchImpl: async () => makeJsonResponse({ unknown: true }),
+      error: /BASELINE_PUBLIC_SHA_INVALID: .*sha/,
       input: legacyInput,
     },
     {
@@ -5877,13 +5934,14 @@ describe('Initial production baseline', () => {
           { headers: { 'content-type': 'text/html' } },
         ),
       input: legacyInput,
+      error: /BASELINE_PUBLIC_SHA_INVALID: .*HTML/,
     },
   ])(
     'refuses an unverified or mismatched SHA even with a legacy evidence input: %j',
     async (options) => {
       const { cli, sent } = seed(options);
       await expect(cli.cmdSeedBaseline()).rejects.toThrow(
-        /BASELINE_PUBLIC_SHA_MISMATCH/,
+        options.error ?? /BASELINE_PUBLIC_SHA_MISMATCH/,
       );
       expect(sent).toEqual([]);
     },
@@ -7360,9 +7418,15 @@ describe('Periodic reconciliation alerts', () => {
       expect(writes).toEqual([]);
     },
   );
-  it.each([SHA_LIVE, SHA_OTHER])(
-    'fails the job on a live SHA mismatch (%s)',
-    async (publicSha) => {
+  it.each([
+    { publicSha: SHA_LIVE },
+    { publicSha: SHA_OTHER },
+    { publicSha: SHA_OTHER, unresolved: SHA_NEW },
+    { publicSha: SHA_OTHER, unresolved: SHA_NEW, payloadTargetSha: SHA_OTHER },
+    { publicSha: SHA_OTHER, unresolved: SHA_OTHER, payloadTargetSha: SHA_NEW },
+  ])(
+    'reports drift even with an unrelated unresolved deployment (%j)',
+    async ({ publicSha, unresolved, payloadTargetSha }) => {
       const summary: string[] = [];
       const writes: unknown[] = [];
       const cli = createDeployProductionCli({
@@ -7378,6 +7442,17 @@ describe('Periodic reconciliation alerts', () => {
             ? makeHoldIssueResponse('OPEN')
             : makeDeploymentsGraphqlResponse([
                 makeGraphqlDeploymentNode({ databaseId: 100, sha: SHA_LIVE }),
+                ...(unresolved
+                  ? [
+                      makeGraphqlDeploymentNode({
+                        databaseId: 101,
+                        sha: unresolved,
+                        payloadTargetSha,
+                        latestState: 'IN_PROGRESS',
+                        claimedAt: '2026-12-19T01:10:00Z',
+                      }),
+                    ]
+                  : []),
               ]);
         },
         ghSend: (...args) => {
@@ -7393,7 +7468,12 @@ describe('Periodic reconciliation alerts', () => {
           /LIVE_SHA_DRIFT/,
         );
         expect(summary.join('\n')).toContain('保留管理 Issue を再オープン');
-        expect(summary.join('\n')).toContain('未確定 Deployment がない場合');
+        if (unresolved) {
+          expect(summary.join('\n')).toContain('未確定 Deployment (#101)');
+          expect(summary.join('\n')).toContain('reconcile');
+          expect(summary.join('\n')).not.toContain('rollback');
+        } else
+          expect(summary.join('\n')).toContain('未確定 Deployment がない場合');
       } else {
         await cli.cmdReadonlyReconcile();
         expect(summary.join('\n')).not.toContain('保留管理 Issue を再オープン');
@@ -7409,18 +7489,33 @@ describe('Forward release', () => {
     'dependabot-success',
     'dependabot-ci-failed',
     'dependabot-pr-changed',
+    'dependabot-advanced',
+    'dependabot-advanced-ci-failed',
+    'dependabot-advanced-hold',
+    'dependabot-advanced-manual',
+    'dependabot-advanced-rollback',
+    'dependabot-advanced-unknown-ancestry',
+    'dependabot-advanced-outside',
+    'dependabot-rewound',
+    'dependabot-rewound-unverified',
     'missing-kind',
     'merge-mismatch',
     'ci-failed',
     'wrong-run',
     'deleted',
     'lookup-error',
+    'history-error',
     'changed-comment',
     'no-hash',
     'held-comment',
   ])('rechecks evidence before calling Cloudflare (%s)', async (scenario) => {
     let selected = false;
     const dependency = scenario.startsWith('dependabot-');
+    const advanced = scenario.startsWith('dependabot-advanced');
+    const rewound = scenario.startsWith('dependabot-rewound');
+    const firstHead = '5'.repeat(40);
+    const firstTree = '6'.repeat(40);
+    const firstBase = advanced ? SHA_PREV : SHA_LIVE;
     const lock = (v: string) => ({
       lockfileVersion: '9.0',
       settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
@@ -7437,6 +7532,7 @@ describe('Forward release', () => {
       snapshots: {},
     });
     const summary: string[] = [];
+    const errors: unknown[] = [];
     const evidence = [
       '| 項目 | 内容 |',
       '| --- | --- |',
@@ -7474,6 +7570,7 @@ describe('Forward release', () => {
       deployRequestId: requestId,
     });
     const config = {
+      errorLog: (error: unknown) => errors.push(error),
       fetchLiveDependabotPrContext: (_repo: string, number: number) => ({
         resolvedTagShas: {},
         pr: {
@@ -7483,8 +7580,8 @@ describe('Forward release', () => {
           autoMerge: null,
           mergeableState: null,
           changedFilesCount: 2,
-          baseSha: SHA_LIVE,
-          headSha: SHA_OTHER,
+          baseSha: number === 41 ? SHA_PREV : SHA_LIVE,
+          headSha: number === 41 ? firstHead : SHA_OTHER,
           state: 'closed',
           merged: true,
           draft: false,
@@ -7495,7 +7592,7 @@ describe('Forward release', () => {
         },
         commits: [
           {
-            sha: SHA_OTHER,
+            sha: number === 41 ? firstHead : SHA_OTHER,
             authorLogin: 'dependabot[bot]',
             authorType: 'Bot',
             committerLogin: 'web-flow',
@@ -7518,7 +7615,7 @@ describe('Forward release', () => {
         if (query.includes('/actions/runs/666')) {
           if (selected && scenario === 'deleted') throw new Error('HTTP 404');
           if (selected && scenario === 'lookup-error')
-            throw new Error('HTTP 502');
+            throw new Error('private text (HTTP 502)');
           return {
             repository: { full_name: REPO },
             head_sha: SHA_OTHER,
@@ -7535,6 +7632,12 @@ describe('Forward release', () => {
             node_id: 'C_111',
             issue_url: `https://api.github.com/repos/${REPO}/issues/${pullNumber}`,
           };
+        if (
+          query.includes('node(id:') &&
+          selected &&
+          scenario === 'history-error'
+        )
+          throw new Error('private text (HTTP 403)');
         if (query.includes('node(id:'))
           return {
             data: {
@@ -7554,11 +7657,49 @@ describe('Forward release', () => {
             },
           };
         if (query.includes('issue(number:'))
-          return makeHoldIssueResponse('RELEASED');
-        if (query.includes('deployments('))
-          return makeDeploymentsGraphqlResponse([
-            makeGraphqlDeploymentNode({ databaseId: 100, sha: SHA_LIVE }),
-          ]);
+          return makeHoldIssueResponse(
+            'RELEASED',
+            selected && scenario === 'dependabot-advanced-hold'
+              ? 'CE_HOLD_11'
+              : 'CE_HOLD_10',
+          );
+        if (query.includes('deployments(')) {
+          const sha = !selected
+            ? firstBase
+            : rewound
+              ? SHA_PREV
+              : scenario === 'dependabot-advanced-outside'
+                ? SHA_OTHER
+                : SHA_LIVE;
+          const current = makeGraphqlDeploymentNode({ databaseId: 100, sha });
+          if (selected && scenario === 'dependabot-advanced-manual') {
+            current.payload = JSON.stringify({
+              ...JSON.parse(current.payload),
+              deployMode: 'catch-up',
+            });
+          }
+          if (selected && scenario === 'dependabot-advanced-rollback') {
+            current.payload = JSON.stringify({
+              ...JSON.parse(current.payload),
+              deployMode: 'rollback',
+              rollbackFromSha: SHA_NEW,
+            });
+          }
+          return makeDeploymentsGraphqlResponse([current]);
+        }
+        if (query.includes(`/commits/${SHA_LIVE}/pulls?`))
+          return selected && scenario === 'dependabot-rewound-unverified'
+            ? []
+            : [
+                {
+                  merge_commit_sha: SHA_LIVE,
+                  base: { ref: 'main', sha: SHA_PREV },
+                  head: { sha: firstHead },
+                  merged_at: '2026-12-19T02:15:00Z',
+                  user: { login: 'dependabot[bot]', type: 'Bot' },
+                  number: 41,
+                },
+              ];
         if (query.includes(`/commits/${SHA_NEW}/pulls?`))
           return [
             {
@@ -7601,6 +7742,21 @@ describe('Forward release', () => {
               },
             },
           };
+        if (query.includes(`/git/commits/${firstHead}`))
+          return { tree: { sha: firstTree } };
+        if (query.includes(`/commits/${firstHead}/check-runs?`))
+          return {
+            check_runs: [
+              {
+                id: 497,
+                name: 'check',
+                app: { id: 15368 },
+                head_sha: firstHead,
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ],
+          };
         if (query.includes(`/git/commits/${SHA_OTHER}`))
           return { tree: { sha: treeSha } };
         if (query.includes(`/commits/${SHA_OTHER}/check-runs?`))
@@ -7626,14 +7782,34 @@ describe('Forward release', () => {
         throw new Error(`Unexpected ghJson: ${query}`);
       },
       git: (args: string[]) => {
-        if (args[0] === 'rev-list') return SHA_NEW;
+        if (args[0] === 'rev-list') {
+          if (args[2] === `${SHA_PREV}..${SHA_NEW}`)
+            return `${SHA_NEW}\n${SHA_LIVE}`;
+          if (args[2] === `${SHA_LIVE}..${SHA_NEW}`) return SHA_NEW;
+          if (args[2] === `${SHA_OTHER}..${SHA_NEW}`) return SHA_NEW;
+        }
+        if (args[1] === `${SHA_LIVE}^1`) return SHA_PREV;
+        if (args[1] === `${SHA_LIVE}^{tree}`) return firstTree;
         if (args[1] === 'HEAD') return SHA_NEW;
         if (args[1] === `${SHA_NEW}^1`) return SHA_LIVE;
         if (args[1] === `${SHA_NEW}^{tree}`) return treeSha;
         throw new Error(`Unexpected git: ${args.join(' ')}`);
       },
-      checkIsAncestor: (a: string, b: string) =>
-        a === b || (a === SHA_LIVE && b === SHA_NEW),
+      checkIsAncestor: (a: string, b: string) => {
+        if (
+          a === SHA_PREV &&
+          b === SHA_LIVE &&
+          selected &&
+          scenario === 'dependabot-advanced-unknown-ancestry'
+        )
+          return null;
+        return (
+          a === b ||
+          (a === SHA_LIVE && b === SHA_NEW) ||
+          (a === SHA_PREV && [SHA_LIVE, SHA_OTHER, SHA_NEW].includes(b)) ||
+          (a === SHA_OTHER && b === SHA_NEW)
+        );
+      },
       ghSend: (_m: string, path: string, payload: unknown) => {
         sent.push({ path, payload });
         return path === `repos/${REPO}/deployments`
@@ -7674,7 +7850,7 @@ describe('Forward release', () => {
       deploy_request_id: requestId,
       pr_number: String(pullNumber),
       candidate_kind: dependency ? 'dependabot-pr' : 'normal-pr',
-      base_deployed_sha: SHA_LIVE,
+      base_deployed_sha: firstBase,
       hold_event_id: 'CE_HOLD_10',
       pre_release_decision: '公開可能',
     });
@@ -7702,7 +7878,11 @@ describe('Forward release', () => {
         GATE_DIR: built.gateDir,
       },
     }).cmdDeploy();
-    if (scenario !== 'success' && scenario !== 'dependabot-success') {
+    if (
+      !['success', 'dependabot-success', 'dependabot-advanced'].includes(
+        scenario,
+      )
+    ) {
       if (scenario === 'missing-kind')
         await expect(deploy).rejects.toThrow(/CANDIDATE_KIND/);
       else if (scenario === 'merge-mismatch')
@@ -7718,14 +7898,31 @@ describe('Forward release', () => {
               'ci-failed': 'REQUIRED_CI_CHECK_NOT_PASSED',
               'dependabot-ci-failed': 'REQUIRED_CI_CHECK_NOT_PASSED',
               'dependabot-pr-changed': 'DEPENDABOT_CANDIDATE_CHANGED',
+              'dependabot-advanced-ci-failed': 'REQUIRED_CI_CHECK_NOT_PASSED',
+              'dependabot-advanced-hold': 'HOLD_EVENT_ID_MISMATCH',
+              'dependabot-advanced-manual': 'DEPENDABOT_CANDIDATE_CHANGED',
+              'dependabot-advanced-rollback': 'DEPENDABOT_ROLLED_BACK_RANGE',
+              'dependabot-advanced-unknown-ancestry':
+                'DEPENDABOT_CANDIDATE_CHANGED',
+              'dependabot-advanced-outside': 'DEPENDABOT_CANDIDATE_CHANGED',
+              'dependabot-rewound': 'DEPENDABOT_CANDIDATE_CHANGED',
+              'dependabot-rewound-unverified':
+                'UNVERIFIED_NON_DEPENDABOT_IN_RANGE',
               'wrong-run': 'EVIDENCE_RUN_TARGET_MISMATCH',
               'lookup-error': 'EVIDENCE_RUN_UNAVAILABLE',
+              'history-error': 'EVIDENCE_COMMENT_UNAVAILABLE',
               deleted: 'EVIDENCE_RUN_MISSING',
               'held-comment': 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
             } as Record<string, string>
           )[scenario],
         );
       }
+      if (scenario === 'lookup-error')
+        expect(errors).toEqual([
+          '参照 Actions run #666 の取得失敗（HTTP 502）',
+        ]);
+      if (scenario === 'history-error')
+        expect(errors).toEqual(['参照コメント #111 の取得失敗（HTTP 403）']);
       expect(wranglerCalls).toEqual([]);
       expect(sent).toEqual([]);
       return;
@@ -7759,7 +7956,7 @@ describe('Forward release', () => {
             deployRequestId: requestId,
             targetSha: SHA_NEW,
             baseDeployedSha: SHA_LIVE,
-            candidateBaseDeployedSha: SHA_LIVE,
+            candidateBaseDeployedSha: firstBase,
             prNumber: pullNumber,
             preReleaseDecision: '公開可能',
             notifyPostDeploy: true,

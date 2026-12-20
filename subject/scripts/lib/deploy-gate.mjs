@@ -692,6 +692,31 @@ export function verifyReferencedEvidence(refs, ctx) {
 }
 
 /**
+ * 判定後に別の配信が記録版から base までの範囲を進めた場合も許可する。
+ * 案内で確認できない条件は null で返し、配信側では true のときだけ許可する。
+ * @param {{
+ *   recordedSha: string, liveSha: string, baseSha: string,
+ *   liveDeployedMs: number | null, decisionEstablishedMs?: number,
+ *   isAncestorFn: (ancestorSha: string, descendantSha: string) => boolean | null,
+ * }} input
+ */
+export function matchesRecordedDeployment({
+  recordedSha,
+  liveSha,
+  baseSha,
+  liveDeployedMs,
+  decisionEstablishedMs,
+  isAncestorFn,
+}) {
+  if (recordedSha === liveSha) return true;
+  if (liveDeployedMs === null || decisionEstablishedMs === undefined)
+    return null;
+  if (!(liveDeployedMs > decisionEstablishedMs)) return false;
+  const forward = isAncestorFn(recordedSha, liveSha);
+  return forward === true ? isAncestorFn(liveSha, baseSha) : forward;
+}
+
+/**
  * 通常 PR のマージ結果が自動本番配信条件をすべて満たすか検証する。
  * Squash・Merge commit の両方で実マージ第一親・PR head・tree 一致・累積差分を照合する。
  * 単独のオーナーコメントは正式な取消条件に含めない（注意喚起のみ）。
@@ -930,13 +955,16 @@ export function evaluateNormalPrRelease({
     return { ok: false, reason: evCheck.reason, intentionalSkip: false };
   }
 
-  const exactLastDep = memo.lastDeployedSha === liveState.lastDeployed.sha;
-  const concurrentRaceOk =
-    !exactLastDep &&
-    isAncestorFn(memo.lastDeployedSha, liveState.lastDeployed.sha) === true &&
-    isAncestorFn(liveState.lastDeployed.sha, pr.baseSha) === true &&
-    liveState.lastDeployed.cfDeployedMs > tsCheck.decisionEstablishedMs;
-  if (!exactLastDep && !concurrentRaceOk) {
+  if (
+    matchesRecordedDeployment({
+      recordedSha: memo.lastDeployedSha,
+      liveSha: liveState.lastDeployed.sha,
+      baseSha: pr.baseSha,
+      liveDeployedMs: liveState.lastDeployed.cfDeployedMs,
+      decisionEstablishedMs: tsCheck.decisionEstablishedMs,
+      isAncestorFn,
+    }) !== true
+  ) {
     return {
       ok: false,
       reason: 'STALE_LAST_DEPLOYED_SHA',
