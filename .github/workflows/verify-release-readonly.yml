@@ -82,7 +82,7 @@ jobs:
               });
               console.log({id:run.id,related:run.pull_requests.length,reason:r.reason});
               if (!r.ok) throw new Error(r.reason);
-              JS
+          JS
               ;;
             deploy-production)
               DEPLOY_MODE=auto node scripts/deploy-production.mjs verify-and-build
