@@ -1313,7 +1313,7 @@ describe('planPostDeployReminders & renderReminderComment', () => {
     const unlabelled = {
       number: 79,
       title: TRACKING_ISSUE_TITLE,
-      body: `operator note ${TRACKING_ISSUE_MARKER}`,
+      body: `${TRACKING_ISSUE_MARKER}\r\noperator note`,
       user: { login: POST_DEPLOY_BOT_LOGIN },
       labels: [],
       state: 'open',
@@ -1393,6 +1393,18 @@ describe('planPostDeployReminders & renderReminderComment', () => {
         {
           number: 13,
           title: 'prefixed marker',
+          body: `<!-- release-watch:report -->\n${TRACKING_ISSUE_MARKER}`,
+          user: { login: POST_DEPLOY_BOT_LOGIN },
+        },
+        {
+          number: 18,
+          title: 'marker with suffix',
+          body: `${TRACKING_ISSUE_MARKER} quoted`,
+          user: { login: POST_DEPLOY_BOT_LOGIN },
+        },
+        {
+          number: 19,
+          title: 'quoted',
           body: `intro\n${TRACKING_ISSUE_MARKER}`,
           user: { login: POST_DEPLOY_BOT_LOGIN },
         },
@@ -1423,7 +1435,7 @@ describe('planPostDeployReminders & renderReminderComment', () => {
       ],
       ['', '  ', `  ${POST_DEPLOY_BOT_LOGIN}  `, '  rymetry  '],
     );
-    expect(filtered.map((issue) => issue.number)).toEqual([10, 11, 13]);
+    expect(filtered.map((issue) => issue.number)).toEqual([10, 11]);
 
     // Empty targets produces no actions even when multiple tracking issues exist
     expect(

@@ -2464,6 +2464,7 @@ describe('evaluateDependabotPolicy security gates', () => {
       });
       expect(res.eligible).toBe(false);
       expect(res.reasonCode).toBe('UNVERIFIED_OR_FOREIGN_COMMIT');
+      expect(res.message).not.toContain('@dependabot rebase');
     }
   });
 

@@ -2,18 +2,15 @@
 // 外部 I/O（gh / git / fs / process / fetch）を持たず、入口スクリプトから受け取ったデータだけで決定論的に判定する。
 
 import {
-  classifyUnverifiedItems,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   evaluateHoldIssue,
   evaluateMemoForRelease,
   extractRealCfDeploymentMeta,
-  hasEvidenceFailureSignal,
   isNoneOrEmptyValue,
   isPlaceholderText,
   isSha40,
   isTrustedOwner,
-  matchesEvidenceComment,
   matchesEvidenceRun,
   parseCanonicalPrMemo,
   parseDeploymentPayload,
@@ -22,16 +19,15 @@ import {
   stripVisibleMarkdownIgnoredRegions,
   TEMPLATE_PLACEHOLDER_PATTERN,
   validateCanonicalMemoContent,
+  verifyEvidenceComment,
   verifyEvidenceCommentBody,
 } from './release-shared.mjs';
 
 export {
-  classifyUnverifiedItems,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   evaluateHoldIssue,
   extractRealCfDeploymentMeta,
-  hasEvidenceFailureSignal,
   isNoneOrEmptyValue,
   isPlaceholderText,
   isSha40,
@@ -198,6 +194,77 @@ export function formatSuccessStatusDescription({
     );
   }
   return text;
+}
+
+/**
+ * 初回登録だけは成功履歴がないため、稼働版の導出で除外される失敗・不明レコードも全件検査する。
+ * @param {readonly {
+ *   databaseId: number, environment: string, sha: string,
+ *   payload: Record<string, any> | null,
+ *   latestState: string | null, latestDescription: string | null,
+ * }[]} records
+ */
+export function selectPendingBaseline(records) {
+  const ids = new Set();
+  let pending = null;
+  for (const record of records) {
+    const { databaseId, sha, payload, latestState, latestDescription } = record;
+    const deployed = parseStrictIsoMs(payload?.cfDeployedAt);
+    const claimed = parseStrictIsoMs(payload?.claimedAt);
+    const validVerification =
+      payload?.baselineShaVerification === 'public-build-info'
+        ? payload.legacyBaselineBuildId === undefined &&
+          payload.legacyBuildInfoEvidence === undefined &&
+          payload.reason === undefined
+        : payload?.baselineShaVerification === 'legacy-build-record' &&
+          typeof payload.legacyBaselineBuildId === 'string' &&
+          /^[A-Za-z0-9_-]+$/.test(payload.legacyBaselineBuildId) &&
+          ['http-404', 'root-html'].includes(payload.legacyBuildInfoEvidence) &&
+          typeof payload.reason === 'string' &&
+          payload.reason.trim().length > 0;
+    if (
+      record.environment !== DEPLOY_RECORD_ENVIRONMENT ||
+      !Number.isSafeInteger(databaseId) ||
+      databaseId <= 0 ||
+      ids.has(databaseId) ||
+      !isSha40(sha) ||
+      payload?.schema !== DEPLOY_RECORD_SCHEMA ||
+      payload.deployMode !== 'baseline' ||
+      payload.targetSha !== sha ||
+      payload.deployRequestId !== `baseline-${sha.slice(0, 12)}` ||
+      payload.baseDeployedSha !== null ||
+      payload.preReleaseDecision !== '未確認' ||
+      payload.notifyPostDeploy !== false ||
+      !Number.isSafeInteger(payload.sourceRunId) ||
+      payload.sourceRunId <= 0 ||
+      deployed === null ||
+      claimed === null ||
+      deployed > claimed ||
+      ![payload.cfDeploymentId, payload.cfVersionId].every(
+        (id) => typeof id === 'string' && /^\S+$/.test(id),
+      ) ||
+      !validVerification
+    ) {
+      throw new Error(
+        'BASELINE_ALREADY_REGISTERED: 基準登録以外または不正な履歴があります',
+      );
+    }
+    ids.add(databaseId);
+    if (
+      latestState === 'FAILURE' &&
+      /^v1 reconciled=baseline-not-registered run=[1-9]\d*$/.test(
+        latestDescription ?? '',
+      )
+    )
+      continue;
+    if (latestState !== null || pending !== null) {
+      throw new Error(
+        'BASELINE_ALREADY_REGISTERED: 成功済み、複数の未確定、または不明な状態の履歴があります',
+      );
+    }
+    pending = record;
+  }
+  return pending;
 }
 
 /**
@@ -485,10 +552,10 @@ export function resolveExplicitDecisionTimestamp({
  *     lastEditedAt: string | null,
  *     edits: readonly { editor: string | null, deletedAt: string | null, createdAt: string | null }[],
  *     editsTotalCount: number,
- *     body: string | null, issue_url?: string,
+ *     body: string | null, issue_url?: string, unavailable?: boolean,
  *   }>,
  *   prNumber: number, headSha: string,
- *   runsById: ReadonlyMap<number, { exists: boolean, status: string | null, conclusion: string | null, head_sha?: string, pull_requests?: Array<{number:number}> }>,
+ *   runsById: ReadonlyMap<number, { exists: boolean, status: string | null, conclusion: string | null, head_sha?: string, repository?: {full_name?:string}, path?: string, event?: string, unavailable?: boolean }>,
  *   owners: readonly string[],
  *   mergedMs: number,
  * }} ctx
@@ -497,6 +564,12 @@ export function verifyReferencedEvidence(refs, ctx) {
   for (const ref of refs) {
     if (ref.kind === 'comment') {
       const comment = ctx.commentsById.get(ref.commentId);
+      if (comment?.unavailable)
+        return {
+          ok: false,
+          reason: 'EVIDENCE_COMMENT_UNAVAILABLE',
+          detail: '参照コメントを取得できません',
+        };
       if (comment?.exists !== true || typeof comment.body !== 'string') {
         return {
           ok: false,
@@ -563,32 +636,26 @@ export function verifyReferencedEvidence(refs, ctx) {
           detail: `参照証跡コメント #issuecomment-${ref.commentId} がマージ後に作成されています`,
         };
       }
-      const commentBodyCheck = verifyEvidenceCommentBody(comment.body);
-      if (!commentBodyCheck.ok) {
-        if (commentBodyCheck.reason === 'EVIDENCE_COMMENT_EMPTY') {
-          return {
-            ok: false,
-            reason: 'EVIDENCE_COMMENT_EMPTY',
-            detail: `参照証跡コメント #issuecomment-${ref.commentId} に可視本文がありません`,
-          };
-        }
+      const check = verifyEvidenceComment(comment, ctx);
+      if (!check.ok) {
         return {
-          ok: false,
-          reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-          detail: `参照証跡コメント #issuecomment-${ref.commentId} に不合格・失効または公開前必須の未検証が含まれます`,
-        };
-      }
-      if (!matchesEvidenceComment(comment, ctx)) {
-        return {
-          ok: false,
-          reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-          detail: '参照コメントの PR・head SHA・公開前必須結果が一致しません',
+          ...check,
+          detail:
+            check.reason === 'EVIDENCE_COMMENT_EMPTY'
+              ? `参照証跡コメント #issuecomment-${ref.commentId} に可視本文がありません`
+              : `参照証跡コメント #issuecomment-${ref.commentId} の PR・head SHA・公開前必須結果・公開前判定を確認してください`,
         };
       }
       continue;
     }
 
     const run = ctx.runsById.get(ref.runId);
+    if (run?.unavailable)
+      return {
+        ok: false,
+        reason: 'EVIDENCE_RUN_UNAVAILABLE',
+        detail: '参照 Actions run を取得できません',
+      };
     if (run?.exists !== true) {
       return {
         ok: false,
@@ -596,15 +663,18 @@ export function verifyReferencedEvidence(refs, ctx) {
         detail: `参照 Actions run #${ref.runId} が存在しません`,
       };
     }
-    if (
-      run.status !== 'completed' ||
-      run.conclusion !== 'success' ||
-      !matchesEvidenceRun(run, ctx)
-    ) {
+    if (run.status !== 'completed' || run.conclusion !== 'success') {
       return {
         ok: false,
         reason: 'EVIDENCE_RUN_NOT_SUCCESS',
         detail: `参照 Actions run #${ref.runId} が成功していません (${run.status}/${run.conclusion})`,
+      };
+    }
+    if (!matchesEvidenceRun(run, ref.repo, ctx.headSha)) {
+      return {
+        ok: false,
+        reason: 'EVIDENCE_RUN_TARGET_MISMATCH',
+        detail: '参照 Actions run の対象が一致しません',
       };
     }
   }
@@ -1744,6 +1814,7 @@ export function decideNextCloudflarePage({
  *   holdState: ReturnType<typeof evaluateHoldIssue>,
  * }} input
  */
+// mutator-critical
 export function evaluateManualDeployHoldGate({ mode, holdState }) {
   if (mode === 'early-deploy') {
     if (holdState.kind !== 'OPEN') {

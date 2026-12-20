@@ -44,7 +44,7 @@ on:
         required: false
         default: ''
       reason:
-        description: '実行理由（catch-up / early-deploy / rollback / 手動 reconcile / 旧版 seed-baseline で必須）'
+        description: '実行理由（catch-up / early-deploy / rollback で必須。手動 reconcile と旧版 seed-baseline は確認根拠を含める）'
         type: string
         required: false
         default: ''
@@ -54,7 +54,7 @@ on:
         required: false
         default: false
       target_deployment_id:
-        description: 'reconcile で confirm_not_deployed_on_cloudflare=true 時に未配信解消する単一 GitHub Deployment ID'
+        description: 'reconcile で未成立の基準登録または未配信を解消する単一 GitHub Deployment ID'
         type: string
         required: false
         default: ''

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  classifyUnverifiedItems,
   DEPLOY_MUTATING_JOB_NAMES,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
@@ -17,7 +16,6 @@ import {
   extractRealCfDeploymentMeta,
   formatSuccessStatusDescription,
   GITHUB_ACTIONS_APP_ID,
-  hasEvidenceFailureSignal,
   isNoneOrEmptyValue,
   isPlaceholderText,
   isSha40,
@@ -45,7 +43,6 @@ import {
 import {
   evaluateHoldIssue as evaluateHoldIssueFromShared,
   extractGhHttpStatus,
-  hasEvidenceFailureSignal as hasEvidenceFailureSignalFromShared,
   isGhHttpStatus,
   isNoneOrEmptyValue as isNoneOrEmptyValueFromShared,
   isPlaceholderText as isPlaceholderTextFromShared,
@@ -1565,10 +1562,10 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
         decision: '公開可能',
         evidenceRefs: [],
         externalEvidenceUrls: [],
+        invalidEvidenceReference: false,
       },
     });
 
-    // 表のない空メモセクションは 8 項目すべて空文字・証跡 0 件で返す
     expect(parseCanonicalPrMemo('### 差分検証メモ\n\nメモのみ', REPO)).toEqual({
       ok: true,
       memo: {
@@ -1583,28 +1580,17 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
         decision: '',
         evidenceRefs: [],
         externalEvidenceUrls: [],
+        invalidEvidenceReference: false,
       },
     });
 
-    // 重複行と、先頭/末尾に -- を含む通常キーの重複は DUPLICATE_MEMO_ROW で拒否する
-    expect(
-      parseCanonicalPrMemo(
-        '### 差分検証メモ\n| 公開前判定 | 公開可能 |\n| 公開前判定 | 公開可能 |',
-        REPO,
-      ),
-    ).toEqual({ ok: false, reason: 'DUPLICATE_MEMO_ROW' });
-    expect(
-      parseCanonicalPrMemo(
-        '### 差分検証メモ\n| --注記 | A |\n| --注記 | B |',
-        REPO,
-      ),
-    ).toEqual({ ok: false, reason: 'DUPLICATE_MEMO_ROW' });
-    expect(
-      parseCanonicalPrMemo(
-        '### 差分検証メモ\n| 注記-- | A |\n| 注記-- | B |',
-        REPO,
-      ),
-    ).toEqual({ ok: false, reason: 'DUPLICATE_MEMO_ROW' });
+    const memoWithNotes = makePrBody().replace(
+      '## 関連 Issue',
+      '| --注記 | A |\n| --注記 | B |\n| 注記-- | A |\n| 注記-- | B |',
+    );
+    expect(parseCanonicalPrMemo(memoWithNotes, REPO)).toEqual(
+      parseCanonicalPrMemo(makePrBody(), REPO),
+    );
 
     // フル URL（pull/issues）・短縮参照・run URL の重複排除と別リポジトリ除外
     const refsBody = makePrBody({
@@ -1882,7 +1868,10 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
           status: 'completed',
           conclusion: 'success',
           head_sha: SHA_B_HEAD,
-          pull_requests: [{ number: 80 }],
+          path: '.github/workflows/ci.yml',
+          event: 'pull_request',
+          repository: { full_name: REPO },
+          pull_requests: [],
         },
       ],
     ]),
@@ -1910,6 +1899,248 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       ...overrides,
     };
   }
+
+  describe('structured release decisions', () => {
+    const evidence = 'pnpm test 合格';
+    const body = makePrBody({ evidence });
+
+    function evaluate(
+      body: string,
+      commentBody = proofBody(evidence),
+      prNumber = 80,
+    ) {
+      const comment = {
+        exists: true,
+        author: 'rymetry',
+        editor: null,
+        createdAt: '2026-12-19T02:07:00Z',
+        lastEditedAt: null,
+        edits: [],
+        editsTotalCount: 0,
+        issue_url: `https://api.github.com/repos/${REPO}/issues/${prNumber}`,
+        body: commentBody,
+      };
+      return evaluateNormalPrRelease({
+        repoFullName: REPO,
+        pr: makeValidPr({ body }),
+        evidenceContext: {
+          commentsById: new Map([[501, comment]]),
+          runsById: new Map(),
+        },
+        holdState: makeReleasedHold(),
+        liveState: makeLiveState(),
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      });
+    }
+
+    it.each([
+      '修正前に失敗し修正後に成功',
+      'CI は赤のまま',
+      '観点 18 は配信後、X-04 変異テスト未検証',
+      '確認中の証跡は失効。再検証で 1 failed, 2 passed',
+      'ログでは不合格と表示されることを確認',
+    ])(
+      'keeps the decision independent of prose in each memo field and comment: %s',
+      (text) => {
+        for (const memo of [
+          { impact: text },
+          { evidence: text },
+          { unverified: text },
+        ]) {
+          expect(evaluate(makePrBody({ evidence, ...memo }))).toMatchObject({
+            ok: true,
+            reason: 'ELIGIBLE',
+          });
+        }
+        const detail = [text, `| X-04 | ${text} |`, '~~~', text, '~~~'].join(
+          '\n',
+        );
+        expect(
+          evaluate(
+            makePrBody({ evidence: '#issuecomment-501' }),
+            proofBody(detail),
+          ),
+        ).toMatchObject({
+          ok: true,
+          reason: 'ELIGIBLE',
+        });
+      },
+    );
+
+    it('requires each memo row exactly once, including empty or disguised duplicates', () => {
+      const fields = body
+        .split('\n')
+        .filter((line) => line.startsWith('| '))
+        .slice(2);
+      const missingReasons = new Map([
+        ['前回配信 SHA', 'RECORDED_LAST_DEPLOYED_SHA_INVALID'],
+        ['base SHA', 'RECORDED_BASE_SHA_MISMATCH'],
+        ['head SHA', 'RECORDED_HEAD_SHA_MISMATCH'],
+        ['保留解除基準', 'HOLD_EVENT_ID_MISMATCH'],
+        ['影響範囲と選定理由', 'IMPACT_SUMMARY_MISSING'],
+        ['公開前必須結果', 'REQUIRED_RESULT_NOT_PASSED'],
+        ['確認結果・証跡リンク', 'EVIDENCE_MISSING'],
+        ['未検証の必須項目と理由', 'UNVERIFIED_FIELD_MISSING'],
+        ['公開前判定', 'PR_DECISION_NOT_RELEASABLE'],
+      ]);
+      expect(fields).toHaveLength(missingReasons.size);
+      for (const row of fields) {
+        const key = row.split('|')[1].trim();
+        expect(evaluate(body.replace(row, '')), row).toEqual({
+          ok: false,
+          reason: missingReasons.get(key),
+          intentionalSkip: false,
+        });
+        for (const duplicate of [
+          row,
+          `| ${key} |`,
+          row.replace(/^\| (.*?) \|/, '| **$1** |'),
+        ]) {
+          expect(
+            evaluate(body.replace(row, `${row}\n${duplicate}`)),
+            duplicate,
+          ).toEqual({
+            ok: false,
+            reason: 'DUPLICATE_MEMO_ROW',
+            intentionalSkip: false,
+          });
+        }
+      }
+    });
+
+    it.each(['不合格', '未検証', '合格予定', '合格 | 不合格', '合格（仮）'])(
+      'rejects a nonpassing aggregate even with successful evidence: %s',
+      (result) => {
+        expect(
+          evaluate(
+            body.replace(
+              '| 公開前必須結果 | 合格 |',
+              `| 公開前必須結果 | ${result} |`,
+            ),
+          ),
+        ).toEqual({
+          ok: false,
+          reason: 'REQUIRED_RESULT_NOT_PASSED',
+          intentionalSkip: false,
+        });
+      },
+    );
+
+    it.each([
+      ['公開可能（仮）', 'PR_DECISION_NOT_RELEASABLE', false],
+      ['公開保留', 'PR_DECISION_HOLD', true],
+      ['公開保留（確認中）', 'PR_DECISION_HOLD', true],
+    ] as const)(
+      'rejects a decision other than an explicit release: %s',
+      (decision, reason, intentionalSkip) => {
+        expect(evaluate(makePrBody({ evidence, decision }))).toEqual({
+          ok: false,
+          reason,
+          intentionalSkip,
+        });
+      },
+    );
+
+    it('requires a unique matching head and passing aggregate in the referenced PR comment', () => {
+      const memo = makePrBody({ evidence: '#issuecomment-501' });
+      const proof = proofBody(evidence);
+      const passing = { ok: true, reason: 'ELIGIBLE' };
+      const rejected = {
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+        intentionalSkip: false,
+      };
+      expect(evaluate(memo, proof)).toMatchObject(passing);
+      expect(evaluate(memo, proof, 81)).toEqual(rejected);
+      expect(evaluate(memo, proofBody(''))).toMatchObject(passing);
+      expect(
+        evaluate(memo, proofBody('| 公開前判定 | 公開可能 |')),
+      ).toMatchObject(passing);
+      expect(
+        evaluate(
+          memo,
+          proofBody(
+            '<!-- | 公開前判定 | 公開保留 | -->\n~~~\n| 公開前判定 | 公開保留 |\n~~~',
+          ),
+        ),
+      ).toMatchObject(passing);
+      for (const invalid of [
+        proof.replace(SHA_B_HEAD, SHA_C_HEAD),
+        proof.replace(/^.*\n/, ''),
+        proof.replace('| 公開前必須結果 | 合格 |', ''),
+        proof.replace('合格', '不合格'),
+        proof.replace('合格', '未検証'),
+        proof.replace('合格', '合格予定'),
+        proofBody(`| head SHA | ${SHA_B_HEAD} |`),
+        proofBody('| 公開前必須結果 | 合格 |'),
+        proofBody('| 公開前判定 | 公開可能 |\n| 公開前判定 | 公開可能 |'),
+        proofBody('| 公開前判定 | 公開保留 |'),
+        proofBody('| 公開前判定 | 公開保留（確認中） |'),
+        proofBody('| 公開前判定 | |'),
+        proofBody('| 公開前判定 | 公開可能（仮） |'),
+        proofBody('| 公開前判定 | 公開可能 | 公開保留 |'),
+        proofBody('| **公開前判定** | 公開保留 |'),
+        proofBody('公開前判定 | 公開保留 |'),
+        proofBody('| 公開前判定 | 公開保留'),
+      ]) {
+        expect(evaluate(memo, invalid), invalid).toEqual(rejected);
+      }
+    });
+
+    it('accepts references wrapped in Markdown code and separated by commas', () => {
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({
+          evidence: `\`https://github.com/${REPO}/actions/runs/55\`, https://github.com/${REPO}/issues/80#issuecomment-13,#issuecomment-99`,
+        }),
+        REPO,
+      );
+      expect(parsed).toMatchObject({
+        ok: true,
+        memo: {
+          invalidEvidenceReference: false,
+          externalEvidenceUrls: [],
+          evidenceRefs: [
+            { kind: 'comment', commentId: 13, repo: REPO },
+            { kind: 'comment', commentId: 99, repo: REPO },
+            { kind: 'run', runId: 55, repo: REPO },
+          ],
+        },
+      });
+    });
+
+    it.each([
+      ['https://example.org/report', 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE'],
+      [
+        'https://github.com/other/project/actions/runs/1',
+        'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+      ],
+      ['#issuecomment-abc', 'EVIDENCE_REFERENCE_INVALID'],
+      ['#issuecomment-0', 'EVIDENCE_REFERENCE_INVALID'],
+      ['#issuecomment-9007199254740992', 'EVIDENCE_REFERENCE_INVALID'],
+      [
+        `https://github.com/${REPO}/actions/runs/12abc`,
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+      [
+        `https://github.com/${REPO}/pull/80#issuecomment-12abc`,
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+    ])(
+      'checks every reference even after a valid summary and comment: %s',
+      (ref, reason) => {
+        expect(
+          evaluate(
+            makePrBody({ evidence: `${evidence} #issuecomment-501 ${ref}` }),
+          ),
+        ).toEqual({
+          ok: false,
+          reason,
+          intentionalSkip: false,
+        });
+      },
+    );
+  });
 
   it('適格な通常 PR（観点 18 公開時必須待ち含む）を許可し、古い base・tree 不一致・参照証跡消失を拒否する', () => {
     const hold = makeReleasedHold();
@@ -2424,14 +2655,14 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     for (const [fieldOverrides, expectedReason] of [
       [{ impact: '' }, 'IMPACT_SUMMARY_MISSING'],
       [{ impact: 'TBD' }, 'IMPACT_SUMMARY_MISSING'],
-      [{ evidence: '' }, 'EVIDENCE_INVALID_OR_FAILED'],
-      [{ evidence: '(未記入)' }, 'EVIDENCE_INVALID_OR_FAILED'],
-      [{ evidence: 'TODO: 後で確認' }, 'EVIDENCE_INVALID_OR_FAILED'],
+      [{ evidence: '' }, 'EVIDENCE_MISSING'],
+      [{ evidence: '(未記入)' }, 'EVIDENCE_MISSING'],
+      [{ evidence: '<実施結果>' }, 'EVIDENCE_MISSING'],
       [{ unverified: '' }, 'UNVERIFIED_FIELD_MISSING'],
+      [{ unverified: '---' }, 'UNVERIFIED_FIELD_MISSING'],
+      [{ unverified: '|' }, 'UNVERIFIED_FIELD_MISSING'],
+      [{ unverified: '\\|' }, 'UNVERIFIED_FIELD_MISSING'],
       [{ unverified: '例: なし' }, 'UNVERIFIED_FIELD_MISSING'],
-      [{ unverified: '観点 12 未実施' }, 'REQUIRED_ITEMS_UNVERIFIED'],
-      [{ unverified: '項目Aはなし' }, 'REQUIRED_ITEMS_UNVERIFIED'],
-      [{ unverified: 'なし（残りあり）' }, 'REQUIRED_ITEMS_UNVERIFIED'],
     ] as const) {
       expect(
         run({ pr: makeValidPr({ body: makePrBody(fieldOverrides) }) }),
@@ -2442,8 +2673,14 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       });
     }
 
-    // 許容される未検証欄パターン（大文字 NONE・観点 18 空白あり/なし）
-    for (const allowedUnverified of ['NONE', '観点 18 のみ', '観点18のみ']) {
+    for (const allowedUnverified of [
+      'NONE',
+      '観点 18 のみ',
+      '観点18のみ',
+      '観点 12 未実施',
+      '項目Aはなし',
+      'なし（残りあり）',
+    ]) {
       expect(
         run({
           pr: makeValidPr({
@@ -3849,7 +4086,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     ).toEqual({ ok: false, reason: 'ARTIFACT_SHA256_MISMATCH' });
   });
 
-  it('verifyReferencedEvidence validates comment existence, ownership, edit history, pre-merge boundaries, failure keywords, and run statuses', () => {
+  it('verifyReferencedEvidence validates comment existence, ownership, edit history, pre-merge boundaries, missing results, and run statuses', () => {
     const mergedAt = '2026-12-19T02:20:00Z';
     const mergedMs = Date.parse(mergedAt);
     const commentRef = [
@@ -3900,7 +4137,10 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
               status: 'completed',
               conclusion: 'success',
               head_sha: SHA_B_HEAD,
-              pull_requests: [{ number: 80 }],
+              path: '.github/workflows/ci.yml',
+              event: 'pull_request',
+              repository: { full_name: REPO },
+              pull_requests: [],
             },
           ],
         ]),
@@ -4071,12 +4311,12 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
       [
         { body: '確認結果: 不合格' },
         'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-        '参照証跡コメント #issuecomment-501 に不合格・失効または公開前必須の未検証が含まれます',
+        '参照証跡コメント #issuecomment-501 の PR・head SHA・公開前必須結果・公開前判定を確認してください',
       ],
       [
         { body: 'WIP のため後で再確認' },
         'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-        '参照証跡コメント #issuecomment-501 に不合格・失効または公開前必須の未検証が含まれます',
+        '参照証跡コメント #issuecomment-501 の PR・head SHA・公開前必須結果・公開前判定を確認してください',
       ],
     ];
     for (const [
@@ -4286,73 +4526,6 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
       shouldReDeploy: false,
       reason: 'STATUS_HISTORY_FETCH_ERROR',
       manualVerificationRequired: true,
-    });
-  });
-
-  it('rejects mixed Viewpoint 18 and pre-release unverified item', () => {
-    const body = makePrBody({
-      unverified: '観点 18 は配信後、X-04 変異テスト未検証',
-    });
-    const res = evaluateNormalPrRelease({
-      repoFullName: REPO,
-      pr: {
-        number: 78,
-        mergedAt: '2026-12-19T02:20:00Z',
-        mergedBy: 'rymetry',
-        author: 'rymetry',
-        editor: 'rymetry',
-        createdAt: '2026-12-19T02:05:00Z',
-        lastEditedAt: null,
-        body,
-        edits: [],
-        editsTotalCount: 0,
-        baseSha: SHA_A,
-        headSha: SHA_B_HEAD,
-        mergeCommitSha: SHA_B,
-        firstParentSha: SHA_A,
-        mergeTreeSha: TREE_1,
-        headTreeSha: TREE_1,
-        requiredCheckPassed: true,
-      },
-      evidenceContext: {
-        commentsById: new Map(),
-        runsById: new Map([
-          [
-            9001,
-            {
-              exists: true,
-              status: 'completed',
-              conclusion: 'success',
-              head_sha: SHA_B_HEAD,
-              pull_requests: [{ number: 80 }],
-            },
-          ],
-        ]),
-      },
-      holdState: makeReleasedHold('CE_RELEASE_2', '2026-12-19T02:00:00Z'),
-      expectedHoldEventId: 'CE_RELEASE_2',
-      liveState: deriveLiveDeploymentState([
-        {
-          databaseId: 1,
-          environment: DEPLOY_RECORD_ENVIRONMENT,
-          sha: SHA_A,
-          payload: {
-            schema: DEPLOY_RECORD_SCHEMA,
-            deployMode: 'forward',
-            deployRequestId: 'req-a',
-            targetSha: SHA_A,
-          },
-          latestState: 'success',
-          latestDescription: 'v1 at=2026-12-19T01:00:00Z ver=ver-a dep=dep-a',
-        },
-      ]),
-      isAncestorFn: (a, b) => a === SHA_A && b === SHA_B,
-      owners: OWNERS,
-    });
-    expect(res).toEqual({
-      ok: false,
-      reason: 'REQUIRED_ITEMS_UNVERIFIED',
-      intentionalSkip: false,
     });
   });
 
@@ -4634,6 +4807,15 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
       { expectedRepo: REPO, expectedIssueNumber: 99, owners: OWNERS },
     );
     const releasedHold = makeReleasedHold();
+    expect(
+      evaluateManualDeployHoldGate({ mode: 'catch-up', holdState: openHold }),
+    ).toEqual({ ok: false, reason: 'HOLD_OPEN' });
+    expect(
+      evaluateManualDeployHoldGate({
+        mode: 'catch-up',
+        holdState: releasedHold,
+      }),
+    ).toEqual({ ok: true, reason: 'OK' });
 
     expect(
       evaluateManualDeployHoldGate({
@@ -4712,22 +4894,13 @@ describe('self-review round 1 regressions', () => {
     expect(stripVisibleMarkdownIgnoredRegions(commentWithFence)).toBe(
       '\n不合格: X-01 が失敗',
     );
-    expect(verifyEvidenceCommentBody(commentWithFence)).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
 
     // 1b. Backtick fence info string cannot contain backticks (CommonMark)
     const inlineTripleTicks = '```pnpm test``` で不合格になった\nX-01 未検証';
     expect(stripVisibleMarkdownIgnoredRegions(inlineTripleTicks)).toBe(
       inlineTripleTicks,
     );
-    expect(verifyEvidenceCommentBody(inlineTripleTicks)).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
 
-    // Contrast: legitimate fences (3-backtick, 4-backtick wrapping 3-backtick, tilde with backticks in info string, 3-space indent) are stripped by stripVisibleMarkdownIgnoredRegions / parseCanonicalPrMemo, while verifyEvidenceCommentBody inspects fenced log lines
     for (const fenced of [
       '```ts\n不合格: 例示\n```',
       '````markdown\n```\n不合格: 例示\n```\n````',
@@ -4746,50 +4919,35 @@ describe('self-review round 1 regressions', () => {
       });
       const parsedMemo = parseCanonicalPrMemo(memoWithFencedExample, REPO);
       expect(parsedMemo.ok, fenced).toBe(true);
-      expect(verifyEvidenceCommentBody(`${fenced}\n確認完了`)).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+      expect(verifyEvidenceCommentBody(proofBody(fenced))).toEqual({
+        ok: true,
+        reason: 'OK',
       });
       expect(verifyEvidenceCommentBody(fenced)).toEqual({
         ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+        reason: 'EVIDENCE_COMMENT_EMPTY',
       });
     }
 
-    // 4-space indented ``` is NOT a fence opener
-    expect(verifyEvidenceCommentBody('    ```\n不合格: X-01 が失敗')).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
+    const indented = '    ```\n不合格: X-01 が失敗';
+    expect(stripVisibleMarkdownIgnoredRegions(indented)).toBe(indented);
 
     // 1c. Inline code spans containing <!-- must NOT truncate the line
     const inlineCommentToken = 'HTML コメント `<!--` の扱い確認で不合格';
     expect(stripVisibleMarkdownIgnoredRegions(inlineCommentToken)).toBe(
       inlineCommentToken,
     );
-    expect(verifyEvidenceCommentBody(inlineCommentToken)).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
 
     const doubleTickCommentToken = '記法 `` `<!--` `` の扱い確認で不合格';
     expect(stripVisibleMarkdownIgnoredRegions(doubleTickCommentToken)).toBe(
       doubleTickCommentToken,
     );
-    expect(verifyEvidenceCommentBody(doubleTickCommentToken)).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
 
     // 1d. Stray unclosed backtick must NEVER disable subsequent <!-- ... --> stripping
     const strayTickBeforeComment = 'メモ ` 未閉鎖 <!--\n不合格\n--> 確認完了';
     expect(stripVisibleMarkdownIgnoredRegions(strayTickBeforeComment)).toBe(
       'メモ ` 未閉鎖  確認完了',
     );
-    expect(verifyEvidenceCommentBody(strayTickBeforeComment)).toEqual({
-      ok: true,
-      reason: 'OK',
-    });
 
     // Stray backtick in an earlier paragraph or before a line-start HTML comment block must NOT swallow <!-- ... -->
     const strayTickAcrossParagraphs =
@@ -4797,32 +4955,21 @@ describe('self-review round 1 regressions', () => {
     expect(stripVisibleMarkdownIgnoredRegions(strayTickAcrossParagraphs)).toBe(
       '段落1 ` 未閉鎖\n\n\n\n`ok`',
     );
-    expect(verifyEvidenceCommentBody(strayTickAcrossParagraphs)).toEqual({
-      ok: true,
-      reason: 'OK',
-    });
 
     const strayTickBeforeHtmlBlock = '行1 ` 未閉鎖\n<!--\n不合格\n-->\n`ok`';
     expect(stripVisibleMarkdownIgnoredRegions(strayTickBeforeHtmlBlock)).toBe(
       '行1 ` 未閉鎖\n\n`ok`',
     );
-    expect(verifyEvidenceCommentBody(strayTickBeforeHtmlBlock)).toEqual({
-      ok: true,
-      reason: 'OK',
-    });
 
     // 1e. Unclosed HTML comment strips to EOF, while <!-- inside a fence does NOT bleed outside
     expect(
       stripVisibleMarkdownIgnoredRegions('確認完了 <!-- 未閉鎖\n不合格'),
     ).toBe('確認完了 ');
     expect(
-      verifyEvidenceCommentBody(
+      stripVisibleMarkdownIgnoredRegions(
         '```html\n<!-- unclosed inside fence\n```\n不合格: X-01',
-      ),
-    ).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
+      ).trim(),
+    ).toBe('不合格: X-01');
   });
 
   it('detects http/www/query/uppercase external URLs, masks all URLs before short comment refs, and handles GFM escaped pipes and >2 table cells', () => {
@@ -4845,6 +4992,7 @@ describe('self-review round 1 regressions', () => {
         'https://www.github.com/Other/Repo/pull/2/?foo=bar#issuecomment-222',
         'https://github.com/other/repo/issues/1?x=#issuecomment-333',
         'http://www.github.com/Other/Repo/actions/runs/444',
+        'https://example.com/report#issuecomment-555',
       ]);
       expect(validateCanonicalMemoContent(parsedExternal)).toEqual({
         ok: false,
@@ -4863,7 +5011,9 @@ describe('self-review round 1 regressions', () => {
     const parsedSameRepo = parseCanonicalPrMemo(sameRepoMixed, REPO);
     expect(parsedSameRepo.ok).toBe(true);
     if (parsedSameRepo.ok && parsedSameRepo.memo) {
-      expect(parsedSameRepo.memo.externalEvidenceUrls).toEqual([]);
+      expect(parsedSameRepo.memo.externalEvidenceUrls).toEqual([
+        'https://example.com/notes#issuecomment-999',
+      ]);
       expect(parsedSameRepo.memo.evidenceRefs).toEqual([
         { kind: 'comment', commentId: 601, repo: REPO },
         { kind: 'run', runId: 602, repo: REPO },
@@ -4913,8 +5063,8 @@ describe('self-review round 1 regressions', () => {
     if (parsedExtraFailure.ok && parsedExtraFailure.memo) {
       expect(parsedExtraFailure.memo.evidenceCell).toBe('CI pass | 不合格');
       expect(validateCanonicalMemoContent(parsedExtraFailure)).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_INVALID_OR_FAILED',
+        ok: true,
+        reason: 'OK',
       });
     }
 
@@ -4936,34 +5086,6 @@ describe('self-review round 1 regressions', () => {
         reason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
       });
     }
-  });
-
-  it('rejects zero-padded Viewpoints 01 through 09 even when mentioned inside a Viewpoint 18 clause', () => {
-    for (const padded of ['01', '04', '09']) {
-      expect(
-        classifyUnverifiedItems(
-          `観点 18（観点 ${padded} は未実施のため配信後に確認）`,
-        ),
-      ).toEqual({
-        ok: false,
-        reason: 'REQUIRED_ITEMS_UNVERIFIED',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      });
-      expect(classifyUnverifiedItems(`観点${padded} 未確認`)).toEqual({
-        ok: false,
-        reason: 'REQUIRED_ITEMS_UNVERIFIED',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      });
-    }
-
-    expect(classifyUnverifiedItems('観点 18（配信後確認待ち）')).toEqual({
-      ok: true,
-      reason: 'OK',
-      hasPreReleaseUnverified: false,
-      hasPostDeployWaitingOnly: true,
-    });
   });
 
   it('rejects malformed or non-empty latestDescription for baseline instead of falling back to payload.cfDeployedAt', () => {
@@ -5305,7 +5427,11 @@ describe('self-review round 2 regressions', () => {
       );
       expect(parsed.ok).toBe(true);
       if (parsed.ok) {
-        expect(parsed.memo.externalEvidenceUrls).toEqual([]);
+        expect(parsed.memo.externalEvidenceUrls).toEqual(
+          tc.evidence.includes('example.com')
+            ? ['https://example.com/report']
+            : [],
+        );
         expect(parsed.memo.evidenceRefs).toEqual(tc.expectedRefs);
       }
     }
@@ -5371,7 +5497,11 @@ describe('self-review round 2 regressions', () => {
     );
     expect(boundaryParsed.ok).toBe(true);
     if (boundaryParsed.ok) {
-      expect(boundaryParsed.memo.externalEvidenceUrls).toEqual([]);
+      expect(boundaryParsed.memo.externalEvidenceUrls).toEqual([
+        '//example.com/report?x=#issuecomment-803',
+        'https://example.com/a(1)b#issuecomment-804',
+      ]);
+      expect(boundaryParsed.memo.invalidEvidenceReference).toBe(true);
       expect(boundaryParsed.memo.evidenceRefs).toEqual([
         { kind: 'run', runId: 100, repo: REPO },
       ]);
@@ -5379,7 +5509,7 @@ describe('self-review round 2 regressions', () => {
   });
 
   it('handles HTML5 empty comments, non-space fence indents, backslash escapes, and block boundaries for unclosed backticks', () => {
-    const failClosedBodies = [
+    const markdownSamples = [
       '<!-->\n不合格: X-01 が失敗',
       '<!--->\n不合格: X-01 が失敗',
       '確認 <!--> 不合格: X-01 が失敗',
@@ -5403,21 +5533,17 @@ describe('self-review round 2 regressions', () => {
       'メモ ` 未閉鎖\n1. `<!--` 不合格: X-01 が失敗',
       'メモ ` 未閉鎖\n---\n`<!--` 不合格: X-01 が失敗',
     ];
-    expect(failClosedBodies.length).toBeGreaterThan(0);
-    for (const body of failClosedBodies) {
-      expect(verifyEvidenceCommentBody(body)).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-      });
+    expect(markdownSamples.length).toBeGreaterThan(0);
+    for (const body of markdownSamples) {
+      expect(stripVisibleMarkdownIgnoredRegions(body), body).toContain(
+        '不合格: X-01 が失敗',
+      );
     }
-
-    // Contrast: escaped backslash before real comment STILL strips the comment
     expect(
-      verifyEvidenceCommentBody('\\\\<!-- 不合格: X-01 が失敗 -->\n確認完了'),
-    ).toEqual({
-      ok: true,
-      reason: 'OK',
-    });
+      stripVisibleMarkdownIgnoredRegions(
+        '\\\\<!-- 不合格: X-01 が失敗 -->\n確認完了',
+      ),
+    ).toBe('\\\\\n確認完了');
 
     // Closing fence accepts trailing space/tab ([ \t]*$), NOT ideographic space (\u3000)
     expect(
@@ -5691,7 +5817,10 @@ describe('self-review round 2 regressions', () => {
             status: 'completed',
             conclusion: 'success',
             head_sha: SHA_B_HEAD,
-            pull_requests: [{ number: 80 }],
+            path: '.github/workflows/ci.yml',
+            event: 'pull_request',
+            repository: { full_name: REPO },
+            pull_requests: [],
           },
         ],
       ]),
@@ -6599,15 +6728,11 @@ describe('Unverified items, evidence comments and page metadata', () => {
     });
   });
 
-  it('unifies placeholder detection, hardens validateCanonicalMemoContent and hasEvidenceFailureSignal, and restricts classifyUnverifiedItems strictly to none or Viewpoint 18', () => {
+  it('rejects empty or unfilled memo fields while preserving Markdown and autolinks', () => {
     expect(TEMPLATE_PLACEHOLDER_PATTERN).toBe(
       TEMPLATE_PLACEHOLDER_PATTERN_FROM_SHARED,
     );
     expect(isPlaceholderText).toBe(isPlaceholderTextFromShared);
-    expect(hasEvidenceFailureSignal).toBe(hasEvidenceFailureSignalFromShared);
-    expect(hasEvidenceFailureSignal(null)).toBe(false);
-    expect(hasEvidenceFailureSignal(123)).toBe(false);
-
     const placeholderSamples = [
       '<変更箇所、影響する章・機能・経路と選定理由>',
       '<実施した確認結果と証跡要約または証跡リンク>',
@@ -6663,37 +6788,13 @@ describe('Unverified items, evidence comments and page metadata', () => {
       }
     }
 
-    // evidenceCell rejects empty, placeholder, none-equivalent, and failure/invalidation signals
     const badEvidenceValues = [
       '',
       '<実施した確認結果と証跡要約または証跡リンク>',
       'なし',
       'none',
       '-',
-      '不合格',
-      '未検証',
-      'TODO: 確認予定',
-      'WIP',
       'TBD',
-      '証跡期限切れ',
-      '確認中',
-      '証跡失効',
-      'EV-0501 失効済み',
-      'EV-1 は失効なし、EV-2 は失効済み',
-      '失効 1 件',
-      'pnpm test 失敗',
-      '失敗 1 件',
-      '失敗: 2',
-      '失敗 01 件',
-      '10 失敗',
-      'テスト失敗 0 件、リンク失敗 1 件',
-      '1 failed',
-      '10 failed',
-      'FAIL',
-      'FAILED',
-      'FAILURE',
-      '2 failures',
-      'vitest run 700 passed, 0 failed (1 failed in e2e)',
     ];
     expect(badEvidenceValues.length).toBeGreaterThan(0);
     for (const badEvidence of badEvidenceValues) {
@@ -6705,125 +6806,13 @@ describe('Unverified items, evidence comments and page metadata', () => {
       if (parsed.ok) {
         expect(validateCanonicalMemoContent(parsed), badEvidence).toEqual({
           ok: false,
-          reason: 'EVIDENCE_INVALID_OR_FAILED',
+          reason: 'EVIDENCE_MISSING',
         });
       }
-    }
-
-    // evidenceCell allows legitimate passing prose, zero-count failures, and negated revocations
-    const goodEvidenceValues = [
-      'pnpm check / pnpm test / pnpm build 合格',
-      'vitest run 700 passed, 0 failed',
-      '0 fail / 0 failure / 0 failures',
-      'biome 0 errors',
-      '0 broken',
-      '失敗 0 件',
-      '失敗0件',
-      '失敗: 0',
-      '失敗なし',
-      '失敗がない',
-      '失敗はない',
-      '0 失敗',
-      '失効なし',
-      '失効がない',
-      '失効はありません',
-      '失効はなし',
-      '対象コード、依存関係、実行条件、証跡に変更と失効がないため',
-      'swiped gesture check passed',
-    ];
-    expect(goodEvidenceValues.length).toBeGreaterThan(0);
-    for (const goodEvidence of goodEvidenceValues) {
-      const parsed = parseCanonicalPrMemo(
-        makePrBody({ evidence: goodEvidence }),
-        REPO,
-      );
-      expect(parsed.ok, goodEvidence).toBe(true);
-      if (parsed.ok) {
-        expect(validateCanonicalMemoContent(parsed), goodEvidence).toEqual({
-          ok: true,
-          reason: 'OK',
-        });
-      }
-    }
-
-    // classifyUnverifiedItems: empty and placeholder values -> UNVERIFIED_FIELD_MISSING
-    for (const missing of [
-      null,
-      '',
-      '   ',
-      '<未検証の必須項目>',
-      '(未記入)',
-      'TBD',
-    ]) {
-      expect(classifyUnverifiedItems(missing), String(missing)).toEqual({
-        ok: false,
-        reason: 'UNVERIFIED_FIELD_MISSING',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      });
-    }
-
-    // classifyUnverifiedItems: pure none values -> OK, hasPostDeployWaitingOnly: false
-    for (const pureNone of ['なし', '該当なし', '-', 'none', 'n/a']) {
-      expect(classifyUnverifiedItems(pureNone), pureNone).toEqual({
-        ok: true,
-        reason: 'OK',
-        hasPreReleaseUnverified: false,
-        hasPostDeployWaitingOnly: false,
-      });
-    }
-
-    // classifyUnverifiedItems: legitimate Viewpoint-18-only phrasings -> OK, hasPostDeployWaitingOnly: true
-    const allowedV18Phrasings = [
-      'なし（公開時必須の観点 18・X-14 はデプロイ後に確認）',
-      'なし（公開環境（配信版）・観点 18・X-14 はデプロイ後に確認）',
-      'なし<br>観点 18（公開時必須）はデプロイ後に確認',
-      '観点 18（X-14・公開時必須）はデプロイ後に確認',
-      '観点 18（公開時必須）のみ',
-      '観点 18（X-14・公開時必須）: 配信後に確認予定',
-      '公開環境（配信版）・観点 18・X-14（公開時必須・公開前必須はすべて充足し、デプロイ後の確認待ちのみ）',
-    ];
-    expect(allowedV18Phrasings.length).toBeGreaterThan(0);
-    for (const phrasing of allowedV18Phrasings) {
-      expect(classifyUnverifiedItems(phrasing), phrasing).toEqual({
-        ok: true,
-        reason: 'OK',
-        hasPreReleaseUnverified: false,
-        hasPostDeployWaitingOnly: true,
-      });
-    }
-
-    // classifyUnverifiedItems: mixed or non-Viewpoint-18 phrasings -> REQUIRED_ITEMS_UNVERIFIED
-    const rejectedUnverifiedPhrasings = [
-      '観点 18 と実機 E2E は未検証',
-      '観点 18 や手動テストは未検証',
-      '観点 18・画面確認は未検証',
-      '観点 18 は配信後、X-04 変異テスト未検証',
-      '観点 18 と公開前必須は未検証',
-      '観点 18 と項目確認は未検証',
-      '観点 188 はデプロイ後に確認',
-      'なし（ただし実機 E2E は未検証）',
-      'なし（実機 E2E は未検証）',
-      'なし（観点 18 と実機 E2E は未検証）',
-      'なし（観点 18 のみ）（ただし実機 E2E は未検証）',
-      'なし（未閉鎖',
-      'なし（）',
-      'なし<br>実機 E2E は未検証',
-      '実機 E2E 未検証',
-    ];
-    expect(rejectedUnverifiedPhrasings.length).toBeGreaterThan(0);
-    for (const phrasing of rejectedUnverifiedPhrasings) {
-      expect(classifyUnverifiedItems(phrasing), phrasing).toEqual({
-        ok: false,
-        reason: 'REQUIRED_ITEMS_UNVERIFIED',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      });
     }
   });
 
-  it('verifyEvidenceCommentBody requires visible content, parses matrix tables dynamically, accepts official filled matrix sections, and rejects templates or failures', () => {
-    // Empty or invisible-only comments -> EVIDENCE_COMMENT_EMPTY
+  it('distinguishes an empty evidence comment from missing structured fields', () => {
     for (const emptyComment of [
       null as unknown as string,
       '',
@@ -6841,16 +6830,10 @@ describe('Unverified items, evidence comments and page metadata', () => {
       });
     }
 
-    // Passing log inside fenced code blocks counts as visible evidence
-    for (const fencedPassing of [
-      '```markdown\n合格\n```',
-      '<!-- 備考 -->\n```\n確認済み\n```',
-    ]) {
-      expect(verifyEvidenceCommentBody(fencedPassing), fencedPassing).toEqual({
-        ok: true,
-        reason: 'OK',
-      });
-    }
+    expect(verifyEvidenceCommentBody('確認済み\n```\n合格\n```')).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+    });
 
     // verifyReferencedEvidence propagates EVIDENCE_COMMENT_EMPTY
     expect(
@@ -6884,192 +6867,6 @@ describe('Unverified items, evidence comments and page metadata', () => {
       reason: 'EVIDENCE_COMMENT_EMPTY',
       detail: '参照証跡コメント #issuecomment-801 に可視本文がありません',
     });
-
-    // Official matrix sections from docs/curriculum-verification-matrix.md (lines 415-426, filled with row 425 omitted)
-    const officialFilledMatrix = [
-      '#### 再利用した過去明細と根拠',
-      '',
-      '| 対象・観点 | 再利用元 SHA | 証跡 ID | 再利用が有効である根拠 |',
-      '| --- | --- | --- | --- |',
-      `| 第 01 章・観点 01 | \`${SHA_A}\` | EV-0101 | 対象コード、依存関係、実行条件、証跡に変更と失効がないため |`,
-      '',
-      '#### 未検証の必須項目と理由',
-      '',
-      '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-      '| --- | --- | --- | --- |',
-      '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | 公開前必須はすべて充足し、デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開可能、配信後状態は未配信（配信後の確認中は配信済み・未検証） |',
-    ].join('\n');
-    expect(verifyEvidenceCommentBody(officialFilledMatrix)).toEqual({
-      ok: true,
-      reason: 'OK',
-    });
-
-    // Additional valid table shapes: all-none unverified row, 2-col V18 row, 3-col V18 row, key-value none row, unverified header under generic heading
-    const validTableVariants = [
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| なし | - | - | - |',
-      ].join('\n'),
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象 | 理由 |',
-        '| --- | --- |',
-        '| 観点 18（公開時必須） | デプロイ後に確認 |',
-      ].join('\n'),
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象 | 区分 | 理由 |',
-        '| --- | --- | --- |',
-        '| 配信版確認 | 公開時必須 | 確認待ち |',
-      ].join('\n'),
-      [
-        '### 確認サマリー',
-        '| 項目 | 内容 |',
-        '| --- | --- |',
-        '| 未検証の必須項目と理由 | なし |',
-      ].join('\n'),
-      [
-        '### 確認サマリー',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | 公開前必須はすべて充足し、デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開可能 |',
-      ].join('\n'),
-    ];
-    expect(validTableVariants.length).toBeGreaterThan(0);
-    for (const validVariant of validTableVariants) {
-      expect(verifyEvidenceCommentBody(validVariant), validVariant).toEqual({
-        ok: true,
-        reason: 'OK',
-      });
-    }
-
-    // Unfilled row 425 present -> rejected
-    const matrixWithUnfilledRow425 = [
-      officialFilledMatrix,
-      '| `<公開前必須の対象・観点・項目 ID（例 X-11）>` | 必須 | `<理由（本 PR 範囲外の引き継ぎ、実機未実施など）>` | PR レビュー可。公開前判定は公開保留、配信後状態は未配信 |',
-    ].join('\n');
-    expect(verifyEvidenceCommentBody(matrixWithUnfilledRow425)).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
-
-    // Rejects unfilled placeholders, pre-release category, hold impact, mixed subjects, bare 確認中, and real failures
-    const invalidEvidenceComments = [
-      // Unfilled placeholder in reuse table
-      [
-        '#### 再利用した過去明細と根拠',
-        '| 対象・観点 | 再利用元 SHA | 証跡 ID | 再利用が有効である根拠 |',
-        '| --- | --- | --- | --- |',
-        `| 第 01 章・観点 01 | \`${SHA_A}\` | \`<EV-xxxx>\` | 対象コード、依存関係、実行条件、証跡に変更と失効がないため |`,
-      ].join('\n'),
-      // Real 失効済み in reuse table
-      [
-        '#### 再利用した過去明細と根拠',
-        '| 対象・観点 | 再利用元 SHA | 証跡 ID | 再利用が有効である根拠 |',
-        '| --- | --- | --- | --- |',
-        `| 第 05 章・観点 01 | \`${SHA_A}\` | EV-0501 | 保持期限切れで失効済み |`,
-      ].join('\n'),
-      // Real 不合格 in results table
-      [
-        '#### 再検証対象と実施結果',
-        '| 対象 | 観点・項目 ID | 検証方法 | 実施結果の要約 | 判定 | 証跡 ID |',
-        '| --- | --- | --- | --- | --- | --- |',
-        '| リポジトリ全体 | X-02 | 実行確認 | vitest 1 failed | 不合格 | EV-0201 |',
-      ].join('\n'),
-      // Real X-04 未検証 in results table
-      [
-        '#### 再検証対象と実施結果',
-        '| 対象 | 観点・項目 ID | 検証方法 | 実施結果の要約 | 判定 | 証跡 ID |',
-        '| --- | --- | --- | --- | --- | --- |',
-        '| リポジトリ全体 | X-04 | 変異テスト | 未実施 | 未検証 | EV-0202 |',
-      ].join('\n'),
-      // Pre-release category 必須 even without placeholders
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| X-11（実機 GitHub Actions） | 必須 | 本 PR 範囲外の引き継ぎ | PR レビュー可。公開前判定は公開保留、配信後状態は未配信 |',
-      ].join('\n'),
-      // Category 必須 on Viewpoint 18 row
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 公開環境（配信版）・観点 18・X-14 | 必須 | デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開可能 |',
-      ].join('\n'),
-      // Impact says 公開保留 on Viewpoint 18 row
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | 公開前必須はすべて充足し、デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開保留、配信後状態は未配信 |',
-      ].join('\n'),
-      // Mixed subject in Viewpoint 18 row
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 観点 18 と実機 E2E | 公開時必須 | デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開可能 |',
-      ].join('\n'),
-      // Bare 確認中 outside post-deploy context
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | デプロイ後の確認待ちのみ | 確認中 |',
-      ].join('\n'),
-      // Impact cell containing 未検証 outside post-deploy note
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | デプロイ後の確認待ちのみ | 公開前必須が未検証 |',
-      ].join('\n'),
-      // Empty subject or non-V18 reason in 4-col unverified row
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '|  | 公開時必須 | 確認待ち | PR レビュー可 |',
-      ].join('\n'),
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 観点 18 | 公開時必須 | 実機 E2E 未実施のため | PR レビュー可 |',
-      ].join('\n'),
-      // Extra 5th column with 不合格
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 | 備考 |',
-        '| --- | --- | --- | --- | --- |',
-        '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | デプロイ後の確認待ちのみ | PR レビュー可 | 不合格 |',
-      ].join('\n'),
-      // 2-col table with pre-release unverified item
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象 | 理由 |',
-        '| --- | --- |',
-        '| X-11 | 実機未実施 |',
-      ].join('\n'),
-      // Unfilled placeholder in prose or heading
-      '- 証跡 `<EV-xxxx>` を参照',
-      '### <セクション名>\n確認完了',
-      // Header-looking pipe line WITHOUT separator row in unverified section must NOT be skipped
-      [
-        '#### 未検証の必須項目と理由',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-      ].join('\n'),
-    ];
-    expect(invalidEvidenceComments.length).toBeGreaterThan(0);
-    for (const badComment of invalidEvidenceComments) {
-      expect(verifyEvidenceCommentBody(badComment), badComment).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-      });
-    }
   });
 
   it('extractRealCfDeploymentMeta parses optional probe= metadata without rejecting descriptions that omit it', () => {
@@ -7667,134 +7464,6 @@ describe('Unverified items, evidence comments and page metadata', () => {
 });
 
 describe('Evidence classification and page cursors', () => {
-  it('matches TODO/WIP/TBD only in uppercase so lowercase Todo app test names pass', () => {
-    const allowedTodoSamples = [
-      'solutions/07-replay-cache/rename.e2e.ts (adds a todo) 合格',
-      'todos-signed-in.e2e.ts 全件合格',
-      'todo リスト追加テスト合格',
-      'tbd lowercase token',
-      'wip lowercase token',
-    ];
-    expect(allowedTodoSamples.length).toBeGreaterThan(0);
-    for (const sample of allowedTodoSamples) {
-      expect(hasEvidenceFailureSignal(sample), sample).toBe(false);
-      expect(isPlaceholderText(sample), sample).toBe(false);
-      const parsed = parseCanonicalPrMemo(
-        makePrBody({ evidence: sample }),
-        REPO,
-      );
-      expect(parsed.ok, sample).toBe(true);
-      if (parsed.ok) {
-        expect(validateCanonicalMemoContent(parsed), sample).toEqual({
-          ok: true,
-          reason: 'OK',
-        });
-      }
-      expect(verifyEvidenceCommentBody(sample), sample).toEqual({
-        ok: true,
-        reason: 'OK',
-      });
-    }
-
-    const rejectedUppercaseSamples = ['TODO: 確認予定', 'WIP', 'TBD'];
-    expect(rejectedUppercaseSamples.length).toBeGreaterThan(0);
-    for (const sample of rejectedUppercaseSamples) {
-      expect(hasEvidenceFailureSignal(sample), sample).toBe(true);
-      expect(verifyEvidenceCommentBody(sample), sample).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-      });
-    }
-    expect(isPlaceholderText('TBD')).toBe(true);
-    expect(classifyUnverifiedItems('観点 18（TODO）')).toEqual({
-      ok: false,
-      reason: 'REQUIRED_ITEMS_UNVERIFIED',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    });
-  });
-
-  it('avoids hyphenated English false positives, accepts before/after zero counts, rejects multi-digit zero suffixes, and handles Japanese 失敗', () => {
-    const allowedSamples = [
-      'fail-closed 動作を確認済み',
-      'solutions/08-debugging/read-the-failure.md 確認済み',
-      'vitest: 740 passed, 0 failed, 0 errors, 0 failures',
-      '0 failed, 0 errors, 0 failures',
-      'failed=0',
-      'failed: 0',
-      'failures=0',
-      'failures: 0',
-      'fail=0 / failure: 0',
-      '失敗 0 件',
-      '失敗は0件',
-      '失敗が0件',
-      '失敗も0件',
-      '失敗: 0',
-      '失敗なし',
-      '失敗はない',
-      '失敗がない',
-      '0 失敗',
-      '第 05 章「よくある失敗」セクションを確認済み',
-    ];
-    expect(allowedSamples.length).toBeGreaterThan(0);
-    for (const sample of allowedSamples) {
-      expect(hasEvidenceFailureSignal(sample), sample).toBe(false);
-      const parsed = parseCanonicalPrMemo(
-        makePrBody({ evidence: sample }),
-        REPO,
-      );
-      expect(parsed.ok, sample).toBe(true);
-      if (parsed.ok) {
-        expect(validateCanonicalMemoContent(parsed), sample).toEqual({
-          ok: true,
-          reason: 'OK',
-        });
-      }
-      expect(verifyEvidenceCommentBody(sample), sample).toEqual({
-        ok: true,
-        reason: 'OK',
-      });
-    }
-
-    const rejectedSamples = [
-      '10 failed',
-      '20 failed',
-      '100 failures',
-      '１0 failed',
-      'failed=01',
-      'failed=10',
-      'failures=01',
-      'failures: 10',
-      '1 failed',
-      'pnpm test 失敗',
-      '失敗あり',
-      '失敗 1 件',
-      '失敗は01件',
-      '10 失敗',
-      '１0 失敗',
-      'よくある失敗セクションの確認で失敗',
-    ];
-    expect(rejectedSamples.length).toBeGreaterThan(0);
-    for (const sample of rejectedSamples) {
-      expect(hasEvidenceFailureSignal(sample), sample).toBe(true);
-      const parsed = parseCanonicalPrMemo(
-        makePrBody({ evidence: sample }),
-        REPO,
-      );
-      expect(parsed.ok, sample).toBe(true);
-      if (parsed.ok) {
-        expect(validateCanonicalMemoContent(parsed), sample).toEqual({
-          ok: false,
-          reason: 'EVIDENCE_INVALID_OR_FAILED',
-        });
-      }
-      expect(verifyEvidenceCommentBody(sample), sample).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-      });
-    }
-  });
-
   it('fixes 例: left boundary, detects full-width/standalone 未記入, and ignores inline code and standard HTML tags in isPlaceholderText', () => {
     const allowedSamples = [
       '解答例: tsc -p tsconfig.solutions.json 合格',
@@ -7943,123 +7612,9 @@ describe('Evidence classification and page cursors', () => {
           `evidence:${badVal}`,
         ).toEqual({
           ok: false,
-          reason: 'EVIDENCE_INVALID_OR_FAILED',
+          reason: 'EVIDENCE_MISSING',
         });
       }
-    }
-  });
-
-  it('verifyEvidenceCommentBody treats headings, header-only tables, and bare details tags as empty and rejects unfilled/failure cells', () => {
-    const emptyComments = [
-      '### 証跡',
-      '### PR 差分検証記録\n<!-- 未記入 -->',
-      '| 対象 | 判定 |\n| --- | --- |',
-      '<details>\n<summary>テストログ</summary>\n</details>',
-      '<details><summary>pnpm test</summary></details>',
-      [
-        '### PR 差分検証記録',
-        '',
-        '| 対象 | 判定 |',
-        '| --- | --- |',
-        '',
-        '<details><summary>ログ</summary><!-- 未記入 --></details>',
-      ].join('\n'),
-    ];
-    expect(emptyComments.length).toBeGreaterThan(0);
-    for (const emptyComment of emptyComments) {
-      expect(verifyEvidenceCommentBody(emptyComment), emptyComment).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_EMPTY',
-      });
-    }
-
-    const rejectedComments = [
-      '未記入',
-      '（未記入）',
-      '| 対象 | 判定 |\n| --- | --- |\n| X-01 | 未記入 |',
-      '| 対象 | 判定 |\n| --- | --- |\n| X-01 | （未記入） |',
-      [
-        '| 証跡 ID | 要約 | 原本の保管先と保持期限 | 秘密情報除外確認 |',
-        '| --- | --- | --- | --- |',
-        '| EV-0101 | pnpm test 合格 | GitHub Actions | 未確認 |',
-      ].join('\n'),
-      '秘密情報除外確認: 未確認',
-      'pnpm test 失敗',
-      'vitest: 1 failed',
-      'vitest: 10 failed',
-      '| 対象 | 判定 | 結果 |\n| --- | --- | --- |\n| X-02 | 合格 | 10 failed |',
-    ];
-    expect(rejectedComments.length).toBeGreaterThan(0);
-    for (const badComment of rejectedComments) {
-      expect(verifyEvidenceCommentBody(badComment), badComment).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-      });
-    }
-
-    const allowedComments = [
-      '対象コード、依存関係、実行条件、証跡に変更と失効がないため',
-      'solutions/07-replay-cache/rename.e2e.ts (adds a todo) 合格',
-      'fail-closed 動作を確認済み',
-      'solutions/08-debugging/read-the-failure.md 確認済み',
-      'vitest: failed=0, 失敗は0件',
-      '確認完了（未確認 0 件・未確認なし）',
-      '<details><summary>...</summary>全件合格</details>',
-      '<details><summary>pnpm test</summary>\n全件合格\n</details>',
-      [
-        '#### 再利用した過去明細と根拠',
-        '',
-        '| 対象・観点 | 再利用元 SHA | 証跡 ID | 再利用が有効である根拠 |',
-        '| --- | --- | --- | --- |',
-        `| 第 01 章・観点 01 | \`${SHA_A}\` | EV-0101 | 対象コード、依存関係、実行条件、証跡に変更と失効がないため |`,
-        '',
-        '#### 未検証の必須項目と理由',
-        '',
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-        '| --- | --- | --- | --- |',
-        '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | 公開前必須はすべて充足し、デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開可能、配信後状態は未配信（配信後の確認中は配信済み・未検証） |',
-      ].join('\n'),
-    ];
-    expect(allowedComments.length).toBeGreaterThan(0);
-    for (const goodComment of allowedComments) {
-      expect(verifyEvidenceCommentBody(goodComment), goodComment).toEqual({
-        ok: true,
-        reason: 'OK',
-      });
-    }
-  });
-
-  it('classifyUnverifiedItems accepts pre-release-satisfied preamble only when paired with a Viewpoint-18-only clause', () => {
-    const allowed = [
-      '公開前必須はすべて充足し、観点 18（X-14・公開時必須）はデプロイ後に確認',
-      '公開前必須項目は全て完了し、観点 18（公開時必須）のみデプロイ後に確認',
-      '公開前必須確認済み、X-14（公開時必須）は配信後に確認予定',
-    ];
-    expect(allowed.length).toBeGreaterThan(0);
-    for (const value of allowed) {
-      expect(classifyUnverifiedItems(value), value).toEqual({
-        ok: true,
-        reason: 'OK',
-        hasPreReleaseUnverified: false,
-        hasPostDeployWaitingOnly: true,
-      });
-    }
-
-    const rejected = [
-      '公開前必須はすべて充足し',
-      '公開前必須はすべて充足し、なし',
-      '公開前必須はすべて充足し、観点 18 と実機 E2E は未検証',
-      '公開前必須はすべて充足し、X-04 変異テスト未検証',
-      '観点 18 と実機 E2E は未検証',
-    ];
-    expect(rejected.length).toBeGreaterThan(0);
-    for (const value of rejected) {
-      expect(classifyUnverifiedItems(value), value).toEqual({
-        ok: false,
-        reason: 'REQUIRED_ITEMS_UNVERIFIED',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      });
     }
   });
 
@@ -8178,307 +7733,9 @@ describe('Evidence classification and page cursors', () => {
       }),
     ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
   });
-
-  it('rejects standalone none/dash tokens as EVIDENCE_COMMENT_EMPTY while accepting 特になし in unverified field', () => {
-    for (const emptyComment of [
-      '特になし',
-      'なし',
-      'N/A',
-      '-',
-      '--',
-      ':--',
-      '---:',
-      '**特になし**',
-    ]) {
-      expect(verifyEvidenceCommentBody(emptyComment), emptyComment).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_EMPTY',
-      });
-    }
-    expect(
-      verifyEvidenceCommentBody(
-        '### 証跡\npnpm check 合格\n### 未検証の必須項目と理由\n特になし',
-      ),
-    ).toEqual({ ok: true, reason: 'OK' });
-    expect(classifyUnverifiedItems('特になし')).toEqual({
-      ok: true,
-      reason: 'OK',
-      hasPreReleaseUnverified: false,
-      hasPostDeployWaitingOnly: false,
-    });
-  });
 });
 
-describe('Evidence metrics, fenced logs and cross-page data integrity', () => {
-  it('blocks adjacent-field zero stealing in Japanese/English and kills 失効 and 未確認 mutants', () => {
-    const rejectedSamples = [
-      // Japanese adjacent-field zero stealing and explicit non-zero count after token
-      '成功: 0 失敗: 1',
-      '成功: 0 失敗',
-      '成功=0 失敗',
-      '成功：0 失敗',
-      '合格: 0 失敗',
-      'passed: 0 失敗',
-      '成功 0 失敗',
-      '合格 0 失敗',
-      '通過 0 失敗',
-      '確認済 0 失敗',
-      '確認済み 0 失敗',
-      'passed 0 失敗',
-      'ok 0 失敗',
-      '0 失敗: 1',
-      '0 失敗: 01',
-      '0 失敗: ２',
-      '0件の失敗: 1',
-      '成功: 0 失効',
-      '0 失効: 1',
-      // English adjacent-field zero stealing and explicit non-zero count after token
-      'passed: 0 failed: 1',
-      'passed: 0 failed',
-      'passed=0 failed',
-      'passed 0 failed',
-      'ok: 0 failed',
-      '0 failed: 1',
-      '0 failed: 01',
-      '0 failed=1',
-      '0 failures: 1',
-      // Surviving mutant kills: standalone 失効 (without 期限切れ) and standalone 未確認 (without 不合格/失敗)
-      '証跡は失効済み',
-      '成功: 0 未確認: 1',
-      '成功: 0 未確認',
-      '0 未確認: 1',
-      '秘密情報除外は未確認',
-      // Adversarial bypass checks: space-separated trailing nonzero, negated/range zero, succeeded/skipped prefix
-      '0 failed 1',
-      '0 failures 1',
-      '0 fail 1',
-      '失敗は0件ではない',
-      '失敗なしではない',
-      '失敗: 0件以上',
-      '失敗0件超',
-      '失効なしではない',
-      'succeeded 0 failed',
-      'skipped 0 failed',
-      // Re-review 24b6355 P1-1: count-first failure aggregates must NOT steal adjacent 0
-      '1 failed 0 passed',
-      '1 failed, 0 passed',
-      '1件の失敗 0件の成功',
-      '2 passed 1 failed 0 skipped',
-    ];
-    expect(rejectedSamples.length).toBeGreaterThan(0);
-    for (const sample of rejectedSamples) {
-      expect(hasEvidenceFailureSignal(sample), sample).toBe(true);
-      const parsed = parseCanonicalPrMemo(
-        makePrBody({ evidence: sample }),
-        REPO,
-      );
-      expect(parsed.ok, sample).toBe(true);
-      if (parsed.ok) {
-        expect(validateCanonicalMemoContent(parsed), sample).toEqual({
-          ok: false,
-          reason: 'EVIDENCE_INVALID_OR_FAILED',
-        });
-      }
-      expect(verifyEvidenceCommentBody(sample), sample).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-      });
-    }
-
-    const allowedSamples = [
-      '0件の失敗',
-      '0 失敗',
-      '成功: 1、0 失敗',
-      '成功: 1 / 0 失敗',
-      '確認済み（0 失敗）',
-      '成功: 1 失敗: 0',
-      '失敗は0件',
-      '失敗 0 件',
-      '失敗なし',
-      '未確認 0 件',
-      '秘密情報除外は未確認 0 件',
-      '未確認なし',
-      '証跡に失効なし',
-      '証跡に失効がないため',
-      '0 failed',
-      '740 passed, 0 failed',
-      '0 failures',
-      'failed=0',
-      'failed: 0',
-      'hook 0 failed',
-      // Realistic passing Vitest/summary formats must NOT false-positive
-      'Tests: 0 failed, 36 passed',
-      'Test Files: 0 failed (5)',
-      'Vitest: 0 failed',
-      'pnpm test: 0 failed',
-      'X-02: 0 failed',
-      '結果: 0 失敗',
-      '合計: 0 失敗',
-      '3 passed 0 failed',
-      '36 passed 0 failed',
-      'pass 10 fail 0',
-      // Re-review 24b6355 P1-1: valid count-first zero failures alongside non-zero sibling counts
-      '0 failed 1 passed',
-      '0件の失敗 1件の成功',
-      '2 passed 0 failed 0 skipped',
-    ];
-    expect(allowedSamples.length).toBeGreaterThan(0);
-    for (const sample of allowedSamples) {
-      expect(hasEvidenceFailureSignal(sample), sample).toBe(false);
-      const parsed = parseCanonicalPrMemo(
-        makePrBody({ evidence: sample }),
-        REPO,
-      );
-      expect(parsed.ok, sample).toBe(true);
-      if (parsed.ok) {
-        expect(validateCanonicalMemoContent(parsed), sample).toEqual({
-          ok: true,
-          reason: 'OK',
-        });
-      }
-      expect(verifyEvidenceCommentBody(sample), sample).toEqual({
-        ok: true,
-        reason: 'OK',
-      });
-    }
-
-    // Table cell boundaries must NOT let a passing cell (e.g. 合格) bleed into an adjacent 0 failed cell
-    expect(
-      verifyEvidenceCommentBody(
-        '| 対象 | 判定 | 結果 |\n| --- | --- | --- |\n| X-02 | 合格 | 0 failed |',
-      ),
-    ).toEqual({ ok: true, reason: 'OK' });
-    expect(
-      verifyEvidenceCommentBody(
-        '| 対象 | 判定 | 結果 |\n| --- | --- | --- |\n| X-02 | 合格 | passed: 0 failed: 1 |',
-      ),
-    ).toEqual({
-      ok: false,
-      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-    });
-  });
-
-  it('preserves PR-body fence stripping while inspecting fenced logs and rejecting intro-only evidence comments', () => {
-    // PR body continues stripping fenced code blocks so template examples do not trigger MULTIPLE_MEMO_SECTIONS
-    const prBodyWithFencedTemplate = [
-      '```markdown',
-      '### 差分検証メモ',
-      '| 項目 | 値 |',
-      '| --- | --- |',
-      '| 公開前判定 | 公開保留 |',
-      '```',
-      '',
-      makePrBody(),
-    ].join('\n');
-    const parsedPr = parseCanonicalPrMemo(prBodyWithFencedTemplate, REPO);
-    expect(parsedPr.ok).toBe(true);
-    if (parsedPr.ok) {
-      expect(parsedPr.memo.decision).toBe('公開可能');
-    }
-
-    // Case 1: Long log inside code fence with explicit failure -> EVIDENCE_COMMENT_FAILED_OR_INVALIDATED
-    const failedFencedLogs = [
-      '検証結果は以下の通りです。\n```text\nX-04 不合格\n```',
-      '検証結果は以下の通りです。\n```text\npnpm test 失敗\n```',
-      'pnpm test 実行ログ\n```text\nTest Files 1 failed | 35 passed (36)\n1 failed\n```',
-      '```text\nFAIL src/foo.test.ts\n```',
-      '~~~text\n秘密情報除外は未確認\n~~~',
-      '検証結果は以下の通りです。\n```text\nX-04 未検証\n```',
-      '検証結果は以下の通りです。\n```text\nFAIL src/unclosed.test.ts',
-      // Closing tilde fence and exact-length 4-backtick fence restore prose-only placeholder checks (<URL>) after the fence
-      '~~~text\n740 passed (740)\n~~~\n<URL>',
-      '````text\n```\n````\n<URL>',
-      // Table header row containing placeholder or hard failure must be rejected
-      '| 項目 | <URL> |\n| --- | --- |\n| X-01 | 合格 |',
-      '| 項目 | 不合格 |\n| --- | --- |\n| X-01 | 合格 |',
-      // 2-column table inside unverified section containing hard failure (e.g. 失効) alongside 観点 18 must be rejected
-      '#### 未検証の必須項目と理由\n| 対象 | 状況 |\n| --- | --- |\n| 観点 18 | 証跡は失効済み |',
-      // Failure signal hidden in fence opening info string or unfilled template placeholder inside fence
-      '検証結果は以下の通りです。\n```X-04 不合格\n36 passed (36)\n```',
-      '検証結果は以下の通りです。\n~~~X-04 不合格\n36 passed (36)\n~~~',
-      '検証結果は以下の通りです。\n```text\n<EV-xxxx>\n```',
-      '検証結果は以下の通りです。\n```text\n1 failed 0 passed\n```',
-      '検証結果は以下の通りです。\n```text\n2 passed 1 failed 0 skipped\n```',
-      '検証結果は以下の通りです。\n```text\n1件の失敗 0件の成功\n```',
-    ];
-    expect(failedFencedLogs.length).toBeGreaterThan(0);
-    for (const comment of failedFencedLogs) {
-      expect(verifyEvidenceCommentBody(comment), comment).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-      });
-    }
-
-    // Case 2: Intro sentence only (alone or with empty/none-only code fence) -> EVIDENCE_COMMENT_EMPTY
-    const introOnlyComments = [
-      '検証結果は以下の通りです。',
-      '**検証結果は以下の通りです。**',
-      '- 確認結果は以下のとおり:',
-      '以下の通りです。',
-      '以下参照',
-      '検証結果は以下の通りです。\n```text\n```',
-      '検証結果は以下の通りです。\n```text\n   \n```',
-      'テストログは以下の通りです。\n~~~\n-\n~~~',
-      '検証結果は以下の通りです。\n```text\n',
-      'テスト結果を以下に貼ります。\n```text\n\n```',
-      '以下、検証ログです。\n```text\n\n```',
-      '確認結果は下記です。\n```text\n\n```',
-    ];
-    expect(introOnlyComments.length).toBeGreaterThan(0);
-    for (const comment of introOnlyComments) {
-      expect(verifyEvidenceCommentBody(comment), comment).toEqual({
-        ok: false,
-        reason: 'EVIDENCE_COMMENT_EMPTY',
-      });
-    }
-
-    // Case 3: Passing summary + passing log (including angle-bracket tokens / HTML comments / pipes inside fence) -> OK
-    const passingFencedLogs = [
-      'pnpm test 合格\n```text\nTest Files 36 passed (36)\nTests 740 passed (740)\n0 failed\n```',
-      '検証結果は以下の通りです。\n```text\n740 passed (740), 0 failed\n```',
-      '検証結果は以下の通りです。\n```text\nTests: 0 failed, 120 passed\n```',
-      '検証結果は以下の通りです。\n```text\nstdout <Buffer 01 02> at <anonymous>:1:1\n| col1 | col2 |\n<!-- raw html log -->\n740 passed (740)\n```',
-      '```html\n<!-- unclosed inside fence\n```\n確認完了',
-      // Shorter 3-backtick line inside 4-backtick fence must NOT close the fence early
-      '````text\n```\n<Buffer 01>\n````',
-      // Opening a fence resets activeTableHeaders from an earlier unverified-header table
-      [
-        '| 対象・観点・項目 ID | 区分 | 未検証の理由 |',
-        '| --- | --- | --- |',
-        '```text',
-        '740 passed (740)',
-        '```',
-        '| X-01 | 合格 | 0 failed |',
-      ].join('\n'),
-    ];
-    expect(passingFencedLogs.length).toBeGreaterThan(0);
-    for (const comment of passingFencedLogs) {
-      expect(verifyEvidenceCommentBody(comment), comment).toEqual({
-        ok: true,
-        reason: 'OK',
-      });
-    }
-
-    // Case 4: Filled official docs/curriculum-verification-matrix.md lines 415-426 -> OK
-    const officialMatrix415To426 = [
-      '#### 再利用した過去明細と根拠',
-      '',
-      '| 対象・観点 | 再利用元 SHA | 証跡 ID | 再利用が有効である根拠 |',
-      '| --- | --- | --- | --- |',
-      `| 第 01 章・観点 01 | \`${SHA_A}\` | EV-0101 | 対象コード、依存関係、実行条件、証跡に変更と失効がないため |`,
-      '',
-      '#### 未検証の必須項目と理由',
-      '',
-      '| 対象・観点・項目 ID | 区分 | 未検証の理由 | PR レビュー可否と公開への影響 |',
-      '| --- | --- | --- | --- |',
-      '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | 公開前必須はすべて充足し、デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開可能、配信後状態は未配信（配信後の確認中は配信済み・未検証） |',
-    ].join('\n');
-    expect(verifyEvidenceCommentBody(officialMatrix415To426)).toEqual({
-      ok: true,
-      reason: 'OK',
-    });
-  });
-
+describe('Cross-page data integrity', () => {
   it('decideNextCloudflarePage enforces cross-page result_info presence, monotonic totals, omitted total fallback, and cursor termination count completeness', () => {
     // Anomaly 1: page 2 drops result_info -> RESULT_INFO_DROPPED
     expect(

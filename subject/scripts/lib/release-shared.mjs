@@ -10,35 +10,11 @@ const ISO_UTC_PATTERN =
 const MEMO_HEADING_PATTERN = /^###\s+差分検証メモ\s*$/gm;
 const NEXT_HEADING_PATTERN = /^#{1,3}\s+/;
 
-const UNVERIFIED_ALLOWED_NONE_PATTERN =
-  /^(?:なし|特になし|該当なし|未検証なし|未検証項目なし|none|n\/a|-)$/i;
-const NONE_OR_EMPTY_VALUE_PATTERN =
-  /^(?:なし|特になし|該当なし|未検証なし|未検証項目なし|未記入|（未記入）|\(未記入\)|none|n\/a|-+|[\s|:：\-=_~*`\u2014\u2013・/／、。.,]+)$/i;
-const UNVERIFIED_NONE_PREFIX_PATTERN =
-  /^(?:なし|特になし|該当なし|未検証なし|未検証項目なし|none|n\/a)\s*[（(]/i;
-const VIEWPOINT18_SUBJECT_PATTERN = /(?:観点\s*18(?!\d)|\bX-14\b|公開時必須)/i;
-const NON_POST_DEPLOY_REQUIRED_PATTERN =
-  /(?:\bX-(?:0[1-9]|1[0-3])\b|観点\s*(?:0?[1-9]|1[0-7]|19|2[0-3])(?!\d)|変異テスト|pnpm\s+(?:check|test|build|mutate)|型検査|リンク検査|画面確認|キーボード|アクセシビリティ|スキル同期|ローカル動作|公式仕様|初回全件|不合格|失敗|失効|期限切れ|確認中)/i;
-const UPPERCASE_PENDING_TOKEN_PATTERN = /\b(?:TODO|WIP|TBD)\b/;
-const PRE_RELEASE_SATISFIED_PREAMBLE_PATTERN =
-  /^公開前必須(?:項目)?(?:は|が)?(?:すべて|全て|全件)?(?:充足|完了|合格|確認済み?|済み?)(?:しており|して|し|済み)?$/;
-const VIEWPOINT18_ALLOWED_TOKEN_PATTERN =
-  /公開前必須(?:項目)?(?:は|が)(?:すべて|全て|全件)?(?:充足|合格|確認済み|完了|済み|未検証なし|なし)(?:しており|し)?|公開環境|配信版確認|配信版|公開版|本番(?:環境|配信)?|公開\s*URL|観点\s*18(?!\d)|\bX-14\b|公開時必須(?:項目)?|デプロイ後|配信後|公開後|リリース後|確認待ち|確認予定|確認対象|確認済み|検証待ち|検証予定|検証対象|検証済み|実施予定|実施待ち|未検証|未確認|未実施|確認|検証|実施|予定|待ち|のみ|だけ|および|及び|は|が|の|に|を|で|へ|と|し(?:て)?|する|します|です|である|[\s・/／:：()（）、。,，;；\-ー〜「」『』]/gi;
-const UNCONDITIONAL_HARD_FAILURE_PATTERN = /(?:不合格|期限切れ|確認中)/;
-const JAPANESE_CURRICULUM_FAILURE_PHRASE_PATTERN = /よくある失敗/g;
-const CLAUSE_SPLIT_PATTERN = /[\r\n,、;；()（）[\]【】「」『』/|｜]+/;
-const NEGATED_OR_RANGE_ZERO_TAIL_PATTERN =
-  /^\s*(?:ではな|じゃな|でな|以上|超|超え|以外)/;
-const CLAUSE_METRIC_TOKEN_PATTERN =
-  /(失敗|失効|未確認)\s*(?:は|が|も)?\s*(?:(?:なし|ない|ありません|ゼロ)(?!\s*(?:ではな|じゃな|でな|以上|超|超え|以外))|して(?:いない|いません|おらず)|せず|しない)|([0-9０-９]+(?:\.[0-9０-９]+)?)\s*件の\s*(失敗|失効|未確認|成功|合格|通過|確認済み?|スキップ)|(?:(失敗|失効|未確認|成功|合格|通過|確認済み?|スキップ)\s*(?:(?:は|が|も)\s*(?:[:：=]\s*)?|[:：=]\s*)|(?<![A-Za-z0-9_-])(FAIL(?:ED|URES?)?|PASS(?:ED)?|OK|SUCCEEDED|SKIPPED)\s*[:：=]\s*)([0-9０-９]+(?:\.[0-9０-９]+)?)(?:\s*件)?(?!\s*件)|(失敗|失効|未確認|成功|合格|通過|確認済み?|スキップ)|(?<![A-Za-z0-9_-])(FAIL(?:ED|URES?)?|PASS(?:ED)?|OK|SUCCEEDED|SKIPPED)(?![A-Za-z0-9_-])|(?<![A-Za-z0-9０-９_.:/-])([0-9０-９]+(?:\.[0-9０-９]+)?)(?:\s*件)?(?![A-Za-z0-9０-９_.:/-]|\s*件)/gi;
-const INTRO_LEAD_IN_ONLY_PATTERN =
-  /^(?:(?:(?:検証|確認|テスト|実行|検査|照合)?(?:結果|詳細|ログ|証跡|出力|内容)(?:は|を)?\s*)?(?:(?:以下|下記|次)の(?:通り|とおり)(?:です)?|(?:以下|下記)(?:参照|です|(?:に|へ)?(?:記載|貼付|貼り付け|添付|掲載|示|まとめ)(?:します|しました)?|(?:に|へ)貼ります))|(?:以下|下記|次)[、,\s]+(?:検証|確認|テスト|実行|検査|照合)?(?:結果|詳細|ログ|証跡|出力|内容)(?:です)?)[。:：]?$/;
-const POST_DEPLOY_IN_PROGRESS_NOTE_PATTERN =
-  /(?:配信後|デプロイ後|公開後)の確認中(?:は配信済み・未検証)?/g;
+const EMPTY_VALUE_PATTERN = /^[\s|:：\-=_~*`\u2014\u2013・/／、。.,]*$/;
+const NONE_VALUE_PATTERN =
+  /^(?:なし|特になし|該当なし|未検証なし|未検証項目なし|未記入|（未記入）|\(未記入\)|none|n\/a)$/i;
 const ALLOWED_HTML_TAG_PATTERN =
   /<\/?(?:details|summary|br|code|pre|kbd|sub|sup|b|i|em|strong|a|span|div|p|ul|ol|li|table|thead|tbody|tr|td|th|hr|img|del|ins|mark)(?:\s[^<>\n]*)?\/?>/gi;
-const DETAILS_SUMMARY_WRAPPER_PATTERN =
-  /<\/?details(?:\s[^<>\n]*)?>|<summary(?:\s[^<>\n]*)?>[^<>\n]*<\/summary>|<\/?summary(?:\s[^<>\n]*)?>/gi;
 const PLACEHOLDER_PATTERN =
   /(?:<!--|<40桁|(?:^|[\s（(「『【])例:|(?:^|[\s（(「『【|`*_~、。,.])未記入(?:$|[\s）)」』】|`*_~、。,.])|\bTBD\b)/;
 const BACKTICK_TEMPLATE_PLACEHOLDER_PATTERN =
@@ -46,13 +22,26 @@ const BACKTICK_TEMPLATE_PLACEHOLDER_PATTERN =
 export const TEMPLATE_PLACEHOLDER_PATTERN = /<(?!https?:\/\/)[^<>\n]{1,120}>/;
 const BR_TAG_PATTERN = /<br\s*\/?>/gi;
 
-const GITHUB_COMMENT_URL_PATTERN =
-  /(?:https?:\/\/|(?<![A-Za-z0-9_.:/-])\/\/)(?:www\.)?github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)\/?(?:\?(?:[^#\s()\u0080-\uffff]|\([^#\s()\u0080-\uffff]*\))*)?#issuecomment-(\d+)\b/gi;
-const SHORT_COMMENT_REF_PATTERN = /(?<![A-Za-z0-9_/-])#issuecomment-(\d+)\b/g;
-const GITHUB_RUN_URL_PATTERN =
-  /(?:https?:\/\/|(?<![A-Za-z0-9_.:/-])\/\/)(?:www\.)?github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d+)\b/gi;
+const COMMENT_FIELDS = new Set(['head SHA', '公開前必須結果', '公開前判定']);
+const MEMO_FIELDS = new Set([
+  ...COMMENT_FIELDS,
+  '前回配信 SHA',
+  'base SHA',
+  '保留解除基準',
+  '影響範囲と選定理由',
+  '確認結果・証跡リンク',
+  '未検証の必須項目と理由',
+]);
+
+const GITHUB_REPO_URL_PATTERN =
+  /^(?:https?:)?\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(.*)$/i;
+const COMMENT_PATH_PATTERN =
+  /^(?:issues|pull)\/[1-9]\d*\/?(?:\?[^#]*)?#issuecomment-([1-9]\d*)$/i;
+const RUN_PATH_PATTERN = /^actions\/runs\/([1-9]\d*)(?:[/?#].*)?$/i;
+const SHORT_COMMENT_REF_PATTERN =
+  /(?<![A-Za-z0-9_/-])#issuecomment-([1-9]\d*\b)?/g;
 const ANY_HTTP_URL_PATTERN =
-  /(?:https?:\/\/|(?<![A-Za-z0-9_.:/-])\/\/)(?:[^\s<>()"'[\]\u0080-\uffff]|\([^\s<>()"'[\]\u0080-\uffff]*\))+/gi;
+  /(?:https?:\/\/|(?<![A-Za-z0-9_.:/-])\/\/)(?:[^\s<>()"'`,[\]\u0080-\uffff]|\([^\s<>()"'[\]\u0080-\uffff]*\))+/gi;
 
 const BACKTICK_FENCE_OPEN_PATTERN = /^ {0,3}(`{3,})[^`]*$/;
 const TILDE_FENCE_OPEN_PATTERN = /^ {0,3}(~{3,}).*$/;
@@ -65,7 +54,6 @@ const BLOCKQUOTE_LINE_PATTERN = /^ {0,3}>/;
 const LIST_ITEM_LINE_PATTERN = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/;
 const THEMATIC_BREAK_LINE_PATTERN =
   /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
-const TABLE_SEPARATOR_CELL_PATTERN = /^:?-{2,}:?$/;
 const THREE_DIGIT_STATUS_PATTERN = /^\d{3}$/;
 const TRAILING_GH_HTTP_STATUS_PATTERN = /\(HTTP\s+(\d{3})\)\s*$/i;
 
@@ -139,7 +127,7 @@ function stripMarkdownInlineFormatting(text) {
 export function isNoneOrEmptyValue(value) {
   if (typeof value !== 'string') return true;
   const plain = stripMarkdownInlineFormatting(value);
-  return plain.length === 0 || NONE_OR_EMPTY_VALUE_PATTERN.test(plain);
+  return EMPTY_VALUE_PATTERN.test(plain) || NONE_VALUE_PATTERN.test(plain);
 }
 
 /**
@@ -173,252 +161,6 @@ export function isPlaceholderText(value) {
     '\n',
   );
   return TEMPLATE_PLACEHOLDER_PATTERN.test(withoutInlineCode);
-}
-
-/**
- * 全角数字を半角数字へ正規化し、ゼロ件かどうかを判定する。
- * @param {string} rawNum
- * @returns {boolean}
- */
-function isZeroNumericToken(rawNum) {
-  const ascii = rawNum.replace(/[０-９]/g, (ch) =>
-    String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
-  );
-  return Number(ascii) === 0;
-}
-
-/**
- * 失敗・失効・未確認ラベルのいずれに該当するか判定する。
- * @param {string} label
- * @param {boolean} includeUnconfirmed
- * @returns {boolean}
- */
-function isTrackedFailureLabel(label, includeUnconfirmed) {
-  if (label === '失敗' || label === '失効') return true;
-  if (label === '未確認') return includeUnconfirmed;
-  return /^FAIL(?:ED|URES?)?$/i.test(label);
-}
-
-/**
- * 空白のみで隣接する bare な数値・ラベル列（`1 failed 0 passed` / `pass 10 fail 0` 等）を
- * 同じ数値を複数ラベルへ流用せずに一意解釈し、未解消の失敗ラベルがあるか判定する。
- * 前置列（`[num, label, ...]`）でも後置列（`[label, num, ...]`）でもない曖昧な列に
- * 対象の失敗ラベルが含まれる場合は安全側に倒して true を返す。
- * @param {Array<
- *   | { kind: 'label', isFailure: boolean }
- *   | { kind: 'num', isZeroSafe: boolean }
- * >} run
- * @returns {boolean}
- */
-function hasFailureInAdjacentMetricRun(run) {
-  if (!run.some((t) => t.kind === 'label' && t.isFailure)) {
-    return false;
-  }
-  if (run.length % 2 !== 0) {
-    return true;
-  }
-  const isPureCountFirst = run.every(
-    (t, idx) => t.kind === (idx % 2 === 0 ? 'num' : 'label'),
-  );
-  if (isPureCountFirst) {
-    for (let i = 0; i < run.length; i += 2) {
-      const numTok = run[i];
-      const labelTok = run[i + 1];
-      if (
-        labelTok.kind === 'label' &&
-        labelTok.isFailure &&
-        numTok.kind === 'num' &&
-        !numTok.isZeroSafe
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-  const isPureLabelFirst = run.every(
-    (t, idx) => t.kind === (idx % 2 === 0 ? 'label' : 'num'),
-  );
-  if (isPureLabelFirst) {
-    for (let i = 0; i < run.length; i += 2) {
-      const labelTok = run[i];
-      const numTok = run[i + 1];
-      if (
-        labelTok.kind === 'label' &&
-        labelTok.isFailure &&
-        numTok.kind === 'num' &&
-        !numTok.isZeroSafe
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-  return true;
-}
-
-/**
- * 文字列内の句ごとに数値とラベルの組を左から右へ消費して解釈し、
- * 明示的ゼロ件・否定を伴わない失敗・失効（および任意で未確認）が 1 つでもあるか判定する。
- * @param {string} text
- * @param {boolean} includeUnconfirmed
- * @returns {boolean}
- */
-function hasUnresolvedMetricFailure(text, includeUnconfirmed) {
-  const cleaned = text.replace(JAPANESE_CURRICULUM_FAILURE_PHRASE_PATTERN, ' ');
-  for (const clause of cleaned.split(CLAUSE_SPLIT_PATTERN)) {
-    if (clause.trim().length === 0) continue;
-    /** @type {Array<{ kind: 'label', isFailure: boolean } | { kind: 'num', isZeroSafe: boolean }>} */
-    let currentRun = [];
-    let lastEnd = -1;
-
-    const flushRun = () => {
-      if (currentRun.length === 0) return false;
-      const failed = hasFailureInAdjacentMetricRun(currentRun);
-      currentRun = [];
-      lastEnd = -1;
-      return failed;
-    };
-
-    CLAUSE_METRIC_TOKEN_PATTERN.lastIndex = 0;
-    for (const match of clause.matchAll(CLAUSE_METRIC_TOKEN_PATTERN)) {
-      const start = match.index ?? 0;
-      const end = start + match[0].length;
-      const [
-        ,
-        negatedJpLabel,
-        countOfNum,
-        countOfLabel,
-        explicitJpLabel,
-        explicitEnLabel,
-        explicitNum,
-        bareJpLabel,
-        bareEnLabel,
-        bareNum,
-      ] = match;
-
-      if (negatedJpLabel) {
-        if (flushRun()) return true;
-        continue;
-      }
-
-      if (countOfNum && countOfLabel) {
-        if (flushRun()) return true;
-        if (isTrackedFailureLabel(countOfLabel, includeUnconfirmed)) {
-          const tail = clause.slice(end);
-          if (
-            !isZeroNumericToken(countOfNum) ||
-            NEGATED_OR_RANGE_ZERO_TAIL_PATTERN.test(tail) ||
-            /^\s*(?:(?:は|が|も)\s*)?[:：=]\s*[0-9０-９]/.test(tail)
-          ) {
-            return true;
-          }
-        }
-        continue;
-      }
-
-      if ((explicitJpLabel || explicitEnLabel) && explicitNum) {
-        if (flushRun()) return true;
-        const label = explicitJpLabel || explicitEnLabel;
-        if (isTrackedFailureLabel(label, includeUnconfirmed)) {
-          const tail = clause.slice(end);
-          if (
-            !isZeroNumericToken(explicitNum) ||
-            NEGATED_OR_RANGE_ZERO_TAIL_PATTERN.test(tail)
-          ) {
-            return true;
-          }
-        }
-        continue;
-      }
-
-      if (lastEnd !== -1 && !/^\s*$/.test(clause.slice(lastEnd, start))) {
-        if (flushRun()) return true;
-      }
-
-      if (bareJpLabel || bareEnLabel) {
-        const label = bareJpLabel || bareEnLabel;
-        currentRun.push({
-          kind: 'label',
-          isFailure: isTrackedFailureLabel(label, includeUnconfirmed),
-        });
-        lastEnd = end;
-        continue;
-      }
-
-      if (bareNum) {
-        const tail = clause.slice(end);
-        const isZeroSafe =
-          isZeroNumericToken(bareNum) &&
-          !NEGATED_OR_RANGE_ZERO_TAIL_PATTERN.test(tail);
-        currentRun.push({ kind: 'num', isZeroSafe });
-        lastEnd = end;
-      }
-    }
-
-    if (flushRun()) return true;
-  }
-  return false;
-}
-
-/**
- * 文字列内の対象語（`未確認`）について、ゼロ件または明示的否定を伴わない出現があるか判定する。
- * @param {string} text
- * @returns {boolean}
- */
-function hasUnnegatedUnconfirmedToken(text) {
-  if (!/未確認/.test(text)) return false;
-  return (
-    hasUnresolvedMetricFailure(text, true) &&
-    !hasUnresolvedMetricFailure(text, false)
-  );
-}
-
-function hasCommandFailure(text) {
-  return /未実行|未実施|実施予定|\b[1-9][\d,]*\s+errors?\b|(?:リンク切れ|エラー)\s*[1-9][\d,]*\s*件|(?:終了コード|\bexit(?:\s+code)?)\s*[:=]?\s*[1-9]\d*\b/i.test(
-    text.normalize('NFKC'),
-  );
-}
-
-function isEmptyReport(text) {
-  return /^(?:未検証(?:項目)?\s*[:：]\s*なし|失敗したテストはありません)。?$/.test(
-    text.trim(),
-  );
-}
-
-/**
- * 証跡コメント本文向けのハード不合格・失効・失敗（明示的ゼロ件・否定・章節名を除く）・未完了シグナルを判定する。
- * @param {unknown} text
- * @returns {boolean}
- */
-function hasHardFailureOrInvalid(text) {
-  if (typeof text !== 'string' || isEmptyReport(text)) return false;
-  if (
-    UNCONDITIONAL_HARD_FAILURE_PATTERN.test(text) ||
-    UPPERCASE_PENDING_TOKEN_PATTERN.test(text)
-  ) {
-    return true;
-  }
-  return hasUnresolvedMetricFailure(text, false);
-}
-
-/**
- * PR 正本メモの `確認結果・証跡リンク` 欄および証跡ログにおける不合格・未検証・未確認・失効・失敗シグナルを判定する。
- * `失敗 0 件`・`失敗は0件`・`失敗なし`・`0 failed`・`failed=0`・`失効なし`・`失効がない`・`よくある失敗`・`未確認 0 件` 等の
- * 明示的ゼロ件・否定・章節名は許容する。
- * @param {unknown} text
- * @returns {boolean}
- */
-export function hasEvidenceFailureSignal(text) {
-  if (typeof text !== 'string' || isEmptyReport(text)) return false;
-  if (
-    UNCONDITIONAL_HARD_FAILURE_PATTERN.test(text) ||
-    UPPERCASE_PENDING_TOKEN_PATTERN.test(text) ||
-    /未検証/.test(text) ||
-    hasCommandFailure(text)
-  ) {
-    return true;
-  }
-  return hasUnresolvedMetricFailure(text, true);
 }
 
 /**
@@ -840,15 +582,12 @@ function findClosingBacktickRun(text, fromIndex, tickCount) {
 }
 
 /**
- * Markdown 本文を単一パスで走査し、HTML コメント（<!-- ... -->、未閉鎖含む）を除いた本文を返す。
- * `stripFences` が `true` の場合はコードフェンス（``` / ~~~）も除き、`false` の場合はコードフェンスを保持する。
- * HTML コメント内のフェンスを誤開始せず、CommonMark のバッククォート info 文字列規則と
- * インラインコードスパン（`<!--` など）を尊重する。
+ * HTML コメントとコードフェンス内の例示は公開判定に使わない。
+ * インラインコード内の HTML コメント記法はそのまま残す。
  * @param {string} markdown
- * @param {boolean} stripFences
  * @returns {string}
  */
-function stripMarkdownIgnoredRegions(markdown, stripFences) {
+export function stripVisibleMarkdownIgnoredRegions(markdown) {
   const text = markdown.replace(/\r\n/g, '\n');
   const len = text.length;
   /** @type {string[]} */
@@ -873,7 +612,6 @@ function stripMarkdownIgnoredRegions(markdown, stripFences) {
         fenceChar = '';
         fenceLen = 0;
       }
-      if (!stripFences) out.push(line);
       if (nl !== -1) out.push('\n');
       i = nl === -1 ? len : nl + 1;
       continue;
@@ -900,7 +638,6 @@ function stripMarkdownIgnoredRegions(markdown, stripFences) {
         state = 'fence';
         fenceChar = fenceOpen[1][0];
         fenceLen = fenceOpen[1].length;
-        if (!stripFences) out.push(line);
         if (nl !== -1) out.push('\n');
         i = nl === -1 ? len : nl + 1;
         continue;
@@ -956,26 +693,6 @@ function stripMarkdownIgnoredRegions(markdown, stripFences) {
 }
 
 /**
- * Markdown 本文からコードフェンス（``` / ~~~）と HTML コメント（<!-- ... -->、未閉鎖含む）を
- * 単一パスで除いた可視本文を返す。
- * @param {string} markdown
- * @returns {string}
- */
-export function stripVisibleMarkdownIgnoredRegions(markdown) {
-  return stripMarkdownIgnoredRegions(markdown, true);
-}
-
-/**
- * Markdown 本文からコードフェンスとインラインコードスパン外の HTML コメント（<!-- ... -->、未閉鎖含む）だけを
- * 除き、コードフェンス本体はそのまま保持する。
- * @param {string} markdown
- * @returns {string}
- */
-function stripHtmlCommentsPreservingFences(markdown) {
-  return stripMarkdownIgnoredRegions(markdown, false);
-}
-
-/**
  * 文字列 `str` の位置 `index` の文字が直前の連続バックスラッシュによりエスケープされているか返す。
  * @param {string} str
  * @param {number} index
@@ -1027,210 +744,45 @@ function splitMarkdownTableCells(row) {
 }
 
 /**
- * 括弧（() / （））の外側の句読点・改行で節に分割する。
- * @param {string} text
- * @returns {string[]}
+ * 必須欄と同じ名前に見える装飾行や、区切りが欠けた行は重複を見落とすため拒否する。
+ * @param {string[]} lines
+ * @param {Set<string>} fields
+ * @returns {Map<string, string> | null}
  */
-function splitOutsideParentheses(text) {
-  /** @type {string[]} */
-  const clauses = [];
-  let depth = 0;
-  let current = '';
-  for (const ch of text) {
-    if (ch === '(' || ch === '（') {
-      depth += 1;
-      current += ch;
-      continue;
-    }
-    if (ch === ')' || ch === '）') {
-      depth = Math.max(0, depth - 1);
-      current += ch;
-      continue;
-    }
+function readReleaseRows(lines, fields) {
+  const rows = new Map();
+  for (const line of lines) {
+    if (!line.includes('|')) continue;
+    const raw = line.trim();
+    const [label, ...cells] = splitMarkdownTableCells(raw);
+    const key = label
+      .replace(/<\/?[a-z][^>]*>/gi, '')
+      .replace(/[\p{Cf}*_~\x60]/gu, '')
+      .trim();
+    if (!fields.has(key)) continue;
     if (
-      depth === 0 &&
-      (ch === '、' ||
-        ch === '。' ||
-        ch === ',' ||
-        ch === '，' ||
-        ch === ';' ||
-        ch === '；' ||
-        ch === '\n' ||
-        ch === '\r')
+      rows.has(key) ||
+      label !== key ||
+      !raw.startsWith('|') ||
+      !raw.endsWith('|') ||
+      isEscapedAt(raw, raw.length - 1) ||
+      cells.length === 0
     ) {
-      const trimmed = current.trim();
-      if (trimmed.length > 0) clauses.push(trimmed);
-      current = '';
-      continue;
+      return null;
     }
-    current += ch;
+    rows.set(key, cells.join(' | ').trim());
   }
-  const tail = current.trim();
-  if (tail.length > 0) clauses.push(tail);
-  return clauses;
+  return rows;
 }
 
-/** @param {string} text */
-function stripInlineFormatting(text) {
-  return text
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/^\s*[-*•]\s+/, '')
-    .trim();
-}
-
-/**
- * `なし（...）` のように先頭が「なし」系トークンかつ末尾まで単一の対応括弧で閉じている場合、
- * 括弧内の文字列を返す。該当しない場合は `null`。
- * @param {string} text
- * @returns {string | null}
- */
-function extractNoneParentheticalNote(text) {
-  const match = UNVERIFIED_NONE_PREFIX_PATTERN.exec(text);
-  if (!match) return null;
-  const openIndex = match[0].length - 1;
-  let depth = 0;
-  for (let i = openIndex; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '(' || ch === '（') {
-      depth += 1;
-    } else if (ch === ')' || ch === '）') {
-      depth -= 1;
-      if (depth === 0) {
-        if (i !== text.length - 1) return null;
-        return text.slice(openIndex + 1, i).trim();
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * 節が観点 18（X-14・公開時必須）のデプロイ後確認待ちのみを表しているかを肯定ホワイトリストで判定する。
- * 他の未検証項目（実機 E2E・手動テスト・画面確認等）が同一節に混在する場合は必ず `false` を返す。
- * @param {string} clause
- * @returns {boolean}
- */
-function isStrictViewpoint18OnlyClause(clause) {
-  if (clause.length === 0) return false;
-  if (
-    NON_POST_DEPLOY_REQUIRED_PATTERN.test(clause) ||
-    UPPERCASE_PENDING_TOKEN_PATTERN.test(clause)
-  ) {
-    return false;
-  }
-  if (!VIEWPOINT18_SUBJECT_PATTERN.test(clause)) return false;
-  const remainder = clause.replace(VIEWPOINT18_ALLOWED_TOKEN_PATTERN, '');
-  return remainder.length === 0;
-}
-
-/**
- * `未検証の必須項目と理由` 欄（または証跡コメント内の未検証項目行）を分類する。
- * 観点 18（X-14・公開時必須）のデプロイ後確認待ちのみが残る場合に限り自動配信を許可し、
- * 公開前必須項目（X-01〜X-13・観点 1〜17・変異テスト・実機 E2E 等）が 1 件でも混在していれば拒否する。
- * @param {unknown} rawCell
- * @returns {{
- *   ok: boolean,
- *   reason: 'OK' | 'UNVERIFIED_FIELD_MISSING' | 'REQUIRED_ITEMS_UNVERIFIED',
- *   hasPreReleaseUnverified: boolean,
- *   hasPostDeployWaitingOnly: boolean,
- * }}
- */
-export function classifyUnverifiedItems(rawCell) {
-  if (typeof rawCell !== 'string') {
-    return {
-      ok: false,
-      reason: 'UNVERIFIED_FIELD_MISSING',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    };
-  }
-  const normalized = stripInlineFormatting(
-    rawCell.replace(BR_TAG_PATTERN, '\n'),
-  );
-  if (normalized.length === 0 || isPlaceholderText(normalized)) {
-    return {
-      ok: false,
-      reason: 'UNVERIFIED_FIELD_MISSING',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    };
-  }
-  if (UNVERIFIED_ALLOWED_NONE_PATTERN.test(normalized)) {
-    return {
-      ok: true,
-      reason: 'OK',
-      hasPreReleaseUnverified: false,
-      hasPostDeployWaitingOnly: false,
-    };
-  }
-
-  const clauses = splitOutsideParentheses(normalized)
-    .map((c) => stripInlineFormatting(c))
-    .filter(Boolean);
-  if (clauses.length === 0) {
-    return {
-      ok: false,
-      reason: 'UNVERIFIED_FIELD_MISSING',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    };
-  }
-
-  let hasPostDeployWaitingOnly = false;
-  let hasPreReleaseSatisfiedPreamble = false;
-  for (const clause of clauses) {
-    if (UNVERIFIED_ALLOWED_NONE_PATTERN.test(clause)) {
-      continue;
-    }
-    if (PRE_RELEASE_SATISFIED_PREAMBLE_PATTERN.test(clause)) {
-      hasPreReleaseSatisfiedPreamble = true;
-      continue;
-    }
-    const noneNote = extractNoneParentheticalNote(clause);
-    if (noneNote !== null) {
-      if (!isStrictViewpoint18OnlyClause(noneNote)) {
-        return {
-          ok: false,
-          reason: 'REQUIRED_ITEMS_UNVERIFIED',
-          hasPreReleaseUnverified: true,
-          hasPostDeployWaitingOnly: false,
-        };
-      }
-      hasPostDeployWaitingOnly = true;
-      continue;
-    }
-    if (!isStrictViewpoint18OnlyClause(clause)) {
-      return {
-        ok: false,
-        reason: 'REQUIRED_ITEMS_UNVERIFIED',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      };
-    }
-    hasPostDeployWaitingOnly = true;
-  }
-
-  if (hasPreReleaseSatisfiedPreamble && !hasPostDeployWaitingOnly) {
-    return {
-      ok: false,
-      reason: 'REQUIRED_ITEMS_UNVERIFIED',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    };
-  }
-
-  return {
-    ok: true,
-    reason: 'OK',
-    hasPreReleaseUnverified: false,
-    hasPostDeployWaitingOnly,
-  };
+/** @param {string | undefined} value */
+function readToken(value) {
+  return (value ?? '').replace(/^\x60([^\x60]+)\x60$/, '$1').trim();
 }
 
 /**
  * PR 本文の単一可視セクション `### 差分検証メモ` を厳格に解析する。
- * HTML コメントやコードブロック内の例示は除外し、同一リポジトリ以外の GitHub run / comment URL は
+ * HTML コメントやコードブロック内の例示は除外し、同一リポジトリ以外の URL は
  * `externalEvidenceUrls` として分離して外部コメント片の誤認識を防ぐ。
  * @param {unknown} body
  * @param {string} repoFullName
@@ -1260,6 +812,7 @@ export function classifyUnverifiedItems(rawCell) {
  *           | { kind: 'run', runId: number, repo: string }
  *         >,
  *         externalEvidenceUrls: string[],
+ *         invalidEvidenceReference: boolean,
  *       },
  *     }
  * }
@@ -1287,103 +840,52 @@ export function parseCanonicalPrMemo(body, repoFullName) {
     sectionLines.push(line);
   }
 
-  /** @type {Map<string, string>} */
-  const rows = new Map();
-  for (const rawLine of sectionLines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed.includes('|')) continue;
-    const cells = splitMarkdownTableCells(trimmed);
-    const field = normalizeMemoKey(cells[0] ?? '');
-    if (
-      /^(?:前回配信 SHA|base SHA|head SHA|保留解除基準|影響範囲と選定理由|公開前必須結果|確認結果・証跡リンク|未検証の必須項目と理由|公開前判定)$/.test(
-        field,
-      ) &&
-      (cells[0] !== field || !isClosedTableRowLine(trimmed))
-    ) {
-      return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
-    }
-    if (!isClosedTableRowLine(trimmed)) continue;
-    if (cells.length < 2) continue;
-    if (
-      cells.every((c) =>
-        TABLE_SEPARATOR_CELL_PATTERN.test(c.replace(/\s+/g, '')),
-      )
-    ) {
-      continue;
-    }
-    const key = cells[0];
-    if (key === '項目') continue;
-    if (rows.has(key)) {
-      return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
-    }
-    const value = cells.slice(1).join(' | ').trim();
-    rows.set(key, value);
-  }
+  const rows = readReleaseRows(sectionLines, MEMO_FIELDS);
+  if (!rows) return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
 
-  /** @param {string} raw */
-  const unwrapCodeToken = (raw) => raw.replace(/^`([^`]+)`$/, '$1').trim();
-
-  const lastDeployedSha = unwrapCodeToken(rows.get('前回配信 SHA') ?? '');
-  const baseSha = unwrapCodeToken(rows.get('base SHA') ?? '');
-  const headSha = unwrapCodeToken(rows.get('head SHA') ?? '');
-  const holdEventId = unwrapCodeToken(rows.get('保留解除基準') ?? '');
+  const lastDeployedSha = readToken(rows.get('前回配信 SHA'));
+  const baseSha = readToken(rows.get('base SHA'));
+  const headSha = readToken(rows.get('head SHA'));
+  const holdEventId = readToken(rows.get('保留解除基準'));
   const impactSummary = rows.get('影響範囲と選定理由') ?? '';
   const evidenceCell = rows.get('確認結果・証跡リンク') ?? '';
   const unverifiedCell = rows.get('未検証の必須項目と理由') ?? '';
-  const decision = unwrapCodeToken(rows.get('公開前判定') ?? '');
+  const decision = readToken(rows.get('公開前判定'));
 
-  const expectedRepoLower = repoFullName.trim().toLowerCase();
+  const repo = repoFullName.trim().toLowerCase();
+  const externalUrls = new Set();
+  const commentIds = new Set();
+  const runIds = new Set();
+  let invalidEvidenceReference = false;
+
+  // URL 内のフラグメントを短縮参照として二重に拾わない。
+  const withoutUrls = evidenceCell.replace(ANY_HTTP_URL_PATTERN, (url) => {
+    const github = GITHUB_REPO_URL_PATTERN.exec(url);
+    if (!github || github[1].toLowerCase() !== repo) {
+      externalUrls.add(url);
+    } else {
+      const comment = COMMENT_PATH_PATTERN.exec(github[2]);
+      const run = RUN_PATH_PATTERN.exec(github[2]);
+      const id = Number(comment?.[1] ?? run?.[1]);
+      if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
+      else if (comment) commentIds.add(id);
+      else runIds.add(id);
+    }
+    return ' ';
+  });
+  for (const match of withoutUrls.matchAll(SHORT_COMMENT_REF_PATTERN)) {
+    const id = Number(match[1]);
+    if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
+    else commentIds.add(id);
+  }
 
   /** @type {Array<{ kind: 'comment', commentId: number, repo: string } | { kind: 'run', runId: number, repo: string }>} */
   const evidenceRefs = [];
-  /** @type {string[]} */
-  const externalEvidenceUrls = [];
-  const seenCommentIds = new Set();
-  const seenRunIds = new Set();
-  const seenExternalUrls = new Set();
-
-  for (const m of evidenceCell.matchAll(GITHUB_COMMENT_URL_PATTERN)) {
-    const fullUrl = m[0];
-    const refRepo = m[1];
-    const commentId = Number(m[3]);
-    if (refRepo.toLowerCase() !== expectedRepoLower) {
-      if (!seenExternalUrls.has(fullUrl)) {
-        seenExternalUrls.add(fullUrl);
-        externalEvidenceUrls.push(fullUrl);
-      }
-      continue;
-    }
-    if (Number.isInteger(commentId) && !seenCommentIds.has(commentId)) {
-      seenCommentIds.add(commentId);
-      evidenceRefs.push({ kind: 'comment', commentId, repo: repoFullName });
-    }
+  for (const commentId of commentIds) {
+    evidenceRefs.push({ kind: 'comment', commentId, repo: repoFullName });
   }
-
-  // 外部 URL・非 GitHub URL を含むすべての HTTP(S) URL をマスクした後にのみ短縮参照 `#issuecomment-<id>` を抽出する。
-  const maskedEvidenceCell = evidenceCell.replace(ANY_HTTP_URL_PATTERN, ' ');
-  for (const m of maskedEvidenceCell.matchAll(SHORT_COMMENT_REF_PATTERN)) {
-    const commentId = Number(m[1]);
-    if (Number.isInteger(commentId) && !seenCommentIds.has(commentId)) {
-      seenCommentIds.add(commentId);
-      evidenceRefs.push({ kind: 'comment', commentId, repo: repoFullName });
-    }
-  }
-
-  for (const m of evidenceCell.matchAll(GITHUB_RUN_URL_PATTERN)) {
-    const fullUrl = m[0];
-    const refRepo = m[1];
-    const runId = Number(m[2]);
-    if (refRepo.toLowerCase() !== expectedRepoLower) {
-      if (!seenExternalUrls.has(fullUrl)) {
-        seenExternalUrls.add(fullUrl);
-        externalEvidenceUrls.push(fullUrl);
-      }
-      continue;
-    }
-    if (Number.isInteger(runId) && !seenRunIds.has(runId)) {
-      seenRunIds.add(runId);
-      evidenceRefs.push({ kind: 'run', runId, repo: repoFullName });
-    }
+  for (const runId of runIds) {
+    evidenceRefs.push({ kind: 'run', runId, repo: repoFullName });
   }
 
   return {
@@ -1394,94 +896,102 @@ export function parseCanonicalPrMemo(body, repoFullName) {
       headSha,
       holdEventId,
       impactSummary,
-      requiredResult: unwrapCodeToken(rows.get('公開前必須結果') ?? ''),
+      requiredResult: readToken(rows.get('公開前必須結果')),
       evidenceCell,
       unverifiedCell,
       decision,
       evidenceRefs,
-      externalEvidenceUrls,
+      externalEvidenceUrls: [...externalUrls],
+      invalidEvidenceReference,
     },
   };
 }
 
 /**
- * PR 本文の正本メモ内容（影響範囲・証跡・外部 URL 不在・未検証分類）を検証する。
+ * 自由記述は記入の有無だけを検査し、合否は公開前必須結果で判定する。
  * @param {ReturnType<typeof parseCanonicalPrMemo> & { ok: true }} parsed
  */
-export function validateCanonicalMemoContent(parsed) {
-  const { impactSummary, evidenceCell, unverifiedCell, externalEvidenceUrls } =
-    parsed.memo;
-  if (isNoneOrEmptyValue(impactSummary) || isPlaceholderText(impactSummary)) {
+export function validateCanonicalMemoContent({ memo }) {
+  if (
+    isNoneOrEmptyValue(memo.impactSummary) ||
+    isPlaceholderText(memo.impactSummary)
+  ) {
     return { ok: false, reason: 'IMPACT_SUMMARY_MISSING' };
   }
-  if (externalEvidenceUrls.length > 0) {
+  if (memo.externalEvidenceUrls.length > 0) {
     return { ok: false, reason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE' };
   }
+  if (memo.invalidEvidenceReference) {
+    return { ok: false, reason: 'EVIDENCE_REFERENCE_INVALID' };
+  }
   if (
-    isNoneOrEmptyValue(evidenceCell) ||
-    isPlaceholderText(evidenceCell) ||
-    hasEvidenceFailureSignal(evidenceCell)
+    isNoneOrEmptyValue(memo.evidenceCell) ||
+    isPlaceholderText(memo.evidenceCell)
   ) {
-    return { ok: false, reason: 'EVIDENCE_INVALID_OR_FAILED' };
+    return { ok: false, reason: 'EVIDENCE_MISSING' };
   }
-  const unverifiedCheck = classifyUnverifiedItems(unverifiedCell);
-  if (!unverifiedCheck.ok) {
-    return { ok: false, reason: unverifiedCheck.reason };
+  if (
+    EMPTY_VALUE_PATTERN.test(
+      stripMarkdownInlineFormatting(memo.unverifiedCell),
+    ) ||
+    isPlaceholderText(memo.unverifiedCell)
+  ) {
+    return { ok: false, reason: 'UNVERIFIED_FIELD_MISSING' };
   }
-  if (parsed.memo.requiredResult !== '合格') {
+  if (memo.requiredResult !== '合格') {
     return { ok: false, reason: 'REQUIRED_RESULT_NOT_PASSED' };
   }
   return { ok: true, reason: 'OK' };
 }
 
-function normalizeMemoKey(key) {
-  return key
-    .replace(/<\/?[a-z][^>]*>/gi, '')
-    .replace(/[\p{Cf}*_~\x60]/gu, '')
-    .trim();
+/**
+ * @param {unknown} body
+ * @param {string} [expectedHeadSha]
+ */
+export function verifyEvidenceCommentBody(body, expectedHeadSha) {
+  const visible =
+    typeof body === 'string' ? stripVisibleMarkdownIgnoredRegions(body) : '';
+  if (!visible.trim()) return { ok: false, reason: 'EVIDENCE_COMMENT_EMPTY' };
+
+  const rows = readReleaseRows(visible.split('\n'), COMMENT_FIELDS);
+  const headSha = readToken(rows?.get('head SHA'));
+  if (
+    !rows ||
+    !isSha40(headSha) ||
+    (expectedHeadSha !== undefined && headSha !== expectedHeadSha) ||
+    readToken(rows.get('公開前必須結果')) !== '合格' ||
+    (rows.has('公開前判定') && readToken(rows.get('公開前判定')) !== '公開可能')
+  ) {
+    return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
+  }
+  return { ok: true, reason: 'OK' };
 }
 
-export function matchesEvidenceComment(comment, target) {
+export function verifyEvidenceComment(comment, target) {
+  const result = verifyEvidenceCommentBody(comment.body, target.headSha);
+  if (!result.ok) return result;
   if (
     !isSha40(target.headSha) ||
     !Number.isSafeInteger(target.prNumber) ||
     typeof comment.issue_url !== 'string' ||
     !comment.issue_url.endsWith(`/issues/${target.prNumber}`)
-  )
-    return false;
-  const rows = new Map();
-  for (const line of stripVisibleMarkdownIgnoredRegions(
-    comment.body ?? '',
-  ).split(/\r?\n/)) {
-    const raw = line.trim();
-    if (!raw.includes('|')) continue;
-    const cells = splitMarkdownTableCells(raw);
-    const key = normalizeMemoKey(cells[0] ?? '');
-    if (key !== 'head SHA' && key !== '公開前必須結果' && key !== '公開前判定')
-      continue;
-    if (
-      rows.has(key) ||
-      cells[0] !== key ||
-      !isClosedTableRowLine(raw) ||
-      cells.length !== 2
-    )
-      return false;
-    rows.set(key, cells[1].replace(/^\x60([^\x60]+)\x60$/, '$1'));
+  ) {
+    return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
   }
-  return (
-    rows.get('head SHA') === target.headSha &&
-    rows.get('公開前必須結果') === '合格' &&
-    (!rows.has('公開前判定') || rows.get('公開前判定') === '公開可能')
-  );
+  return result;
 }
 
-export function matchesEvidenceRun(run, target) {
+const EVIDENCE_WORKFLOWS = new Map([
+  ['.github/workflows/ci.yml', new Set(['pull_request', 'workflow_dispatch'])],
+]);
+
+// mutator-critical
+export function matchesEvidenceRun(run, repo, headSha) {
   return (
-    Number.isSafeInteger(target.prNumber) &&
-    isSha40(target.headSha) &&
-    run.head_sha === target.headSha &&
-    Array.isArray(run.pull_requests) &&
-    run.pull_requests.some((pr) => pr?.number === target.prNumber)
+    run.repository?.full_name?.toLowerCase() === repo.toLowerCase() &&
+    isSha40(headSha) &&
+    run.head_sha === headSha &&
+    EVIDENCE_WORKFLOWS.get(run.path)?.has(run.event) === true
   );
 }
 
@@ -1492,413 +1002,15 @@ export function evaluateMemoForRelease(parsed, expected) {
     return { ok: false, reason: 'PR_DECISION_HOLD' };
   if (memo.decision !== '公開可能')
     return { ok: false, reason: 'PR_DECISION_NOT_RELEASABLE' };
-  if (memo.holdEventId !== expected.holdEventId)
+  if (!memo.holdEventId || memo.holdEventId !== expected.holdEventId)
     return { ok: false, reason: 'HOLD_EVENT_ID_MISMATCH' };
-  if (memo.baseSha !== expected.baseSha)
+  if (!isSha40(memo.baseSha) || memo.baseSha !== expected.baseSha)
     return { ok: false, reason: 'RECORDED_BASE_SHA_MISMATCH' };
-  if (memo.headSha !== expected.headSha)
+  if (!isSha40(memo.headSha) || memo.headSha !== expected.headSha)
     return { ok: false, reason: 'RECORDED_HEAD_SHA_MISMATCH' };
   if (!isSha40(memo.lastDeployedSha))
     return { ok: false, reason: 'RECORDED_LAST_DEPLOYED_SHA_INVALID' };
   return validateCanonicalMemoContent(parsed);
-}
-
-/**
- * @param {string} trimmed
- * @returns {boolean}
- */
-function isClosedTableRowLine(trimmed) {
-  return (
-    trimmed.startsWith('|') &&
-    trimmed.endsWith('|') &&
-    !isEscapedAt(trimmed, trimmed.length - 1)
-  );
-}
-
-/**
- * @param {readonly string[]} cells
- * @returns {boolean}
- */
-function isTableSeparatorCells(cells) {
-  return (
-    cells.length > 0 &&
-    cells.every((c) => TABLE_SEPARATOR_CELL_PATTERN.test(c.replace(/\s+/g, '')))
-  );
-}
-
-/**
- * 証跡コメント内の未検証項目テーブル行を列単位（対象・区分・理由・影響）で検証する。
- * 全セルが「なし」系、または観点 18（X-14・公開時必須）のみのデプロイ後確認待ち行である場合のみ許可する。
- * @param {readonly string[]} cells
- * @param {readonly string[] | null} activeTableHeaders
- * @returns {boolean}
- */
-function isAllowedUnverifiedTableRow(cells, activeTableHeaders) {
-  const allNone = cells.every((c) => {
-    const cleanCell = stripInlineFormatting(c);
-    return (
-      cleanCell.length === 0 || UNVERIFIED_ALLOWED_NONE_PATTERN.test(cleanCell)
-    );
-  });
-  if (allNone) return true;
-
-  const headerCategoryIdx = activeTableHeaders
-    ? activeTableHeaders.findIndex((h) => /区分/.test(h))
-    : -1;
-  const useStructuredColumns =
-    headerCategoryIdx >= 0 ||
-    (activeTableHeaders === null && cells.length >= 3);
-
-  if (!useStructuredColumns) {
-    if (cells.some((c) => hasHardFailureOrInvalid(c))) return false;
-    return classifyUnverifiedItems(cells.join(' ')).ok;
-  }
-
-  const subjectIdx = activeTableHeaders
-    ? Math.max(
-        0,
-        activeTableHeaders.findIndex((h) => /対象|観点|項目/.test(h)),
-      )
-    : 0;
-  const categoryIdx = headerCategoryIdx >= 0 ? headerCategoryIdx : 1;
-  const reasonIdx = activeTableHeaders
-    ? activeTableHeaders.findIndex((h) => /理由/.test(h))
-    : 2;
-  const impactIdx = activeTableHeaders
-    ? activeTableHeaders.findIndex((h) => /影響|可否|判定/.test(h))
-    : cells.length >= 4
-      ? 3
-      : -1;
-
-  const subjectCell = stripInlineFormatting(cells[subjectIdx] ?? '');
-  const categoryCell = stripInlineFormatting(cells[categoryIdx] ?? '');
-  const reasonCell =
-    reasonIdx >= 0 ? stripInlineFormatting(cells[reasonIdx] ?? '') : '';
-  const impactCell =
-    impactIdx >= 0 ? stripInlineFormatting(cells[impactIdx] ?? '') : '';
-
-  if (categoryCell !== '公開時必須') return false;
-  if (subjectCell.length === 0) return false;
-  if (!isStrictViewpoint18OnlyClause(`${subjectCell} ${categoryCell}`)) {
-    return false;
-  }
-
-  if (reasonIdx >= 0) {
-    if (reasonCell.length === 0 || hasHardFailureOrInvalid(reasonCell)) {
-      return false;
-    }
-    const reasonOk =
-      classifyUnverifiedItems(reasonCell).ok ||
-      isStrictViewpoint18OnlyClause(
-        `${subjectCell} ${categoryCell}（${reasonCell}）`,
-      );
-    if (!reasonOk) return false;
-  }
-
-  if (impactIdx >= 0 && impactCell.length > 0) {
-    if (/公開保留/.test(impactCell)) return false;
-    const impactWithoutPostDeployNote = impactCell.replace(
-      POST_DEPLOY_IN_PROGRESS_NOTE_PATTERN,
-      '',
-    );
-    if (
-      hasHardFailureOrInvalid(impactWithoutPostDeployNote) ||
-      /未検証/.test(impactWithoutPostDeployNote) ||
-      hasUnnegatedUnconfirmedToken(impactWithoutPostDeployNote)
-    ) {
-      return false;
-    }
-  }
-
-  const checkedIndices = new Set(
-    [subjectIdx, categoryIdx, reasonIdx, impactIdx].filter((idx) => idx >= 0),
-  );
-  for (let idx = 0; idx < cells.length; idx += 1) {
-    if (checkedIndices.has(idx)) continue;
-    const extraCell = stripInlineFormatting(cells[idx]);
-    if (
-      extraCell.length > 0 &&
-      (hasHardFailureOrInvalid(extraCell) ||
-        /公開保留|未検証/.test(extraCell) ||
-        hasUnnegatedUnconfirmedToken(extraCell))
-    ) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-function evidenceResultCells(cells, headers) {
-  const label = stripInlineFormatting(cells[0]);
-  if (
-    headers?.[0] === '項目 ID' &&
-    headers[1] === '確認項目' &&
-    /^X-\d+$/.test(label)
-  ) {
-    const result = headers.findIndex((h) => h === '初期判定' || h === '判定');
-    if (result >= 0) {
-      const decision = stripInlineFormatting(cells[result] ?? '');
-      if (cells.length !== headers.length) return null;
-      const pendingPostDeploy =
-        label === 'X-14' &&
-        cells[headers.indexOf('区分')] === '公開時必須' &&
-        decision === '未検証';
-      if (!pendingPostDeploy && !['合格', '対象外'].includes(decision))
-        return null;
-      return cells.filter(
-        (_, index) =>
-          index !== result &&
-          !['確認項目', '確認時の要点'].includes(headers[index]),
-      );
-    }
-  }
-  if (label === '公開前判定と配信後確認' && cells.length === 2) {
-    return [cells[1].replaceAll('配信済み・未検証', '')];
-  }
-  return cells;
-}
-
-/**
- * 参照証跡コメント本文の妥当性を構造的に検証する。
- * 可視本文が空（HTML コメント、空コードフェンス、見出し・空表・空 `<details>`・前置き文のみ等）の場合は
- * `EVIDENCE_COMMENT_EMPTY` を返す。
- * コードフェンス内のログ行も失敗・不合格・失効・未検証・未確認シグナルを検査し、
- * フェンス外ではテーブルのヘッダ行＋区切り行を動的に識別して公式マトリクスの記入済み表を許容しつつ、
- * 未記入テンプレート・未確認・不合格・失敗・失効・公開前必須の未検証を拒否する。
- * @param {string} commentBody
- * @returns {{ ok: boolean, reason: 'OK' | 'EVIDENCE_COMMENT_EMPTY' | 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' }}
- */
-export function verifyEvidenceCommentBody(commentBody) {
-  if (typeof commentBody !== 'string') {
-    return { ok: false, reason: 'EVIDENCE_COMMENT_EMPTY' };
-  }
-  const visible = stripHtmlCommentsPreservingFences(commentBody);
-  const lines = visible.split(/\r?\n/);
-  let hasVisibleContent = false;
-  let inUnverifiedSection = false;
-  let inFence = false;
-  let fenceChar = '';
-  let fenceLen = 0;
-  /** @type {string[] | null} */
-  let activeTableHeaders = null;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const rawLine = lines[i];
-    const trimmed = rawLine.trim();
-
-    if (inFence) {
-      const closeMatch =
-        fenceChar === '`'
-          ? BACKTICK_FENCE_CLOSE_PATTERN.exec(rawLine)
-          : TILDE_FENCE_CLOSE_PATTERN.exec(rawLine);
-      if (closeMatch && closeMatch[1].length >= fenceLen) {
-        inFence = false;
-        fenceChar = '';
-        fenceLen = 0;
-        continue;
-      }
-      if (
-        hasEvidenceFailureSignal(trimmed) ||
-        BACKTICK_TEMPLATE_PLACEHOLDER_PATTERN.test(trimmed)
-      ) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      if (!isNoneOrEmptyValue(trimmed)) {
-        hasVisibleContent = true;
-      }
-      continue;
-    }
-
-    const fenceOpen =
-      BACKTICK_FENCE_OPEN_PATTERN.exec(rawLine) ??
-      TILDE_FENCE_OPEN_PATTERN.exec(rawLine);
-    if (fenceOpen) {
-      const markerIndex = rawLine.indexOf(fenceOpen[1]);
-      const infoString = rawLine
-        .slice(markerIndex + fenceOpen[1].length)
-        .trim();
-      if (infoString.length > 0 && hasEvidenceFailureSignal(infoString)) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      activeTableHeaders = null;
-      inFence = true;
-      fenceChar = fenceOpen[1][0];
-      fenceLen = fenceOpen[1].length;
-      continue;
-    }
-
-    if (trimmed.length === 0) {
-      activeTableHeaders = null;
-      continue;
-    }
-
-    const headingMatch = /^#{1,6}(?:\s+(.*))?$/.exec(trimmed);
-    if (headingMatch) {
-      activeTableHeaders = null;
-      const title = (headingMatch[1] ?? '').trim();
-      inUnverifiedSection = /未検証/.test(title);
-      if (
-        title.length > 0 &&
-        (isPlaceholderText(title) ||
-          hasHardFailureOrInvalid(title) ||
-          hasUnnegatedUnconfirmedToken(title))
-      ) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      continue;
-    }
-
-    if (isClosedTableRowLine(trimmed)) {
-      const cells = splitMarkdownTableCells(trimmed);
-      if (cells.length === 0 || isTableSeparatorCells(cells)) {
-        continue;
-      }
-
-      if (i + 1 < lines.length) {
-        const nextTrimmed = lines[i + 1].trim();
-        if (
-          isClosedTableRowLine(nextTrimmed) &&
-          isTableSeparatorCells(splitMarkdownTableCells(nextTrimmed))
-        ) {
-          if (
-            cells.some(
-              (c) => isPlaceholderText(c) || hasHardFailureOrInvalid(c),
-            )
-          ) {
-            return {
-              ok: false,
-              reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-            };
-          }
-          activeTableHeaders = cells.map((c) => stripInlineFormatting(c));
-          i += 1;
-          continue;
-        }
-      }
-
-      if (cells.some((c) => isPlaceholderText(c))) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-
-      const firstCell = stripInlineFormatting(cells[0]);
-      if (
-        !['head SHA', '公開前必須結果', '公開前判定'].includes(firstCell) &&
-        cells.some((c) => c.trim().length > 0)
-      ) {
-        hasVisibleContent = true;
-      }
-      const hasCategoryHeader =
-        activeTableHeaders?.some((h) => /区分/.test(h)) ?? false;
-      if (
-        !hasCategoryHeader &&
-        /^未検証/.test(firstCell) &&
-        cells.length >= 2
-      ) {
-        const valCheck = classifyUnverifiedItems(cells.slice(1).join(' '));
-        if (!valCheck.ok) {
-          return {
-            ok: false,
-            reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-          };
-        }
-        continue;
-      }
-
-      const tableHasUnverifiedHeader =
-        activeTableHeaders?.some((h) => /未検証/.test(h)) ?? false;
-      if (inUnverifiedSection || tableHasUnverifiedHeader) {
-        if (!isAllowedUnverifiedTableRow(cells, activeTableHeaders)) {
-          return {
-            ok: false,
-            reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-          };
-        }
-        continue;
-      }
-
-      const results = evidenceResultCells(cells, activeTableHeaders);
-      if (
-        !results ||
-        results.some((c) => hasHardFailureOrInvalid(c) || hasCommandFailure(c))
-      ) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      if (
-        results.some((c) => /未検証/.test(c) || hasUnnegatedUnconfirmedToken(c))
-      ) {
-        if (!isAllowedUnverifiedTableRow(cells, activeTableHeaders)) {
-          return {
-            ok: false,
-            reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-          };
-        }
-      }
-      continue;
-    }
-
-    activeTableHeaders = null;
-
-    if (THEMATIC_BREAK_LINE_PATTERN.test(trimmed)) {
-      continue;
-    }
-
-    if (isEmptyReport(trimmed)) {
-      hasVisibleContent = true;
-      continue;
-    }
-    if (
-      isPlaceholderText(trimmed) ||
-      hasHardFailureOrInvalid(trimmed) ||
-      (!inUnverifiedSection && hasCommandFailure(trimmed))
-    ) {
-      return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-    }
-
-    const contentWithoutDetailsWrapper = trimmed
-      .replace(DETAILS_SUMMARY_WRAPPER_PATTERN, '')
-      .trim();
-    if (contentWithoutDetailsWrapper.length === 0) {
-      if (hasUnnegatedUnconfirmedToken(trimmed)) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      continue;
-    }
-
-    const plainProse = stripMarkdownInlineFormatting(
-      contentWithoutDetailsWrapper.replace(/^\s*[-*•]\s+/, ''),
-    );
-    if (
-      !isNoneOrEmptyValue(contentWithoutDetailsWrapper) &&
-      !INTRO_LEAD_IN_ONLY_PATTERN.test(plainProse)
-    ) {
-      hasVisibleContent = true;
-    }
-
-    if (inUnverifiedSection) {
-      const secCheck = classifyUnverifiedItems(contentWithoutDetailsWrapper);
-      if (!secCheck.ok) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      continue;
-    }
-
-    if (
-      /未検証/.test(contentWithoutDetailsWrapper) ||
-      hasUnnegatedUnconfirmedToken(trimmed)
-    ) {
-      const lineCheck = classifyUnverifiedItems(contentWithoutDetailsWrapper);
-      if (!lineCheck.ok) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-    }
-  }
-
-  if (!hasVisibleContent) {
-    return { ok: false, reason: 'EVIDENCE_COMMENT_EMPTY' };
-  }
-
-  return { ok: true, reason: 'OK' };
 }
 
 /**

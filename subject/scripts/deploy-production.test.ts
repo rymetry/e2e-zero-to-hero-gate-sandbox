@@ -20,9 +20,11 @@ import {
 import {
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
+  deriveLiveDeploymentState,
   formatSuccessStatusDescription,
   PHASE_CF_DISPATCH_STARTED,
   PHASE_PRE_FENCE,
+  selectPendingBaseline,
 } from './lib/deploy-gate.mjs';
 
 const REPO = 'rymetry/e2e-zero-to-hero';
@@ -1852,6 +1854,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
 
     const jobsErrComments = postComments('jobs_error');
     expect(jobsErrComments).toHaveLength(1);
+    expect(jobsErrComments[0]).toContain('HOLD_REQUESTED');
     expect(jobsErrComments[0]).toContain('STOP_INDETERMINATE');
     expect(jobsErrComments[0]).toContain('STATE_FETCH_ERROR');
 
@@ -1862,6 +1865,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
 
     const activeJobComments = postComments('page2_active_job');
     expect(activeJobComments).toHaveLength(1);
+    expect(activeJobComments[0]).toContain('HOLD_REQUESTED');
     expect(activeJobComments[0]).toContain('STOP_PENDING_IN_FLIGHT');
     expect(activeJobComments[0]).toContain('1 件');
   });
@@ -2448,6 +2452,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
 
     cli.cmdHoldStatus();
     expect(comments).toHaveLength(1);
+    expect(comments[0]).not.toContain('HOLD_REQUESTED');
     expect(comments[0]).toContain('### 公開可能状態 (NOT_ON_HOLD)');
     expect(comments[0]).not.toContain('STOP_INDETERMINATE');
   });
@@ -5275,14 +5280,19 @@ describe('Initial production baseline', () => {
     deployments = [latest],
     publicSha = SHA_LIVE,
     failStatus = false,
+    createdId = 999,
+    runStatus = 'completed',
+    restStatuses = undefined as unknown,
     fetchImpl = (async () =>
       makeJsonResponse({ sha: publicSha })) as typeof fetch,
   } = {}) {
     const sent: Array<{ path: string; payload: unknown }> = [];
     const outputs: Record<string, string> = {};
+    const summary: string[] = [];
     const cli = createDeployProductionCli({
       env: {
         GH_REPO: REPO,
+        GITHUB_RUN_ID: '700',
         TARGET_SHA: SHA_LIVE,
         CF_DEPLOYED_AT: deployedAt,
         CF_VERSION_ID: CF_VER_LIVE,
@@ -5292,13 +5302,35 @@ describe('Initial production baseline', () => {
         SITE_URL: 'https://example.test',
         ...input,
       },
-      ghJson: () => makeDeploymentsGraphqlResponse(records),
+      ghJson: (args) => {
+        const url = args[1];
+        if (url === 'graphql') return makeDeploymentsGraphqlResponse(records);
+        if (url === `repos/${REPO}/actions/runs/700`) {
+          return { id: 700, status: runStatus };
+        }
+        const deployment = records.find((record) =>
+          url.startsWith(
+            `repos/${REPO}/deployments/${record.databaseId}/statuses?`,
+          ),
+        );
+        if (!deployment) throw new Error(`Unexpected request: ${url}`);
+        if (restStatuses !== undefined) return restStatuses;
+        const status = deployment.latestStatus;
+        return status
+          ? [
+              {
+                state: status.state.toLowerCase(),
+                description: status.description,
+              },
+            ]
+          : [];
+      },
       ghSend: (_m, path, payload) => {
         sent.push({ path, payload });
         if (path.endsWith('/statuses') && failStatus) {
           throw new Error('temporary status API failure');
         }
-        return { id: 999, sha: SHA_LIVE };
+        return { id: createdId, sha: SHA_LIVE };
       },
       fetchImpl,
       fetchCloudflareState: async () => ({
@@ -5306,10 +5338,10 @@ describe('Initial production baseline', () => {
         cfVersions: [{ id: CF_VER_LIVE, tag: null }],
       }),
       writeOutputs: (out) => Object.assign(outputs, out),
-      appendSummary: () => {},
+      appendSummary: (lines) => summary.push(...lines),
       now: () => '2026-12-19T05:00:00Z',
     });
-    return { cli, sent, outputs };
+    return { cli, sent, outputs, summary };
   }
   it('records only verified latest deployment and SHA as initial baseline', async () => {
     const { cli, sent, outputs } = seed({
@@ -5325,6 +5357,7 @@ describe('Initial production baseline', () => {
       ref: SHA_LIVE,
       payload: {
         deployMode: 'baseline',
+        sourceRunId: 700,
         notifyPostDeploy: false,
         cfDeployedAt: deployedAt,
       },
@@ -5338,14 +5371,14 @@ describe('Initial production baseline', () => {
       },
     });
   });
-  async function interruptedBaseline(input: Record<string, string> = {}) {
-    const { cli, sent } = seed({ failStatus: true, input });
+  async function interruptedBaseline(options: Parameters<typeof seed>[0] = {}) {
+    const { cli, sent } = seed({ ...options, failStatus: true });
     await expect(cli.cmdSeedBaseline()).rejects.toThrow(
       'temporary status API failure',
     );
     const record = {
       ...makeGraphqlDeploymentNode({
-        databaseId: 999,
+        databaseId: options.createdId ?? 999,
         sha: SHA_LIVE,
         latestState: null,
       }),
@@ -5357,6 +5390,277 @@ describe('Initial production baseline', () => {
     return { record, expectedStatus: sent[1] };
   }
 
+  const reconcileInput = {
+    TARGET_DEPLOYMENT_ID: '999',
+    DEPLOY_REASON: '実行元終了後に登録未成立を確認。稼働版が変わったため再登録',
+    GITHUB_RUN_ID: '701',
+  };
+  const changed = {
+    deployments: [
+      { ...latest, id: CF_DEP_NEW, createdOn: '2024-03-01T12:00:00Z' },
+    ],
+    publicSha: SHA_NEW,
+  };
+  it('retries after two manual failures, completes the third claim once and derives only the success', async () => {
+    const records: ReturnType<typeof makeGraphqlDeploymentNode>[] = [];
+    for (const id of [999, 1000]) {
+      const { record } = await interruptedBaseline({ records, createdId: id });
+      const clear = seed({
+        ...changed,
+        records: [record, ...records],
+        input: { ...reconcileInput, TARGET_DEPLOYMENT_ID: String(id) },
+      });
+      await clear.cli.cmdReconcile();
+      expect(clear.outputs).toEqual({ outcome: 'cleared' });
+      const description = 'v1 reconciled=baseline-not-registered run=701';
+      expect(clear.sent).toEqual([
+        {
+          path: `repos/${REPO}/deployments/${id}/statuses`,
+          payload: { state: 'failure', auto_inactive: false, description },
+        },
+      ]);
+      const text = clear.summary.join('\n');
+      for (const evidence of [
+        `#${id}`,
+        '700',
+        'completed',
+        CF_DEP_NEW,
+        SHA_NEW,
+        reconcileInput.DEPLOY_REASON,
+      ]) {
+        expect(text).toContain(evidence);
+      }
+      records.push({
+        ...record,
+        latestStatus: {
+          state: 'FAILURE',
+          description,
+          createdAt: record.createdAt,
+        },
+      });
+    }
+    const { record, expectedStatus } = await interruptedBaseline({
+      records,
+      createdId: 1001,
+    });
+    records.push(record);
+    const retry = seed({ records });
+    await retry.cli.cmdSeedBaseline();
+    expect(retry.sent).toEqual([expectedStatus]);
+    const pending = deriveLiveDeploymentState(
+      retry.cli.fetchReleaseDeployments(REPO),
+    );
+    expect(pending.lastDeployed).toBeNull();
+    expect(pending.unresolved.map((d) => d.databaseId)).toEqual([1001]);
+    record.latestStatus = {
+      state: 'SUCCESS',
+      description: (expectedStatus.payload as { description: string })
+        .description,
+      createdAt: record.createdAt,
+    };
+    const after = deriveLiveDeploymentState(
+      retry.cli.fetchReleaseDeployments(REPO),
+    );
+    expect(after.succeeded?.map((d) => d.databaseId)).toEqual([1001]);
+    expect(after.lastDeployed).toMatchObject({
+      databaseId: 1001,
+      sha: SHA_LIVE,
+    });
+    const duplicate = seed({ records });
+    await expect(duplicate.cli.cmdSeedBaseline()).rejects.toThrow(
+      /BASELINE_ALREADY_REGISTERED/,
+    );
+    expect(duplicate.sent).toEqual([]);
+  });
+
+  it.each([
+    { input: {} },
+    { input: { ...reconcileInput, TARGET_DEPLOYMENT_ID: '998' } },
+    { input: { ...reconcileInput, DEPLOY_REASON: ' ' } },
+    { runStatus: 'in_progress' },
+    { runStatus: 'unknown' },
+    { restStatuses: [{ state: 'success' }] },
+    { restStatuses: { unavailable: true } },
+    { deployments: [] },
+    { fetchImpl: async () => makeJsonResponse({}, 503) },
+  ])(
+    'keeps the baseline unresolved if manual recovery is unproven %j',
+    async (invalid) => {
+      const { record } = await interruptedBaseline();
+      const attempt = seed({
+        ...changed,
+        records: [record],
+        input: reconcileInput,
+        ...invalid,
+      });
+      await expect(attempt.cli.cmdReconcile()).rejects.toThrow(/BASELINE_/);
+      expect(attempt.sent).toEqual([]);
+    },
+  );
+
+  it('never applies automatic pre-dispatch failure recovery to an interrupted seed', async () => {
+    const { record } = await interruptedBaseline();
+    record.payload = JSON.stringify({
+      ...JSON.parse(record.payload),
+      sourceRunId: 700,
+    });
+    const attempt = seed({
+      records: [record],
+      input: { GITHUB_RUN_ID: '701' },
+    });
+    await expect(attempt.cli.cmdReconcile()).rejects.toThrow(/BASELINE_/);
+    expect(attempt.sent).toEqual([]);
+  });
+
+  it('does not overwrite a status that has yet to reach GraphQL', async () => {
+    const { record } = await interruptedBaseline();
+    const retry = seed({
+      records: [record],
+      restStatuses: [{ state: 'success' }],
+    });
+    await expect(retry.cli.cmdSeedBaseline()).rejects.toThrow(
+      /BASELINE_ALREADY_REGISTERED/,
+    );
+    expect(retry.sent).toEqual([]);
+  });
+
+  it.each([
+    { schema: 'unknown' },
+    { sourceRunId: null },
+    { sourceRunId: 0 },
+    { claimedAt: 'bad' },
+    { claimedAt: 'bad', cfDeployedAt: '1970-01-01T00:00:00Z' },
+    { claimedAt: '2024-02-29T11:59:59Z' },
+    { baseDeployedSha: SHA_PREV },
+    { preReleaseDecision: '公開可能' },
+    { legacyBaselineBuildId: 'orphan' },
+    { legacyBuildInfoEvidence: 'http-404' },
+    { reason: '旧版の記録が混入' },
+    { targetSha: SHA_NEW },
+    { cfDeployedAt: 'bad' },
+    { cfVersionId: '' },
+    { cfVersionId: 21 },
+    { cfVersionId: ' v' },
+    { cfDeploymentId: 'd ' },
+    { notifyPostDeploy: true },
+    { deployMode: 'forward' },
+    { deployRequestId: 'other' },
+    { baselineShaVerification: 'unknown' },
+  ])(
+    'rejects an invalid prior failure even with a recovery marker %j',
+    async (invalid) => {
+      const { record } = await interruptedBaseline();
+      record.payload = JSON.stringify({
+        ...JSON.parse(record.payload),
+        ...invalid,
+      });
+      record.latestStatus = {
+        state: 'FAILURE',
+        description: 'v1 reconciled=baseline-not-registered run=701',
+        createdAt: record.createdAt,
+      };
+      const retry = seed({ records: [record] });
+      await expect(retry.cli.cmdSeedBaseline()).rejects.toThrow(
+        /BASELINE_ALREADY_REGISTERED/,
+      );
+      expect(retry.sent).toEqual([]);
+    },
+  );
+
+  it('accepts only confirmed failures plus at most one statusless baseline across the history', async () => {
+    const { record } = await interruptedBaseline();
+    const [pending] = seed({ records: [record] }).cli.fetchReleaseDeployments(
+      REPO,
+    );
+    const failed = {
+      ...pending,
+      databaseId: 88,
+      latestState: 'FAILURE',
+      latestDescription: 'v1 reconciled=baseline-not-registered run=701',
+      payload: { ...pending.payload, claimedAt: deployedAt },
+    };
+    expect(selectPendingBaseline([failed, pending])).toEqual(pending);
+    const invalid = [
+      { ...pending, databaseId: 88 },
+      { ...pending, databaseId: 87 },
+      { ...failed, databaseId: 0 },
+      { ...failed, databaseId: 1.2 },
+      { ...failed, environment: 'other' },
+      { ...failed, payload: null },
+      { ...failed, latestState: 'SUCCESS' },
+      { ...failed, latestDescription: null },
+      { ...failed, latestDescription: `x${failed.latestDescription}` },
+      { ...failed, latestDescription: `${failed.latestDescription}x` },
+      {
+        ...failed,
+        sha: SHA_LIVE.slice(0, 39),
+        payload: { ...failed.payload, targetSha: SHA_LIVE.slice(0, 39) },
+      },
+    ];
+    expect(invalid.length).toBeGreaterThan(0);
+    for (const item of invalid) {
+      expect(() => selectPendingBaseline([pending, item])).toThrow(
+        /BASELINE_ALREADY_REGISTERED/,
+      );
+    }
+    expect(() =>
+      selectPendingBaseline([{ ...failed, latestState: 'SUCCESS' }]),
+    ).toThrow(/BASELINE_ALREADY_REGISTERED/);
+    expect(() => selectPendingBaseline([failed, failed])).toThrow(
+      /BASELINE_ALREADY_REGISTERED/,
+    );
+  });
+
+  it('requires legacy evidence for failed attempts before retrying a new baseline', async () => {
+    const html = '<html>旧版</html>';
+    const { record } = await interruptedBaseline({
+      input: legacyInput,
+      fetchImpl: async () =>
+        new Response(html, { headers: { 'content-type': 'text/html' } }),
+    });
+    const [pending] = seed({ records: [record] }).cli.fetchReleaseDeployments(
+      REPO,
+    );
+    const failed = {
+      ...pending,
+      latestState: 'FAILURE',
+      latestDescription: 'v1 reconciled=baseline-not-registered run=701',
+    };
+    expect(selectPendingBaseline([failed])).toBeNull();
+    for (const invalid of [
+      { baselineShaVerification: 'unknown' },
+      { legacyBaselineBuildId: 123 },
+      { legacyBaselineBuildId: '.id' },
+      { legacyBaselineBuildId: 'id.' },
+      { legacyBuildInfoEvidence: 'network' },
+      { reason: null },
+      { reason: ' ' },
+    ]) {
+      expect(() =>
+        selectPendingBaseline([
+          { ...failed, payload: { ...failed.payload, ...invalid } },
+        ]),
+      ).toThrow(/BASELINE_ALREADY_REGISTERED/);
+    }
+  });
+
+  it('refuses to resolve multiple interrupted baselines or a mixed release history', async () => {
+    const { record } = await interruptedBaseline();
+    for (const other of [
+      { ...record, databaseId: 1000 },
+      makeGraphqlDeploymentNode({ databaseId: 1000, sha: SHA_OTHER }),
+    ]) {
+      const attempt = seed({
+        ...changed,
+        records: [record, other],
+        input: reconcileInput,
+      });
+      await expect(attempt.cli.cmdReconcile()).rejects.toThrow(
+        /BASELINE_ALREADY_REGISTERED/,
+      );
+      expect(attempt.sent).toEqual([]);
+    }
+  });
   it('completes an interrupted baseline registration without creating another deployment', async () => {
     const { record, expectedStatus } = await interruptedBaseline();
     const retry = seed({ records: [record] });
@@ -5505,12 +5809,41 @@ describe('Initial production baseline', () => {
         payload: {
           baselineShaVerification: 'legacy-build-record',
           legacyBaselineBuildId: 'workers-build-123',
+          legacyBuildInfoEvidence: status === 404 ? 'http-404' : 'root-html',
           reason: legacyInput.DEPLOY_REASON,
           sourceRunId: 801,
         },
       });
     },
   );
+  it('requires the original build ID and reason when completing a legacy claim', async () => {
+    const fetchImpl = async () => new Response('', { status: 404 });
+    const { record, expectedStatus } = await interruptedBaseline({
+      input: legacyInput,
+      fetchImpl,
+    });
+    for (const different of [
+      { LEGACY_BASELINE_BUILD_ID: 'other' },
+      { DEPLOY_REASON: '根拠の変更' },
+    ]) {
+      const retry = seed({
+        input: { ...legacyInput, ...different },
+        records: [record],
+        fetchImpl,
+      });
+      await expect(retry.cli.cmdSeedBaseline()).rejects.toThrow(
+        /BASELINE_ALREADY_REGISTERED/,
+      );
+      expect(retry.sent).toEqual([]);
+    }
+    const same = seed({
+      input: { ...legacyInput, GITHUB_RUN_ID: '802' },
+      records: [record],
+      fetchImpl,
+    });
+    await same.cli.cmdSeedBaseline();
+    expect(same.sent).toEqual([expectedStatus]);
+  });
   it.each([
     { fetchImpl: async () => new Response('', { status: 404 }), input: {} },
     {
@@ -6952,6 +7285,81 @@ describe('Manual early deployment freshness', () => {
 });
 
 describe('Periodic reconciliation alerts', () => {
+  it.each(['automatic', 'manual', 'unresolved', 'completed'])(
+    'rechecks a mismatch during a deployment without suggesting rollback (%s)',
+    async (phase) => {
+      const summary: string[] = [];
+      const writes: unknown[] = [];
+      let reads = 0;
+      const cli = createDeployProductionCli({
+        env: { GH_REPO: REPO, SITE_URL: 'https://example.test' },
+        ghJson: (args) => {
+          const url = args[1];
+          if (url === 'graphql') {
+            reads++;
+            const current = makeGraphqlDeploymentNode({
+              databaseId: 100,
+              sha: SHA_LIVE,
+            });
+            if (phase === 'completed' && reads > 1)
+              return makeDeploymentsGraphqlResponse([
+                makeGraphqlDeploymentNode({ databaseId: 101, sha: SHA_NEW }),
+              ]);
+            if (phase === 'unresolved')
+              return makeDeploymentsGraphqlResponse([
+                makeGraphqlDeploymentNode({
+                  databaseId: 101,
+                  sha: SHA_NEW,
+                  latestState: 'IN_PROGRESS',
+                }),
+                current,
+              ]);
+            return makeDeploymentsGraphqlResponse([current]);
+          }
+          if (url.includes('/actions/runs?'))
+            return {
+              workflow_runs: [
+                {
+                  id: 801,
+                  path:
+                    phase === 'manual'
+                      ? '.github/workflows/deploy-production-manual.yml'
+                      : '.github/workflows/deploy-production.yml',
+                },
+              ],
+            };
+          if (url.includes('/actions/runs/801/jobs?'))
+            return {
+              jobs: [
+                {
+                  id: 802,
+                  name: 'deploy',
+                  status:
+                    phase === 'automatic' || phase === 'manual'
+                      ? 'in_progress'
+                      : 'completed',
+                },
+              ],
+            };
+          throw new Error(`Unexpected request: ${url}`);
+        },
+        ghSend: (...args) => {
+          writes.push(args);
+          return {};
+        },
+        fetchImpl: async () => makeJsonResponse({ sha: SHA_NEW }),
+        appendSummary: (lines) => summary.push(...lines),
+        log: () => {},
+      });
+      await cli.cmdReadonlyReconcile();
+      const text = summary.join('\n');
+      expect(text).not.toMatch(/rollback|保留管理 Issue を再オープン/);
+      if (phase === 'completed')
+        expect(text).toContain(`GitHub 記録の最新稼働 SHA: \`${SHA_NEW}\``);
+      else expect(text).toContain('再照合');
+      expect(writes).toEqual([]);
+    },
+  );
   it.each([SHA_LIVE, SHA_OTHER])(
     'fails the job on a live SHA mismatch (%s)',
     async (publicSha) => {
@@ -6964,12 +7372,14 @@ describe('Periodic reconciliation alerts', () => {
           RELEASE_OWNERS: 'rymetry',
           SITE_URL: 'https://example.test',
         },
-        ghJson: (args) =>
-          args.join(' ').includes('issue(number:')
+        ghJson: (args) => {
+          if (args[1].includes('/actions/runs?')) return { workflow_runs: [] };
+          return args.join(' ').includes('issue(number:')
             ? makeHoldIssueResponse('OPEN')
             : makeDeploymentsGraphqlResponse([
                 makeGraphqlDeploymentNode({ databaseId: 100, sha: SHA_LIVE }),
-              ]),
+              ]);
+        },
         ghSend: (...args) => {
           writes.push(args);
           return {};
@@ -6994,7 +7404,26 @@ describe('Periodic reconciliation alerts', () => {
 });
 
 describe('Forward release', () => {
-  it('selects a merged verified PR, deploys once and records the Cloudflare result', async () => {
+  it.each([
+    'success',
+    'ci-failed',
+    'wrong-run',
+    'deleted',
+    'lookup-error',
+    'changed-comment',
+    'no-hash',
+    'held-comment',
+  ])('rechecks evidence before calling Cloudflare (%s)', async (scenario) => {
+    let selected = false;
+    const summary: string[] = [];
+    const evidence = [
+      '| 項目 | 内容 |',
+      '| --- | --- |',
+      `| head SHA | ${SHA_OTHER} |`,
+      '| 公開前必須結果 | 合格 |',
+      '| 公開前判定 | 公開可能 |',
+      'pnpm test OK',
+    ].join('\n');
     const runId = 801;
     const pullNumber = 42;
     const requestId = 'fwd-801-1-333333333333';
@@ -7008,7 +7437,9 @@ describe('Forward release', () => {
       `| head SHA | ${SHA_OTHER} |`,
       '| 保留解除基準 | CE_HOLD_10 |',
       '| 影響範囲と選定理由 | 運用スクリプトのみ |',
-      '| 確認結果・証跡リンク | pnpm test 合格 |',
+      '| 確認結果・証跡リンク | https://github.com/' +
+        REPO +
+        '/actions/runs/666 と #issuecomment-111 |',
       '| 公開前必須結果 | 合格 |',
       '| 未検証の必須項目と理由 | なし |',
       '| 公開前判定 | 公開可能 |',
@@ -7024,6 +7455,44 @@ describe('Forward release', () => {
     const config = {
       ghJson: (args: string[]) => {
         const query = args.join(' ');
+        if (query.includes('/actions/runs/666')) {
+          if (selected && scenario === 'deleted') throw new Error('HTTP 404');
+          if (selected && scenario === 'lookup-error')
+            throw new Error('HTTP 502');
+          return {
+            repository: { full_name: REPO },
+            head_sha: SHA_OTHER,
+            path: '.github/workflows/ci.yml',
+            event:
+              selected && scenario === 'wrong-run' ? 'push' : 'pull_request',
+            pull_requests: [],
+            status: 'completed',
+            conclusion: 'success',
+          };
+        }
+        if (query.includes('/issues/comments/111'))
+          return {
+            node_id: 'C_111',
+            issue_url: `https://api.github.com/repos/${REPO}/issues/${pullNumber}`,
+          };
+        if (query.includes('node(id:'))
+          return {
+            data: {
+              node: {
+                body:
+                  selected && scenario === 'changed-comment'
+                    ? `${evidence}!`
+                    : selected && scenario === 'held-comment'
+                      ? evidence.replace('公開可能', '公開保留')
+                      : evidence,
+                createdAt: '2026-12-19T02:11:00Z',
+                lastEditedAt: null,
+                author: { login: 'rymetry' },
+                editor: null,
+                userContentEdits: { totalCount: 0, nodes: [] },
+              },
+            },
+          };
         if (query.includes('issue(number:'))
           return makeHoldIssueResponse('RELEASED');
         if (query.includes('deployments('))
@@ -7071,7 +7540,8 @@ describe('Forward release', () => {
                 app: { id: 15368 },
                 head_sha: SHA_OTHER,
                 status: 'completed',
-                conclusion: 'success',
+                conclusion:
+                  selected && scenario === 'ci-failed' ? 'failure' : 'success',
               },
             ],
           };
@@ -7098,7 +7568,7 @@ describe('Forward release', () => {
       },
       writeOutputs: (out: Record<string, string>) =>
         Object.assign(outputs, out),
-      appendSummary: () => {},
+      appendSummary: (lines: string[]) => summary.push(...lines),
       execWrangler: (args: string[]) => wranglerCalls.push(args),
       fetchCloudflareState: async () => ({
         cfDeployments: [
@@ -7134,7 +7604,8 @@ describe('Forward release', () => {
       hold_event_id: 'CE_HOLD_10',
       pre_release_decision: '公開可能',
     });
-    await createDeployProductionCli({
+    selected = true;
+    const deploy = createDeployProductionCli({
       ...config,
       env: {
         ...sharedEnv,
@@ -7145,7 +7616,9 @@ describe('Forward release', () => {
         DEPLOY_REQUEST_ID: outputs.deploy_request_id,
         BASE_DEPLOYED_SHA: outputs.base_deployed_sha,
         EXPECTED_HOLD_EVENT_ID: outputs.hold_event_id,
-        EXPECTED_PR_BODY_SHA256: outputs.pr_body_sha256,
+        EXPECTED_PR_BODY_SHA256:
+          scenario === 'no-hash' ? '' : outputs.pr_body_sha256,
+        EXPECTED_COMMENTS_SHA256: outputs.comments_sha256,
         PR_NUMBER: outputs.pr_number,
         CANDIDATE_KIND: outputs.candidate_kind,
         PRE_RELEASE_DECISION: outputs.pre_release_decision,
@@ -7154,6 +7627,29 @@ describe('Forward release', () => {
         GATE_DIR: built.gateDir,
       },
     }).cmdDeploy();
+    if (scenario !== 'success') {
+      if (scenario === 'no-hash' || scenario === 'changed-comment')
+        await expect(deploy).rejects.toThrow(/本文/);
+      else {
+        await deploy;
+        expect(outputs.outcome).toBe('aborted');
+        expect(summary.join('\n')).toContain(
+          (
+            {
+              'ci-failed': 'REQUIRED_CI_CHECK_NOT_PASSED',
+              'wrong-run': 'EVIDENCE_RUN_TARGET_MISMATCH',
+              'lookup-error': 'EVIDENCE_RUN_UNAVAILABLE',
+              deleted: 'EVIDENCE_RUN_MISSING',
+              'held-comment': 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+            } as Record<string, string>
+          )[scenario],
+        );
+      }
+      expect(wranglerCalls).toEqual([]);
+      expect(sent).toEqual([]);
+      return;
+    }
+    await deploy;
     expect(wranglerCalls).toEqual([
       [
         'deploy',

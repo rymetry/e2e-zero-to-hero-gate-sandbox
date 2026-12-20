@@ -492,7 +492,7 @@ export function findTrackingIssueCandidates(
   return issues.filter(
     (issue) =>
       !issue.pull_request &&
-      issue.body?.includes(TRACKING_ISSUE_MARKER) &&
+      issue.body?.split(/\r?\n/, 1)[0] === TRACKING_ISSUE_MARKER &&
       typeof issue.user?.login === 'string' &&
       allowed.has(issue.user.login.trim().toLowerCase()),
   );

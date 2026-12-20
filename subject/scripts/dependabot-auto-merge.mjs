@@ -132,6 +132,12 @@ query ListOpenPullRequestsAutoMerge($owner: String!, $name: String!, $cursor: St
 }
 `;
 
+function requireKnownPauseStatus(status) {
+  if (status.reason === 'PAUSE_STATUS_UNKNOWN') {
+    throw new Error(`${status.reason}: ${status.detail}`);
+  }
+}
+
 /**
  * @param {string[]} args
  * @param {string} [input]
@@ -1206,6 +1212,7 @@ export function runDependabotAutoMerge(deps = {}) {
           ]
         : []),
     ]);
+    requireKnownPauseStatus(pauseStatus);
     return {
       action: 'skipped',
       disabledStaleAutoMerge,
@@ -1369,6 +1376,7 @@ export function runDependabotAutoMerge(deps = {}) {
           ]
         : []),
     ]);
+    requireKnownPauseStatus(preEnablePause);
     return {
       action: 'aborted_paused',
       phase: 'pre-enable',
@@ -1452,6 +1460,7 @@ export function runDependabotAutoMerge(deps = {}) {
             ]
           : []),
       ]);
+      requireKnownPauseStatus(postEnablePause);
       return {
         action: 'aborted_paused',
         phase: 'post-enable',
@@ -1548,6 +1557,7 @@ export function runDependabotAutoMerge(deps = {}) {
           ]
         : []),
     ]);
+    requireKnownPauseStatus(preMergePause);
     return {
       action: 'aborted_paused',
       phase: 'pre-merge',

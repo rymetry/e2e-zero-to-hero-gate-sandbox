@@ -46,30 +46,18 @@ describe('release evidence contract', () => {
       '| --- | --- | --- | --- | --- |',
       '| 公開環境（配信版）・観点 18・X-14 | 公開時必須 | 公開前必須はすべて充足し、デプロイ後の確認待ちのみ | PR レビュー可。公開前判定は公開可能 | 配信後に追記 |',
     ].join('\n');
-    expect(verifyEvidenceCommentBody(table).ok).toBe(true);
+    expect(verifyEvidenceCommentBody(`${evidence()}\n${table}`)).toEqual({
+      ok: true,
+      reason: 'OK',
+    });
   });
   it('requires an explicit result and evidence for release', () => {
     expect(check(memo('ローカル'))).toBe(true);
     expect(check(memo('公開保留中の非配信を確認し、合格'))).toBe(true);
     for (const result of ['不合格', '未実行', '', '合格予定', '合格ではない'])
       expect(check(memo('ローカル', result)), result).toBe(false);
-    for (const text of [
-      'Found 3 errors',
-      'リンク切れ 3 件',
-      'pnpm test は未実行',
-      '未実施',
-      '実施予定',
-      'ローカル Found 3 errors',
-    ]) {
-      expect(check(memo(text)), text).toBe(false);
-      expect(verifyEvidenceCommentBody(`${evidence()}\n${text}`).ok, text).toBe(
-        false,
-      );
-    }
-    for (const text of ['未検証項目: なし', '失敗したテストはありません。']) {
-      expect(verifyEvidenceCommentBody(text).ok, text).toBe(true);
-      expect(check(memo(text)), text).toBe(true);
-    }
+    expect(check(memo(''))).toBe(false);
+    expect(check(memo('ローカル', '未検証'))).toBe(false);
   });
   it.each([
     '公開前判定 | 公開保留 |',
@@ -81,7 +69,7 @@ describe('release evidence contract', () => {
   ])('rejects ambiguous rows %s', (row) => {
     expect(check(`${memo('ローカル')}\n${row}`)).toBe(false);
   });
-  it('reads the result column of the published examples independently of instructional text', () => {
+  it('requires a structured result even when the comment includes the published examples', () => {
     const tables = readFileSync(
       'docs/curriculum-verification-matrix.md',
       'utf8',
@@ -96,19 +84,22 @@ describe('release evidence contract', () => {
       throw new Error('検証マトリクスまたは記入例がありません');
     expect(matrix).toContain('| X-11 |');
     expect(example).toContain('配信済み・未検証');
-    expect(verifyEvidenceCommentBody(example).ok).toBe(true);
-    expect(verifyEvidenceCommentBody(matrix).ok).toBe(false);
-    const passed = matrix.replaceAll('| 未検証 |', '| 合格 |');
-    expect(verifyEvidenceCommentBody(passed).ok).toBe(true);
-    const pendingPostDeploy = passed.replace(
-      /(\| X-14 .*?\| )合格 \|/,
-      '$1未検証 |',
-    );
-    expect(pendingPostDeploy).not.toBe(passed);
-    expect(verifyEvidenceCommentBody(pendingPostDeploy).ok).toBe(true);
-    expect(
-      verifyEvidenceCommentBody(passed.replace('| 合格 |', '| 不合格 |')).ok,
-    ).toBe(false);
+    for (const detail of [example, matrix]) {
+      expect(verifyEvidenceCommentBody(detail)).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+      });
+      expect(verifyEvidenceCommentBody(`${evidence()}\n${detail}`)).toEqual({
+        ok: true,
+        reason: 'OK',
+      });
+      expect(
+        verifyEvidenceCommentBody(`${evidence('未検証')}\n${detail}`),
+      ).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+      });
+    }
   });
   it.each([
     'Found 3 errors',
@@ -117,18 +108,27 @@ describe('release evidence contract', () => {
     '未実施',
     '終了コード 1',
     '1,003 errors',
-  ])('rejects contradictory results in evidence rows: %s', (result) => {
-    const row = `| リポジトリ全体 | X-01 | 実行確認 | pnpm check: ${result} | 合格 | EV-1001 |`;
-    expect(verifyEvidenceCommentBody([evidence(), '', row].join('\n')).ok).toBe(
-      false,
-    );
-    expect(
-      verifyEvidenceCommentBody(
-        evidence().replace('必須 | 合格', `必須 | ${result}`),
-      ).ok,
-    ).toBe(false);
-    expect(check(memo(result))).toBe(false);
-  });
+    'pnpm test は未実行',
+    '実施予定',
+    '未検証項目: なし',
+    '失敗したテストはありません。',
+  ])(
+    'leaves the decision to the aggregate when the evidence mentions %s',
+    (text) => {
+      const row = `| リポジトリ全体 | X-01 | 実行確認 | pnpm check: ${text} | 合格 | EV-1001 |`;
+      expect(
+        verifyEvidenceCommentBody([evidence(), text, row].join('\n')),
+      ).toEqual({ ok: true, reason: 'OK' });
+      expect(
+        verifyEvidenceCommentBody([evidence('不合格'), text, row].join('\n')),
+      ).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+      });
+      expect(check(memo(text))).toBe(true);
+      expect(check(memo(text, '不合格'))).toBe(false);
+    },
+  );
   it('checks PR and revision on both delivery and preview', () => {
     const commentRefs = [{ kind: 'comment' as const, commentId: 12, repo }];
     const runRefs = [{ kind: 'run' as const, runId: 13, repo }];
@@ -136,7 +136,12 @@ describe('release evidence contract', () => {
     for (const [body, number, success] of [
       [evidence(), 81, true],
       [evidence(), 82, false],
-      [evidence().split('\n\n')[0], 81, false],
+      [evidence().split('\n\n')[0], 81, true],
+      [`${evidence()}\n修正前に失敗し修正後に成功`, 81, true],
+      [`${evidence()}\n| 公開前判定 | 公開可能 |`, 81, true],
+      [`${evidence()}\n| 公開前判定 | 公開保留 |`, 81, false],
+      [`${evidence()}\n| 公開前判定 | 公開可能（仮） |`, 81, false],
+      [evidence('未検証'), 81, false],
       [`${evidence()}\n公開前判定 | 公開保留 |`, 81, false],
       [`${evidence()}\n| <strong>公開前判定</strong> | 公開保留 |`, 81, false],
       [evidence('不合格'), 81, false],
@@ -177,19 +182,34 @@ describe('release evidence contract', () => {
         success,
       ]);
     }
-    for (const [head_sha, number, success] of [
-      [sha, 81, true],
-      ['b'.repeat(40), 81, false],
-      [sha, 82, false],
-      [sha, null, false],
+    const ci = {
+      exists: true,
+      status: 'completed',
+      conclusion: 'success',
+      path: '.github/workflows/ci.yml',
+      event: 'pull_request',
+      repository: { full_name: repo },
+      head_sha: sha,
+      pull_requests: [],
+    };
+    for (const [change, reason] of [
+      [{}, 'OK'],
+      [{ event: 'workflow_dispatch' }, 'OK'],
+      [{ repository: undefined }, 'EVIDENCE_RUN_TARGET_MISMATCH'],
+      [{ repository: {} }, 'EVIDENCE_RUN_TARGET_MISMATCH'],
+      [
+        { repository: { full_name: 'other/repo' } },
+        'EVIDENCE_RUN_TARGET_MISMATCH',
+      ],
+      [{ head_sha: 'b'.repeat(40) }, 'EVIDENCE_RUN_TARGET_MISMATCH'],
+      [{ path: '.github/workflows/other.yml' }, 'EVIDENCE_RUN_TARGET_MISMATCH'],
+      [{ event: 'push' }, 'EVIDENCE_RUN_TARGET_MISMATCH'],
+      [{ event: 'pull_request_target' }, 'EVIDENCE_RUN_TARGET_MISMATCH'],
+      [{ status: 'queued' }, 'EVIDENCE_RUN_NOT_SUCCESS'],
+      [{ conclusion: 'failure' }, 'EVIDENCE_RUN_NOT_SUCCESS'],
     ] as const) {
-      const run = {
-        exists: true,
-        status: 'completed',
-        conclusion: 'success',
-        head_sha,
-        pull_requests: number ? [{ number }] : [],
-      };
+      const run = { ...ci, ...change };
+      const success = reason === 'OK';
       const gate = verifyReferencedEvidence(runRefs, {
         ...contract,
         owners,
@@ -204,6 +224,7 @@ describe('release evidence contract', () => {
         releaseOwners: owners,
         ghFn: () => run,
       });
+      expect(gate.reason, JSON.stringify(change)).toBe(reason);
       expect([gate.ok, guide.status === 'verified']).toEqual([
         success,
         success,

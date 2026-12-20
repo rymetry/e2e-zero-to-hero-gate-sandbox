@@ -20,6 +20,8 @@ jobs:
         include:
           - subject: deploy-production
             tests: scripts/deploy-production.test.ts scripts/lib/deploy-gate.test.ts scripts/lib/release-contract.test.ts
+          - subject: pr-verification
+            tests: scripts/lib/pr-verification.test.ts scripts/lib/pr-verification-cli.test.ts
           - subject: deploy-production-manual
             tests: scripts/deploy-production.test.ts scripts/lib/deploy-gate.test.ts
           - subject: dependabot-auto-merge
@@ -50,6 +52,7 @@ jobs:
           TEST_FILES: ${{ matrix.tests }}
         run: |
           cat ../source-commit.txt
+          mkdir -p src/content/chapters
           pnpm exec vitest run scripts/lib/workflow-contracts.test.ts $TEST_FILES
       - name: 同梱スキルの照合
         if: matrix.subject == 'dependabot-skill-sync'
@@ -65,6 +68,22 @@ jobs:
         run: |
           set -euo pipefail
           case "$SUBJECT" in
+            pr-verification)
+              gh api "repos/$GH_REPO/actions/runs/50442432053" > "$RUNNER_TEMP/run.json"
+              gh api "repos/$GH_REPO/pulls/6" --jq .head.sha > "$RUNNER_TEMP/head"
+              node --input-type=module <<'JS'
+              import {readFileSync} from 'node:fs';
+              import {verifyReferencedEvidence} from './scripts/lib/deploy-gate.mjs';
+              const read = name => readFileSync(process.env.RUNNER_TEMP + '/' + name, 'utf8').trim();
+              const run = JSON.parse(read('run.json'));
+              const repo = process.env.GH_REPO;
+              const r = verifyReferencedEvidence([{kind:'run',runId:run.id,repo}],{
+                headSha:read('head'),prNumber:6,runsById:new Map([[run.id,{...run,exists:true}]])
+              });
+              console.log({id:run.id,related:run.pull_requests.length,reason:r.reason});
+              if (!r.ok) throw new Error(r.reason);
+              JS
+              ;;
             deploy-production)
               DEPLOY_MODE=auto node scripts/deploy-production.mjs verify-and-build
               grep -Fx 'should_deploy=false' "$GITHUB_OUTPUT"

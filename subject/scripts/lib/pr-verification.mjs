@@ -1,85 +1,27 @@
 import { deriveLiveDeploymentState } from './deploy-gate.mjs';
 import {
-  classifyUnverifiedItems,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   evaluateHoldIssue,
   evaluateMemoForRelease,
   extractRealCfDeploymentMeta,
-  hasEvidenceFailureSignal,
-  isNoneOrEmptyValue,
-  isPlaceholderText,
+  isSha40,
   isTrustedOwner,
   parseCanonicalPrMemo,
   parseDeploymentPayload,
-  TEMPLATE_PLACEHOLDER_PATTERN,
+  stripVisibleMarkdownIgnoredRegions,
+  validateCanonicalMemoContent,
   verifyEvidenceCommentBody,
 } from './release-shared.mjs';
 
 export {
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
-  isNoneOrEmptyValue,
-  isPlaceholderText,
-  isTrustedOwner,
-  TEMPLATE_PLACEHOLDER_PATTERN,
   verifyEvidenceCommentBody,
 };
 
 /**
- * @typedef {'pr-body' | 'comment'} RecordSourceKind
- *
- * @typedef {{
- *   kind: RecordSourceKind,
- *   id: number,
- *   authorLogin: string | null | undefined,
- *   authorType?: string | null,
- *   authorAssociation?: string | null,
- *   body: string | null | undefined,
- *   createdAt?: string | null,
- *   updatedAt?: string | null,
- * }} RecordSource
- *
- * @typedef {{
- *   baseSha: string,
- *   headSha: string,
- *   mergeCandidateSha?: string | null,
- *   entryIndex: number,
- *   fromUpdateLog: boolean,
- *   date?: string,
- *   stage?: string,
- *   description?: string,
- * }} CoverageEntry
- *
- * @typedef {'公開可能' | '公開保留'} PreReleaseDecision
  * @typedef {'公開保留中' | '公開可能' | '未取得'} ReleaseHoldState
- *
- * @typedef {{
- *   format: 'matrix' | 'pr-template',
- *   sourceKind: RecordSourceKind,
- *   sourceId: number,
- *   authorLogin: string,
- *   lastDeployedSha: string | null,
- *   baseSha: string,
- *   headSha: string,
- *   mergeCandidateSha: string | null,
- *   holdEventId: string | null,
- *   preReleaseDecision: PreReleaseDecision | null,
- *   impactEntries: string[],
- *   verifiedResultCount: number,
- *   hasConcreteEvidence: boolean,
- *   hasFailedResult: boolean,
- *   hasUnverifiedItems: boolean,
- *   unverifiedItems: string[],
- *   coverageEntries: CoverageEntry[],
- * }} ParsedVerificationRecord
- *
- * @typedef {{
- *   state: 'match' | 'mismatch' | 'ambiguous' | 'invalid',
- *   resolvedSha: string | null,
- *   candidates: string[],
- *   usedShortSha: boolean,
- * }} ShaMatchResult
  *
  * @typedef {{
  *   number: number,
@@ -107,40 +49,12 @@ export {
  *   updated_at?: string | null,
  * }} PullRequestComment
  *
- * @typedef {'current' | 'stale-base' | 'stale-head' | 'ambiguous-sha' | 'missing'} RecordEvaluationStatus
- *
  * @typedef {{
- *   sourceKind: RecordSourceKind,
- *   sourceId: number,
- *   authorLogin: string,
- *   format: 'matrix' | 'pr-template',
- *   lastDeployedSha: string | null,
- *   recordedBaseSha: string,
- *   recordedHeadSha: string,
- *   resolvedBaseSha: string | null,
- *   resolvedHeadSha: string | null,
- *   holdEventId: string | null,
- *   preReleaseDecision: PreReleaseDecision | null,
- *   fromUpdateLog: boolean,
- *   hasFailedResult: boolean,
- *   hasUnverifiedItems: boolean,
- *   unverifiedItems: string[],
- *   usedShortSha: boolean,
- * }} RecordSummary
- *
- * @typedef {{
- *   status: RecordEvaluationStatus,
- *   recordValid: boolean,
- *   releaseApproved: false,
- *   ambiguousSha: boolean,
- *   usedShortSha: boolean,
- *   hasUnverifiedItems: boolean,
- *   matchedRecord: RecordSummary | null,
- *   latestRecord: RecordSummary | null,
+ *   status: 'current' | 'stale-base' | 'stale-head' | 'missing',
+ *   parsedMemo: ReturnType<typeof parseCanonicalPrMemo>,
+ *   hasComments: boolean,
  *   lastRecordedHeadSha: string | null,
  *   lastRecordedBaseSha: string | null,
- *   validRecords: ParsedVerificationRecord[],
- *   rejectedSources: Array<{ sourceKind: RecordSourceKind, sourceId: number, reason: string }>,
  * }} RecordEvaluation
  *
  * @typedef {{
@@ -233,6 +147,7 @@ export {
  *   holdFetchError?: string | null,
  *   deployFetchError?: string | null,
  *   unresolvedDeployment?: boolean,
+ *   dependabotPolicy?: { eligible: boolean, reasonCode: string },
  * }} ReleaseContext
  *
  * @typedef {{
@@ -304,28 +219,6 @@ export const COMMENT_BODY_LIMIT = 65536;
 
 const BOT_COMMENT_PREFIXES = [GUIDE_MARKER_PREFIX, '<!-- post-deploy-check:'];
 
-const AUTHORIZED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-
-const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/i;
-const VALID_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
-const MARKDOWN_COMMIT_LINK_PATTERN =
-  /\[[^\]]+\]\([^)]*\/commit\/([0-9a-f]{7,40})(?![0-9a-z_-])[^)]*\)/gi;
-const COMMIT_URL_PATTERN =
-  /https?:\/\/[^\s)]*\/commit\/([0-9a-f]{7,40})(?![0-9a-z_-])[^\s)]*/gi;
-const STANDALONE_SHA_PATTERN = /(?<![0-9a-z_-])([0-9a-f]{7,40})(?![0-9a-z_-])/i;
-const RANGE_SHA_PATTERN =
-  /(?<![0-9a-z_-])([0-9a-f]{7,40})\s*\.{2,3}\s*([0-9a-f]{7,40})(?![0-9a-z_-])/i;
-const LABELED_SHA_PATTERN =
-  /(?<![0-9a-z_])(前回実?配信|基準|比較元|base|対象|head|統合候補|merge)(?:\s*SHA)?\s*[:：=]?\s*([0-9a-f]{7,40})(?![0-9a-z_-])/gi;
-
-const HTML_COMMENT_PATTERN = /<!--[\s\S]*?-->/g;
-const BR_TAG_PATTERN = /<br\s*\/?>/gi;
-const FENCE_START_PATTERN = /^ {0,3}(`{3,}|~{3,})/;
-const TABLE_SEPARATOR_CELL_PATTERN = /^:?-{3,}:?$/;
-const MATRIX_TITLE_PATTERN = /^PR\s*差分検証記録(?=$|\s|[（(])/;
-const PR_TEMPLATE_TITLE_PATTERN = /^差分検証メモ(?=$|\s|[（(])/;
-const HOLD_EVENT_ID_PATTERN =
-  /(?<![A-Za-z0-9_-])(CE_[A-Za-z0-9_-]+|MDExOkNsb3NlZEV2ZW50[A-Za-z0-9+/=]+)(?![A-Za-z0-9_-])/;
 const STANDALONE_HOLD_COMMENT_PATTERN = /公開保留|取り?消/;
 
 const FRONTMATTER_BLOCK_PATTERN = /^---\n([\s\S]*?)\n---(?=\n|$)/;
@@ -512,13 +405,12 @@ const STATIC_IMPACT_RULES = [
   },
 ];
 
-/** @type {Readonly<Record<RecordEvaluationStatus, string>>} */
+/** @type {Readonly<Record<RecordEvaluation["status"], string>>} */
 const STATUS_LABELS = {
   current: '有効な記録を確認済み',
   missing: '記録なし',
   'stale-head': '追加 push 後の旧記録',
   'stale-base': 'base 更新に伴う最新候補の再確認待ち',
-  'ambiguous-sha': '短縮 SHA 要確認',
 };
 
 /** @param {string} text */
@@ -536,34 +428,6 @@ function normalizeRepoPath(rawPath) {
   return rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
-/** @param {string} value */
-function stripCommentsAndBreaks(value) {
-  return normalizeNewlines(value)
-    .replace(HTML_COMMENT_PATTERN, '')
-    .replace(BR_TAG_PATTERN, '\n')
-    .trim();
-}
-
-/** @param {string} value */
-function unwrapInlineMarkdown(value) {
-  return value
-    .replace(/`+/g, '')
-    .replace(/\*\*|__/g, '')
-    .trim();
-}
-
-/** @param {string} rawValue */
-function hasConcreteText(rawValue) {
-  const cleaned = stripCommentsAndBreaks(rawValue);
-  if (isPlaceholderText(cleaned)) return false;
-  return unwrapInlineMarkdown(cleaned).replace(/[|:\-\s]/g, '').length > 0;
-}
-
-/** @param {string} rawValue */
-function isNoneValue(rawValue) {
-  return isNoneOrEmptyValue(stripCommentsAndBreaks(rawValue));
-}
-
 /** @param {string} text */
 function hasBotPrefix(text) {
   const trimmed = text.trimStart();
@@ -571,7 +435,7 @@ function hasBotPrefix(text) {
 }
 
 /**
- * @param {Pick<RecordSource, 'authorLogin' | 'authorType' | 'body'>} source
+ * @param {{ authorLogin?: string | null, authorType?: string | null, body?: string | null }} source
  * @returns {boolean}
  */
 export function isBotSource(source) {
@@ -626,7 +490,7 @@ export function validateReferencedEvidenceComment({
       reason:
         bodyCheck.reason === 'EVIDENCE_COMMENT_EMPTY'
           ? `参照コメント #issuecomment-${commentId} に可視本文がありません (EVIDENCE_COMMENT_EMPTY)`
-          : `参照コメント #issuecomment-${commentId} に不合格・失効または公開前必須の未検証が含まれます (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)`,
+          : `参照コメント #issuecomment-${commentId} の head SHA・公開前必須結果・公開前判定を確認してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)`,
     };
   }
   if (!hasReleaseOwners) {
@@ -641,1114 +505,73 @@ export function validateReferencedEvidenceComment({
 }
 
 /**
- * @param {RecordSource} source
- * @param {{ prAuthorLogin: string, verifierLogins?: readonly string[] }} options
- * @returns {boolean}
- */
-export function isAuthorizedSource(source, options) {
-  if (isBotSource(source)) return false;
-  if (source.kind === 'pr-body') return true;
-
-  const login = (source.authorLogin ?? '').trim().toLowerCase();
-  const prAuthor = options.prAuthorLogin.trim().toLowerCase();
-  if (login && prAuthor && login === prAuthor) return true;
-
-  if (
-    source.authorAssociation &&
-    AUTHORIZED_ASSOCIATIONS.has(source.authorAssociation)
-  ) {
-    return true;
-  }
-
-  if (options.verifierLogins?.length && login) {
-    return options.verifierLogins.some(
-      (allowed) => allowed.trim().toLowerCase() === login,
-    );
-  }
-
-  return false;
-}
-
-/** @param {string} trimmed */
-function splitTableCells(trimmed) {
-  return trimmed
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split(/(?<!\\)\|/)
-    .map((cell) => cell.replace(/\\\|/g, '|').trim());
-}
-
-/**
- * @param {string[]} lines
- * @returns {string[][]}
- */
-function extractTableDataRows(lines) {
-  /** @type {string[][]} */
-  const rows = [];
-  let inTable = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.includes('|')) {
-      inTable = false;
-      continue;
-    }
-    const cells = splitTableCells(trimmed);
-    if (cells.length < 2) {
-      inTable = false;
-      continue;
-    }
-    if (cells.every((cell) => TABLE_SEPARATOR_CELL_PATTERN.test(cell))) {
-      inTable = true;
-      continue;
-    }
-    if (inTable) rows.push(cells);
-  }
-  return rows;
-}
-
-/**
- * @param {string} cleaned
- * @returns {string}
- */
-function normalizeShaText(cleaned) {
-  return unwrapInlineMarkdown(
-    cleaned
-      .replace(MARKDOWN_COMMIT_LINK_PATTERN, '$1')
-      .replace(COMMIT_URL_PATTERN, '$1'),
-  );
-}
-
-/** @param {string} text */
-function isPostDeployBoilerplate(text) {
-  const classified = classifyUnverifiedItems(text);
-  return classified.ok && classified.hasPostDeployWaitingOnly;
-}
-
-/**
- * @param {string} rawValue
- * @returns {string | null}
- */
-function parseHoldEventId(rawValue) {
-  const cleaned = stripCommentsAndBreaks(rawValue);
-  if (isPlaceholderText(cleaned) || isNoneValue(cleaned)) {
-    return null;
-  }
-  const plain = unwrapInlineMarkdown(cleaned);
-  const match = HOLD_EVENT_ID_PATTERN.exec(plain);
-  return match ? match[1] : null;
-}
-
-/**
- * @param {string} rawValue
- * @returns {PreReleaseDecision | null}
- */
-function parsePreReleaseDecision(rawValue) {
-  const cleaned = stripCommentsAndBreaks(rawValue);
-  if (isPlaceholderText(cleaned) || isNoneValue(cleaned)) {
-    return null;
-  }
-  const plain = unwrapInlineMarkdown(cleaned);
-  const hasAllow = plain.includes('公開可能');
-  const hasHold = plain.includes('公開保留');
-  if (hasAllow && hasHold) return null;
-  if (hasAllow) return '公開可能';
-  if (hasHold) return '公開保留';
-  return null;
-}
-
-/**
- * @param {string} rawValue
- * @returns {string | null}
- */
-function extractSingleSha(rawValue) {
-  const cleaned = stripCommentsAndBreaks(rawValue);
-  if (isPlaceholderText(cleaned) || isNoneValue(cleaned)) {
-    return null;
-  }
-  const match = STANDALONE_SHA_PATTERN.exec(normalizeShaText(cleaned));
-  return match ? match[1].toLowerCase() : null;
-}
-
-/**
- * @param {string} rawValue
- * @returns {{ lastDeployedSha: string | null, baseSha: string | null, headSha: string | null, mergeCandidateSha: string | null }}
- */
-function extractLabeledShas(rawValue) {
-  const cleaned = stripCommentsAndBreaks(rawValue);
-  if (isPlaceholderText(cleaned)) {
-    return {
-      lastDeployedSha: null,
-      baseSha: null,
-      headSha: null,
-      mergeCandidateSha: null,
-    };
-  }
-
-  const normalized = normalizeShaText(cleaned);
-  /** @type {string | null} */
-  let lastDeployedSha = null;
-  /** @type {string | null} */
-  let baseSha = null;
-  /** @type {string | null} */
-  let headSha = null;
-  /** @type {string | null} */
-  let mergeCandidateSha = null;
-
-  for (const match of normalized.matchAll(LABELED_SHA_PATTERN)) {
-    const label = match[1].toLowerCase();
-    const sha = match[2].toLowerCase();
-    if (label === '前回配信' || label === '前回実配信' || label === '基準') {
-      lastDeployedSha ??= sha;
-    } else if (label === '比較元' || label === 'base') {
-      baseSha ??= sha;
-    } else if (label === '対象' || label === 'head') {
-      headSha ??= sha;
-    } else {
-      mergeCandidateSha ??= sha;
-    }
-  }
-
-  const rangeMatch = RANGE_SHA_PATTERN.exec(normalized);
-  if (rangeMatch) {
-    baseSha ??= rangeMatch[1].toLowerCase();
-    headSha ??= rangeMatch[2].toLowerCase();
-  }
-
-  if (!baseSha && !headSha) {
-    const parts = normalized
-      .split(/[・/\n]+/)
-      .map((part) => part.trim())
-      .filter(Boolean);
-    if (
-      parts.length === 3 &&
-      VALID_SHA_PATTERN.test(parts[1]) &&
-      VALID_SHA_PATTERN.test(parts[2])
-    ) {
-      if (VALID_SHA_PATTERN.test(parts[0])) {
-        lastDeployedSha ??= parts[0].toLowerCase();
-      }
-      baseSha = parts[1].toLowerCase();
-      headSha = parts[2].toLowerCase();
-    }
-  }
-
-  return { lastDeployedSha, baseSha, headSha, mergeCandidateSha };
-}
-
-/**
- * @param {string} key
- * @param {string} rawValue
- * @param {{ lastDeployedSha: string | null, baseSha: string | null, headSha: string | null, mergeCandidateSha: string | null }} shas
- */
-function applyMetaShaRow(key, rawValue, shas) {
-  const lower = key.toLowerCase();
-  const mentionsLastDeployed =
-    lower.includes('前回配信') || lower.includes('前回実配信');
-  if (!lower.includes('sha') && !mentionsLastDeployed) return;
-
-  const hasBaseKeyword = lower.includes('比較元') || lower.includes('base');
-  const hasHeadKeyword = lower.includes('対象') || lower.includes('head');
-  if (
-    ((mentionsLastDeployed || lower.includes('基準') || hasBaseKeyword) &&
-      hasHeadKeyword) ||
-    (mentionsLastDeployed && hasBaseKeyword)
-  ) {
-    const extracted = extractLabeledShas(rawValue);
-    shas.lastDeployedSha ??= extracted.lastDeployedSha;
-    shas.baseSha ??= extracted.baseSha;
-    shas.headSha ??= extracted.headSha;
-    shas.mergeCandidateSha ??= extracted.mergeCandidateSha;
-    return;
-  }
-  if (mentionsLastDeployed || lower.includes('基準')) {
-    shas.lastDeployedSha ??= extractSingleSha(rawValue);
-    return;
-  }
-  if (hasBaseKeyword) {
-    shas.baseSha ??= extractSingleSha(rawValue);
-    return;
-  }
-  if (hasHeadKeyword) {
-    shas.headSha ??= extractSingleSha(rawValue);
-    return;
-  }
-  if (lower.includes('統合候補')) {
-    shas.mergeCandidateSha ??= extractSingleSha(rawValue);
-  }
-}
-
-/**
- * @param {string} line
- * @param {{ char: string | null, length: number }} fence
- * @returns {boolean}
- */
-function updateFenceState(line, fence) {
-  const fenceMatch = FENCE_START_PATTERN.exec(line);
-  if (!fenceMatch) return false;
-  const marker = fenceMatch[1];
-  if (!fence.char) {
-    fence.char = marker[0];
-    fence.length = marker.length;
-  } else if (
-    marker[0] === fence.char &&
-    marker.length >= fence.length &&
-    line.trim().length === marker.length
-  ) {
-    fence.char = null;
-    fence.length = 0;
-  }
-  return true;
-}
-
-/**
- * コードフェンス外の HTML コメント（複数行・未閉鎖を含む）を取り除く。
- * @param {string} text
- * @returns {string}
- */
-function stripHtmlCommentsOutsideFences(text) {
-  const lines = normalizeNewlines(text).split('\n');
-  /** @type {{ char: string | null, length: number }} */
-  const fence = { char: null, length: 0 };
-  /** @type {string[]} */
-  const out = [];
-  let inComment = false;
-
-  for (const line of lines) {
-    if (!inComment && (updateFenceState(line, fence) || fence.char)) {
-      out.push(line);
-      continue;
-    }
-    let rest = line;
-    let result = '';
-    while (rest.length > 0) {
-      if (inComment) {
-        const endIdx = rest.indexOf('-->');
-        if (endIdx === -1) {
-          rest = '';
-        } else {
-          rest = rest.slice(endIdx + 3);
-          inComment = false;
-        }
-      } else {
-        const startIdx = rest.indexOf('<!--');
-        if (startIdx === -1) {
-          result += rest;
-          rest = '';
-        } else {
-          result += rest.slice(0, startIdx);
-          rest = rest.slice(startIdx + 4);
-          inComment = true;
-        }
-      }
-    }
-    out.push(result);
-  }
-  return out.join('\n');
-}
-
-/**
- * @param {string} text
- * @returns {Array<{ format: 'matrix' | 'pr-template', headingLevel: number, lines: string[] }>}
- */
-function splitRecordBlocks(text) {
-  const lines = stripHtmlCommentsOutsideFences(text).split('\n');
-  /** @type {Array<{ format: 'matrix' | 'pr-template', headingLevel: number, lines: string[] }>} */
-  const blocks = [];
-  /** @type {{ format: 'matrix' | 'pr-template', headingLevel: number, lines: string[] } | null} */
-  let current = null;
-  /** @type {{ char: string | null, length: number }} */
-  const fence = { char: null, length: 0 };
-
-  for (const line of lines) {
-    if (!updateFenceState(line, fence) && !fence.char) {
-      const headingMatch = /^(#{1,6})\s+(.*)$/.exec(line);
-      if (headingMatch) {
-        const level = headingMatch[1].length;
-        const title = headingMatch[2].trim();
-        const format =
-          level >= 2 && level <= 4
-            ? MATRIX_TITLE_PATTERN.test(title)
-              ? 'matrix'
-              : PR_TEMPLATE_TITLE_PATTERN.test(title)
-                ? 'pr-template'
-                : null
-            : null;
-        if (format) {
-          if (current) blocks.push(current);
-          current = { format, headingLevel: level, lines: [line] };
-          continue;
-        }
-        if (current && level <= current.headingLevel) {
-          blocks.push(current);
-          current = null;
-          continue;
-        }
-      }
-    }
-
-    if (current) {
-      current.lines.push(line);
-    }
-  }
-
-  if (current) blocks.push(current);
-  return blocks;
-}
-
-/**
- * @param {string[]} lines
- * @param {number} blockHeadingLevel
- * @returns {{ intro: string[], sections: Array<{ title: string, lines: string[] }> }}
- */
-function splitSubsections(lines, blockHeadingLevel) {
-  /** @type {string[]} */
-  const intro = [];
-  /** @type {Array<{ title: string, lines: string[] }>} */
-  const sections = [];
-  /** @type {{ title: string, lines: string[] } | null} */
-  let current = null;
-  /** @type {{ char: string | null, length: number }} */
-  const fence = { char: null, length: 0 };
-
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (!updateFenceState(line, fence) && !fence.char) {
-      const subHeading = /^(#{2,6})\s+(.*)$/.exec(line);
-      if (subHeading && subHeading[1].length > blockHeadingLevel) {
-        current = { title: subHeading[2].trim(), lines: [] };
-        sections.push(current);
-        continue;
-      }
-    }
-
-    (current ? current.lines : intro).push(line);
-  }
-
-  return { intro, sections };
-}
-
-/** @param {string[]} lines */
-function extractTextItems(lines) {
-  /** @type {string[]} */
-  const items = [];
-  for (const line of lines) {
-    const cleaned = stripCommentsAndBreaks(line).replace(/^[-*]\s+/, '');
-    if (hasConcreteText(cleaned) && !isNoneValue(cleaned)) {
-      items.push(unwrapInlineMarkdown(cleaned));
-    }
-  }
-  return items;
-}
-
-/**
- * @param {string[]} sectionLines
- * @param {{ baseSha: string, headSha: string }} initial
- * @returns {CoverageEntry[]}
- */
-function parseUpdateLogEntries(sectionLines, initial) {
-  const rows = extractTableDataRows(sectionLines);
-  /** @type {CoverageEntry[]} */
-  const entries = [];
-  let currentBase = initial.baseSha;
-  let currentHead = initial.headSha;
-
-  for (const row of rows) {
-    if (row.length < 4) continue;
-    const [dateCell, stageCell, shaCell, descCell] = row;
-    if (
-      !hasConcreteText(dateCell) ||
-      !/\d/.test(stripCommentsAndBreaks(dateCell)) ||
-      !hasConcreteText(shaCell) ||
-      !hasConcreteText(descCell)
-    ) {
-      continue;
-    }
-
-    const fromShaCell = extractLabeledShas(shaCell);
-    const fromDescCell = extractLabeledShas(descCell);
-    const singleFromShaCell =
-      !fromShaCell.baseSha && !fromShaCell.headSha
-        ? extractSingleSha(shaCell)
-        : null;
-
-    const explicitBase = fromShaCell.baseSha ?? fromDescCell.baseSha;
-    const explicitHead =
-      fromShaCell.headSha ?? fromDescCell.headSha ?? singleFromShaCell;
-    const mergeCandidateSha =
-      fromShaCell.mergeCandidateSha ?? fromDescCell.mergeCandidateSha;
-
-    if (!explicitBase && !explicitHead) continue;
-
-    currentBase = explicitBase ?? currentBase;
-    currentHead = explicitHead ?? currentHead;
-
-    entries.push({
-      baseSha: currentBase,
-      headSha: currentHead,
-      mergeCandidateSha,
-      entryIndex: entries.length + 1,
-      fromUpdateLog: true,
-      date: unwrapInlineMarkdown(stripCommentsAndBreaks(dateCell)),
-      stage: unwrapInlineMarkdown(stripCommentsAndBreaks(stageCell)),
-      description: unwrapInlineMarkdown(stripCommentsAndBreaks(descCell)),
-    });
-  }
-
-  return entries;
-}
-
-/**
- * @param {{ baseSha: string, headSha: string, mergeCandidateSha: string | null }} shas
- * @param {Array<{ title: string, lines: string[] }>} sections
- * @returns {CoverageEntry[]}
- */
-function buildCoverageEntries(shas, sections) {
-  const updateLogSection = sections.find((sec) =>
-    sec.title.includes('更新ログ'),
-  );
-  return [
-    {
-      baseSha: shas.baseSha,
-      headSha: shas.headSha,
-      mergeCandidateSha: shas.mergeCandidateSha,
-      entryIndex: 0,
-      fromUpdateLog: false,
-    },
-    ...(updateLogSection
-      ? parseUpdateLogEntries(updateLogSection.lines, shas)
-      : []),
-  ];
-}
-
-/**
- * @param {{ lines: string[], headingLevel: number }} block
- * @param {RecordSource} source
- * @param {string} authorLogin
- * @returns {ParsedVerificationRecord | null}
- */
-function parseMatrixBlock(block, source, authorLogin) {
-  const { intro, sections } = splitSubsections(block.lines, block.headingLevel);
-  const metaRows = extractTableDataRows(intro);
-
-  /** @type {{ lastDeployedSha: string | null, baseSha: string | null, headSha: string | null, mergeCandidateSha: string | null }} */
-  const shas = {
-    lastDeployedSha: null,
-    baseSha: null,
-    headSha: null,
-    mergeCandidateSha: null,
-  };
-  /** @type {string | null} */
-  let holdEventId = null;
-  /** @type {PreReleaseDecision | null} */
-  let preReleaseDecision = null;
-
-  for (const [rawKey, rawValue] of metaRows) {
-    const key = unwrapInlineMarkdown(stripCommentsAndBreaks(rawKey));
-    applyMetaShaRow(key, rawValue, shas);
-    if (key.includes('保留解除基準')) {
-      holdEventId ??= parseHoldEventId(rawValue);
-    } else if (key.includes('公開前判定')) {
-      preReleaseDecision ??= parsePreReleaseDecision(rawValue);
-    }
-  }
-  if (!shas.baseSha || !shas.headSha) return null;
-
-  const impactSection = sections.find(
-    (sec) => sec.title.includes('影響先') || sec.title.includes('影響範囲'),
-  );
-  const resultSection = sections.find(
-    (sec) => sec.title.includes('再検証対象') || sec.title.includes('実施結果'),
-  );
-  const evidenceSection = sections.find((sec) => sec.title.includes('証跡'));
-  const unverifiedSection = sections.find((sec) =>
-    sec.title.includes('未検証'),
-  );
-
-  /** @type {string[]} */
-  const impactEntries = [];
-  if (impactSection) {
-    const rows = extractTableDataRows(impactSection.lines);
-    if (rows.length > 0) {
-      for (const [target, reason] of rows) {
-        if (
-          hasConcreteText(target) &&
-          hasConcreteText(reason) &&
-          !isNoneValue(target) &&
-          !isNoneValue(reason)
-        ) {
-          impactEntries.push(
-            `${unwrapInlineMarkdown(stripCommentsAndBreaks(target))}: ${unwrapInlineMarkdown(stripCommentsAndBreaks(reason))}`,
-          );
-        }
-      }
-    } else {
-      impactEntries.push(...extractTextItems(impactSection.lines));
-    }
-  }
-  if (impactEntries.length === 0) return null;
-
-  let hasEvidenceSectionContent = false;
-  if (evidenceSection) {
-    const rows = extractTableDataRows(evidenceSection.lines);
-    if (rows.length > 0) {
-      hasEvidenceSectionContent = rows.some(
-        ([evidenceId, summary]) =>
-          hasConcreteText(evidenceId) &&
-          hasConcreteText(summary) &&
-          !isNoneValue(evidenceId),
-      );
-    } else {
-      hasEvidenceSectionContent = evidenceSection.lines
-        .map((line) => stripCommentsAndBreaks(line))
-        .some(
-          (line) =>
-            hasConcreteText(line) &&
-            !isNoneValue(line) &&
-            !line.includes('独立した証跡台帳で管理している場合は'),
-        );
-    }
-  }
-
-  let verifiedResultCount = 0;
-  let hasFailedResult = false;
-  if (resultSection) {
-    for (const row of extractTableDataRows(resultSection.lines)) {
-      if (row.length < 5) continue;
-      const len = row.length;
-      const target = row[0];
-      const summary = row[len - 3];
-      const judgment = unwrapInlineMarkdown(
-        stripCommentsAndBreaks(row[len - 2]),
-      );
-      const evidenceCell = row[len - 1];
-
-      if (
-        judgment.includes('不合格') ||
-        (judgment !== '未検証' &&
-          judgment !== '対象外' &&
-          !isPlaceholderText(judgment) &&
-          hasEvidenceFailureSignal(judgment))
-      ) {
-        hasFailedResult = true;
-        continue;
-      }
-
-      if (
-        !hasConcreteText(target) ||
-        !hasConcreteText(summary) ||
-        !hasConcreteText(judgment) ||
-        judgment === '未検証' ||
-        judgment === '対象外' ||
-        isPlaceholderText(stripCommentsAndBreaks(evidenceCell))
-      ) {
-        continue;
-      }
-
-      const cellHasEvidence =
-        hasConcreteText(evidenceCell) && !isNoneValue(evidenceCell);
-      if (cellHasEvidence || hasEvidenceSectionContent) {
-        verifiedResultCount += 1;
-      }
-    }
-  }
-
-  const hasConcreteEvidence = verifiedResultCount > 0;
-
-  /** @type {string[]} */
-  const unverifiedItems = [];
-  if (unverifiedSection) {
-    const rows = extractTableDataRows(unverifiedSection.lines);
-    if (rows.length > 0) {
-      for (const row of rows) {
-        const target = row[0];
-        const category = row.length >= 3 ? row[1] : '';
-        const reason = row[2] ?? row[1];
-        if (
-          !hasConcreteText(target) ||
-          !hasConcreteText(reason) ||
-          isNoneValue(target) ||
-          isNoneValue(reason)
-        ) {
-          continue;
-        }
-        const targetText = unwrapInlineMarkdown(stripCommentsAndBreaks(target));
-        const categoryText = unwrapInlineMarkdown(
-          stripCommentsAndBreaks(category),
-        );
-        const reasonText = unwrapInlineMarkdown(stripCommentsAndBreaks(reason));
-        const combinedForCheck = categoryText
-          ? `${targetText} ${categoryText}（${reasonText}）`
-          : `${targetText}（${reasonText}）`;
-        if (isPostDeployBoilerplate(combinedForCheck)) {
-          continue;
-        }
-        unverifiedItems.push(`${targetText}（${reasonText}）`);
-      }
-    } else {
-      for (const item of extractTextItems(unverifiedSection.lines)) {
-        if (isPostDeployBoilerplate(item)) continue;
-        unverifiedItems.push(item);
-      }
-    }
-  }
-
-  if (!hasConcreteEvidence && unverifiedItems.length === 0) {
-    return null;
-  }
-
-  const resolvedShas = {
-    baseSha: shas.baseSha,
-    headSha: shas.headSha,
-    mergeCandidateSha: shas.mergeCandidateSha,
-  };
-
-  return {
-    format: 'matrix',
-    sourceKind: source.kind,
-    sourceId: source.id,
-    authorLogin,
-    lastDeployedSha: shas.lastDeployedSha,
-    ...resolvedShas,
-    holdEventId,
-    preReleaseDecision,
-    impactEntries,
-    verifiedResultCount,
-    hasConcreteEvidence,
-    hasFailedResult,
-    hasUnverifiedItems: unverifiedItems.length > 0,
-    unverifiedItems,
-    coverageEntries: buildCoverageEntries(resolvedShas, sections),
-  };
-}
-
-/**
- * @param {{ lines: string[], headingLevel: number }} block
- * @param {RecordSource} source
- * @param {string} authorLogin
- * @returns {ParsedVerificationRecord | null}
- */
-function parsePrTemplateBlock(block, source, authorLogin) {
-  const { intro, sections } = splitSubsections(block.lines, block.headingLevel);
-  const rows = extractTableDataRows(intro);
-
-  /** @type {{ lastDeployedSha: string | null, baseSha: string | null, headSha: string | null, mergeCandidateSha: string | null }} */
-  const shas = {
-    lastDeployedSha: null,
-    baseSha: null,
-    headSha: null,
-    mergeCandidateSha: null,
-  };
-  /** @type {string | null} */
-  let holdEventId = null;
-  /** @type {PreReleaseDecision | null} */
-  let preReleaseDecision = null;
-  /** @type {string[]} */
-  const impactEntries = [];
-  let hasConcreteResult = false;
-  let hasFailedResult = false;
-  let hasUnverifiedMissing = false;
-  /** @type {string[]} */
-  const unverifiedItems = [];
-
-  for (const row of rows) {
-    const [rawKey, ...restCells] = row;
-    const rawValue = restCells.join(' | ').trim();
-    const key = unwrapInlineMarkdown(stripCommentsAndBreaks(rawKey));
-    applyMetaShaRow(key, rawValue, shas);
-
-    if (key.includes('保留解除基準')) {
-      holdEventId ??= parseHoldEventId(rawValue);
-    } else if (key.includes('公開前判定')) {
-      preReleaseDecision ??= parsePreReleaseDecision(rawValue);
-    } else if (key.includes('影響範囲') || key.includes('影響先')) {
-      if (hasConcreteText(rawValue) && !isNoneValue(rawValue)) {
-        impactEntries.push(
-          unwrapInlineMarkdown(stripCommentsAndBreaks(rawValue)),
-        );
-      }
-    } else if (key.includes('確認結果') || key.includes('証跡')) {
-      const cleanedResult = stripCommentsAndBreaks(rawValue);
-      const resultText = unwrapInlineMarkdown(cleanedResult);
-      if (resultText === '未検証') {
-        // 未検証のみは合格証跡として数えず、未検証理由がある記録のみ PR レビュー対象に残す。
-      } else if (hasEvidenceFailureSignal(cleanedResult)) {
-        hasFailedResult = true;
-      } else if (hasConcreteText(rawValue) && !isNoneValue(rawValue)) {
-        hasConcreteResult = true;
-      }
-    } else if (key.includes('未検証')) {
-      const cleanedUnverified = stripCommentsAndBreaks(rawValue);
-      if (
-        cleanedUnverified.length === 0 ||
-        isPlaceholderText(cleanedUnverified) ||
-        (isNoneOrEmptyValue(cleanedUnverified) &&
-          !classifyUnverifiedItems(cleanedUnverified).ok)
-      ) {
-        hasUnverifiedMissing = true;
-      }
-      for (const rawLine of cleanedUnverified.split('\n')) {
-        const cleanedLine = rawLine.replace(/^[-*]\s+/, '').trim();
-        if (!hasConcreteText(cleanedLine) || isNoneValue(cleanedLine)) {
-          continue;
-        }
-        const plainLine = unwrapInlineMarkdown(cleanedLine);
-        if (isPostDeployBoilerplate(plainLine)) continue;
-        unverifiedItems.push(plainLine);
-      }
-    }
-  }
-
-  if (hasFailedResult || hasUnverifiedMissing) return null;
-  if (!shas.baseSha || !shas.headSha) return null;
-  if (impactEntries.length === 0) return null;
-  if (!hasConcreteResult && unverifiedItems.length === 0) return null;
-
-  const resolvedShas = {
-    baseSha: shas.baseSha,
-    headSha: shas.headSha,
-    mergeCandidateSha: shas.mergeCandidateSha,
-  };
-
-  return {
-    format: 'pr-template',
-    sourceKind: source.kind,
-    sourceId: source.id,
-    authorLogin,
-    lastDeployedSha: shas.lastDeployedSha,
-    ...resolvedShas,
-    holdEventId,
-    preReleaseDecision,
-    impactEntries,
-    verifiedResultCount: hasConcreteResult ? 1 : 0,
-    hasConcreteEvidence: hasConcreteResult,
-    hasFailedResult,
-    hasUnverifiedItems: unverifiedItems.length > 0,
-    unverifiedItems,
-    coverageEntries: buildCoverageEntries(resolvedShas, sections),
-  };
-}
-
-/**
- * @param {RecordSource} source
- * @returns {ParsedVerificationRecord[]}
- */
-export function parseVerificationRecord(source) {
-  const body = source.body ?? '';
-  if (!body.trim() || isBotSource(source)) return [];
-
-  const authorLogin = source.authorLogin ?? '';
-  const blocks = splitRecordBlocks(body);
-  /** @type {ParsedVerificationRecord[]} */
-  const records = [];
-
-  for (const block of blocks) {
-    const parsed =
-      block.format === 'matrix'
-        ? parseMatrixBlock(block, source, authorLogin)
-        : parsePrTemplateBlock(block, source, authorLogin);
-    if (parsed) records.push(parsed);
-  }
-
-  return records;
-}
-
-/**
- * @param {string} recordedSha
- * @param {string} targetSha
- * @param {readonly (string | null | undefined)[]} [knownShas]
- * @returns {ShaMatchResult}
- */
-export function matchSha(recordedSha, targetSha, knownShas = []) {
-  const recorded = recordedSha.trim().toLowerCase();
-  const target = targetSha.trim().toLowerCase();
-
-  if (!VALID_SHA_PATTERN.test(recorded) || !FULL_SHA_PATTERN.test(target)) {
-    return {
-      state: 'invalid',
-      resolvedSha: null,
-      candidates: [],
-      usedShortSha: false,
-    };
-  }
-
-  if (recorded.length === 40) {
-    return recorded === target
-      ? {
-          state: 'match',
-          resolvedSha: target,
-          candidates: [target],
-          usedShortSha: false,
-        }
-      : {
-          state: 'mismatch',
-          resolvedSha: recorded,
-          candidates: [],
-          usedShortSha: false,
-        };
-  }
-
-  const uniqueKnown = new Set([target]);
-  for (const sha of knownShas) {
-    if (typeof sha !== 'string') continue;
-    const normalized = sha.trim().toLowerCase();
-    if (FULL_SHA_PATTERN.test(normalized)) {
-      uniqueKnown.add(normalized);
-    }
-  }
-
-  const candidates = [...uniqueKnown].filter((sha) => sha.startsWith(recorded));
-  if (!target.startsWith(recorded)) {
-    return {
-      state: 'mismatch',
-      resolvedSha: candidates.length === 1 ? candidates[0] : null,
-      candidates,
-      usedShortSha: true,
-    };
-  }
-
-  if (candidates.length > 1) {
-    return {
-      state: 'ambiguous',
-      resolvedSha: null,
-      candidates,
-      usedShortSha: true,
-    };
-  }
-
-  return {
-    state: 'match',
-    resolvedSha: target,
-    candidates,
-    usedShortSha: true,
-  };
-}
-
-/**
- * @param {ParsedVerificationRecord} record
- * @param {CoverageEntry} entry
- * @param {{ resolvedBaseSha: string | null, resolvedHeadSha: string | null, usedShortSha: boolean }} resolution
- * @returns {RecordSummary}
- */
-function toRecordSummary(record, entry, resolution) {
-  return {
-    sourceKind: record.sourceKind,
-    sourceId: record.sourceId,
-    authorLogin: record.authorLogin,
-    format: record.format,
-    lastDeployedSha: record.lastDeployedSha,
-    recordedBaseSha: entry.baseSha,
-    recordedHeadSha: entry.headSha,
-    resolvedBaseSha: resolution.resolvedBaseSha,
-    resolvedHeadSha: resolution.resolvedHeadSha,
-    holdEventId: record.holdEventId,
-    preReleaseDecision: record.preReleaseDecision,
-    fromUpdateLog: entry.fromUpdateLog,
-    hasFailedResult: record.hasFailedResult,
-    hasUnverifiedItems: record.hasUnverifiedItems,
-    unverifiedItems: [...record.unverifiedItems],
-    usedShortSha: resolution.usedShortSha,
-  };
-}
-
-/**
- * @param {{
- *   pr: PullRequestMeta,
- *   comments: readonly PullRequestComment[],
- *   prCommitShas?: readonly string[],
- *   extraKnownShas?: readonly string[],
- *   verifierLogins?: readonly string[],
- * }} input
+ * @param {{ pr: PullRequestMeta, comments: readonly PullRequestComment[] }} input
  * @returns {RecordEvaluation}
  */
-export function evaluateVerificationRecords({
-  pr,
-  comments,
-  prCommitShas = [],
-  extraKnownShas = [],
-  verifierLogins = [],
-}) {
-  const prAuthorLogin = pr.user.login;
-
-  /** @type {Array<RecordSource & { body: string }>} */
-  const sources = [
-    {
-      kind: 'pr-body',
-      id: 0,
-      authorLogin: prAuthorLogin,
-      authorType: pr.user.type,
-      body: pr.body ?? '',
-    },
-    ...comments.map((comment) => ({
-      kind: /** @type {const} */ ('comment'),
-      id: comment.id,
-      authorLogin: comment.user?.login ?? '',
-      authorType: comment.user?.type,
-      authorAssociation:
-        comment.authorAssociation ?? comment.author_association,
-      body: comment.body ?? '',
-    })),
-  ];
-
-  /** @type {ParsedVerificationRecord[]} */
-  const validRecords = [];
-  /** @type {Array<{ sourceKind: RecordSourceKind, sourceId: number, reason: string }>} */
-  const rejectedSources = [];
-
-  for (const source of sources) {
-    if (isBotSource(source)) {
-      rejectedSources.push({
-        sourceKind: source.kind,
-        sourceId: source.id,
-        reason: 'bot-source',
-      });
-      continue;
-    }
-    if (!isAuthorizedSource(source, { prAuthorLogin, verifierLogins })) {
-      rejectedSources.push({
-        sourceKind: source.kind,
-        sourceId: source.id,
-        reason: 'unauthorized-author',
-      });
-      continue;
-    }
-    const parsed = parseVerificationRecord(source);
-    if (parsed.length === 0) {
-      if (source.body.trim().length > 0) {
-        rejectedSources.push({
-          sourceKind: source.kind,
-          sourceId: source.id,
-          reason: 'invalid-or-incomplete-record',
-        });
-      }
-      continue;
-    }
-    validRecords.push(...parsed);
-  }
-
-  const uniqueKnownShas = [
-    ...new Set(
-      [
-        pr.baseSha,
-        pr.headSha,
-        pr.mergeCandidateSha,
-        ...prCommitShas,
-        ...extraKnownShas,
-      ]
-        .filter((sha) => typeof sha === 'string')
-        .map((sha) => sha.trim().toLowerCase())
-        .filter((sha) => FULL_SHA_PATTERN.test(sha)),
+export function evaluateVerificationRecords({ pr, comments }) {
+  const parsedMemo = parseCanonicalPrMemo(pr.body ?? '', pr.repoFullName ?? '');
+  const memo = parsedMemo.ok ? parsedMemo.memo : null;
+  const result = {
+    parsedMemo,
+    hasComments: comments.some(
+      (comment) =>
+        !isBotSource({
+          authorLogin: comment.user?.login,
+          authorType: comment.user?.type,
+          body: comment.body,
+        }),
     ),
-  ];
-  const commitOrderIndex = new Map(
-    prCommitShas.map((sha, index) => [sha.toLowerCase(), index]),
+    lastRecordedHeadSha: memo && isSha40(memo.headSha) ? memo.headSha : null,
+    lastRecordedBaseSha: memo && isSha40(memo.baseSha) ? memo.baseSha : null,
+  };
+  if (
+    !parsedMemo.ok ||
+    !result.lastRecordedHeadSha ||
+    !result.lastRecordedBaseSha
+  ) {
+    return { ...result, status: 'missing' };
+  }
+  if (result.lastRecordedHeadSha !== pr.headSha.trim().toLowerCase())
+    return { ...result, status: 'stale-head' };
+  if (result.lastRecordedBaseSha !== pr.baseSha.trim().toLowerCase())
+    return { ...result, status: 'stale-base' };
+  const content = validateCanonicalMemoContent(parsedMemo);
+  const complete =
+    (content.ok || content.reason === 'REQUIRED_RESULT_NOT_PASSED') &&
+    ['合格', '不合格', '未検証'].includes(parsedMemo.memo.requiredResult) &&
+    ['公開可能', '公開保留'].includes(parsedMemo.memo.decision) &&
+    isSha40(parsedMemo.memo.lastDeployedSha) &&
+    Boolean(parsedMemo.memo.holdEventId);
+  return { ...result, status: complete ? 'current' : 'missing' };
+}
+
+/** @param {string} body */
+function findReviewLines(body) {
+  // 案内の行番号は Markdown ソースを基準にする。
+  const visible = stripVisibleMarkdownIgnoredRegions(
+    normalizeNewlines(body).replace(/<!--[\s\S]*?(?:-->|$)/g, (match) =>
+      match.replace(/[^\n]/g, ''),
+    ),
   );
-
-  /** @type {Array<{ record: ParsedVerificationRecord, entry: CoverageEntry, order: number, baseMatch: ShaMatchResult, headMatch: ShaMatchResult, summary: RecordSummary }>} */
-  const evaluated = [];
-  let seq = 0;
-
-  for (const record of validRecords) {
-    for (const entry of record.coverageEntries) {
-      const baseMatch = matchSha(entry.baseSha, pr.baseSha, uniqueKnownShas);
-      const headMatch = matchSha(entry.headSha, pr.headSha, uniqueKnownShas);
-      const summary = toRecordSummary(record, entry, {
-        resolvedBaseSha: baseMatch.resolvedSha,
-        resolvedHeadSha: headMatch.resolvedSha,
-        usedShortSha: baseMatch.usedShortSha || headMatch.usedShortSha,
-      });
-      evaluated.push({
-        record,
-        entry,
-        order: seq,
-        baseMatch,
-        headMatch,
-        summary,
-      });
-      seq += 1;
+  const warnings = [];
+  let inMemo = false;
+  for (const [index, line] of visible.split('\n').entries()) {
+    if (/^#{1,3}\s+/.test(line)) inMemo = /^###\s+差分検証メモ\s*$/.test(line);
+    if (!inMemo) continue;
+    const row =
+      /^\s*\|\s*(確認結果・証跡リンク|影響範囲と選定理由|未検証の必須項目と理由)\s*\|(.+)/.exec(
+        line,
+      );
+    if (
+      row &&
+      /赤のまま|失敗|未実施|失効|不合格|未検証|未確認|\bfail(?:ed|ure|ures)?\b|exit\s+[1-9]/i.test(
+        row[2],
+      )
+    ) {
+      warnings.push(`PR 本文 ${index + 1} 行目（${row[1]}）`);
     }
   }
-
-  /** @param {string | null} sha */
-  const commitIdxOf = (sha) => (sha ? (commitOrderIndex.get(sha) ?? -1) : -1);
-
-  /** @param {typeof evaluated} items */
-  const pickLatest = (items) => {
-    if (items.length === 0) return null;
-    return items.reduce((best, current) => {
-      const bestCommitIdx = commitIdxOf(best.summary.resolvedHeadSha);
-      const currentCommitIdx = commitIdxOf(current.summary.resolvedHeadSha);
-      if (currentCommitIdx !== bestCommitIdx) {
-        return currentCommitIdx > bestCommitIdx ? current : best;
-      }
-      return current.order > best.order ? current : best;
-    });
-  };
-
-  /**
-   * @param {Exclude<RecordEvaluationStatus, 'missing'>} status
-   * @param {typeof evaluated[number]} selected
-   * @returns {RecordEvaluation}
-   */
-  const buildEvaluation = (status, selected) => ({
-    status,
-    recordValid: status === 'current',
-    releaseApproved: false,
-    ambiguousSha: status === 'ambiguous-sha',
-    usedShortSha: selected.summary.usedShortSha,
-    hasUnverifiedItems: selected.summary.hasUnverifiedItems,
-    matchedRecord: status === 'current' ? selected.summary : null,
-    latestRecord: selected.summary,
-    lastRecordedHeadSha:
-      selected.summary.resolvedHeadSha ?? selected.summary.recordedHeadSha,
-    lastRecordedBaseSha:
-      selected.summary.resolvedBaseSha ?? selected.summary.recordedBaseSha,
-    validRecords,
-    rejectedSources,
-  });
-
-  const latestCurrent = pickLatest(
-    evaluated.filter(
-      (item) =>
-        item.baseMatch.state === 'match' && item.headMatch.state === 'match',
-    ),
-  );
-  if (latestCurrent) return buildEvaluation('current', latestCurrent);
-
-  const latestAmbiguous = pickLatest(
-    evaluated.filter(
-      (item) =>
-        item.headMatch.state === 'ambiguous' ||
-        (item.baseMatch.state === 'ambiguous' &&
-          item.headMatch.state === 'match'),
-    ),
-  );
-  if (latestAmbiguous) return buildEvaluation('ambiguous-sha', latestAmbiguous);
-
-  const latestStaleBase = pickLatest(
-    evaluated.filter(
-      (item) =>
-        item.headMatch.state === 'match' && item.baseMatch.state === 'mismatch',
-    ),
-  );
-  if (latestStaleBase) return buildEvaluation('stale-base', latestStaleBase);
-
-  const latestValid = pickLatest(evaluated);
-  if (latestValid) return buildEvaluation('stale-head', latestValid);
-
-  return {
-    status: 'missing',
-    recordValid: false,
-    releaseApproved: false,
-    ambiguousSha: false,
-    usedShortSha: false,
-    hasUnverifiedItems: false,
-    matchedRecord: null,
-    latestRecord: null,
-    lastRecordedHeadSha: null,
-    lastRecordedBaseSha: null,
-    validRecords: [],
-    rejectedSources,
-  };
+  return warnings;
 }
 
 /** @param {string} frontmatter */
@@ -2243,29 +1066,6 @@ function formatPathList(paths, maxPaths = 5) {
   return rest > 0 ? `${shown.join('、')} 他 ${rest} 件` : shown.join('、');
 }
 
-/** @param {RecordSummary} summary */
-function formatRecordLocation(summary) {
-  const where =
-    summary.sourceKind === 'pr-body'
-      ? 'PR 本文'
-      : `コメント #${summary.sourceId}`;
-  return summary.authorLogin ? `${where}（${summary.authorLogin}）` : where;
-}
-
-/** @param {string} text */
-function stripFencedCodeAndComments(text) {
-  const lines = normalizeNewlines(text).split('\n');
-  /** @type {{ char: string | null, length: number }} */
-  const fence = { char: null, length: 0 };
-  /** @type {string[]} */
-  const kept = [];
-  for (const line of lines) {
-    if (updateFenceState(line, fence) || fence.char) continue;
-    kept.push(line);
-  }
-  return kept.join('\n').replace(HTML_COMMENT_PATTERN, '');
-}
-
 /**
  * GitHub Deployment の payload（オブジェクトまたは JSON 文字列）を解釈する。
  * @param {unknown} rawPayload
@@ -2435,7 +1235,7 @@ export function detectHoldIssueClosingKeywords(prBody, holdIssueNumber) {
     return [];
   }
 
-  const cleaned = stripFencedCodeAndComments(prBody);
+  const cleaned = stripVisibleMarkdownIgnoredRegions(prBody);
   const pattern = new RegExp(
     `\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s*:?\\s*(?:(?:[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+)?#${holdIssueNumber}|https?:\\/\\/github\\.com\\/[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+\\/issues\\/${holdIssueNumber})(?!\\d)`,
     'gi',
@@ -2455,76 +1255,11 @@ export function detectHoldIssueClosingKeywords(prBody, holdIssueNumber) {
 }
 
 /**
- * PR 本文の `### 差分検証メモ` から公開ゲート関連フィールドを抽出する（他項目の未記入に関わらず取得）。
- * @param {string | null | undefined} prBody
- * @returns {{ lastDeployedSha: string | null, baseSha: string | null, headSha: string | null, holdEventId: string | null, preReleaseDecision: PreReleaseDecision | null }}
- */
-export function extractPrBodyReleaseFields(prBody) {
-  const empty = {
-    lastDeployedSha: null,
-    baseSha: null,
-    headSha: null,
-    holdEventId: null,
-    preReleaseDecision: null,
-  };
-  if (typeof prBody !== 'string' || !prBody.trim()) return empty;
-
-  const templateBlocks = splitRecordBlocks(prBody).filter(
-    (block) => block.format === 'pr-template',
-  );
-  if (templateBlocks.length === 0) return empty;
-
-  let result = empty;
-  for (const block of templateBlocks) {
-    const { intro } = splitSubsections(block.lines, block.headingLevel);
-    const rows = extractTableDataRows(intro);
-    /** @type {{ lastDeployedSha: string | null, baseSha: string | null, headSha: string | null, mergeCandidateSha: string | null }} */
-    const shas = {
-      lastDeployedSha: null,
-      baseSha: null,
-      headSha: null,
-      mergeCandidateSha: null,
-    };
-    /** @type {string | null} */
-    let holdEventId = null;
-    /** @type {PreReleaseDecision | null} */
-    let preReleaseDecision = null;
-
-    for (const [rawKey, rawValue] of rows) {
-      const key = unwrapInlineMarkdown(stripCommentsAndBreaks(rawKey));
-      applyMetaShaRow(key, rawValue, shas);
-      if (key.includes('保留解除基準')) {
-        holdEventId ??= parseHoldEventId(rawValue);
-      } else if (key.includes('公開前判定')) {
-        preReleaseDecision ??= parsePreReleaseDecision(rawValue);
-      }
-    }
-
-    if (
-      shas.lastDeployedSha ||
-      shas.baseSha ||
-      shas.headSha ||
-      holdEventId ||
-      preReleaseDecision
-    ) {
-      result = {
-        lastDeployedSha: shas.lastDeployedSha,
-        baseSha: shas.baseSha,
-        headSha: shas.headSha,
-        holdEventId,
-        preReleaseDecision,
-      };
-    }
-  }
-  return result;
-}
-
-/**
  * PR 本文の `公開前判定` が `公開可能` のまま、オーナーが単独コメントで
  * 「公開保留」または「取消」を投稿していないか検出する。
  * @param {{
  *   comments: readonly PullRequestComment[],
- *   prBodyDecision: PreReleaseDecision | null,
+ *   prBodyDecision: string | null,
  *   releaseOwners?: readonly string[],
  * }} input
  * @returns {StandaloneOwnerHoldComment[]}
@@ -2562,7 +1297,7 @@ export function findStandaloneOwnerHoldComments({
       : assoc === 'OWNER';
     if (!isOwner) continue;
 
-    const cleaned = stripFencedCodeAndComments(body);
+    const cleaned = stripVisibleMarkdownIgnoredRegions(body);
     if (!STANDALONE_HOLD_COMMENT_PATTERN.test(cleaned)) continue;
 
     matches.push({ id: comment.id, authorLogin });
@@ -2600,6 +1335,17 @@ export function evaluateAutoDeployReadiness({
     };
   }
   if (isDependabotPr(pr)) {
+    const policy = releaseContext.dependabotPolicy;
+    if (!policy?.eligible) {
+      const reason = policy
+        ? `手動確認が必要です（${policy.reasonCode}）`
+        : '対象依存かどうかを Dependabot Auto-Merge で確認してください';
+      return {
+        eligible: false,
+        reasons: [reason],
+        label: `Dependabot 更新の確認待ち（${reason}）`,
+      };
+    }
     if (releaseContext.holdState === '公開保留中') {
       const reason =
         '公開保留中のため本番配信は停止（対象依存の自動マージ自体は継続されます）';
@@ -2702,26 +1448,25 @@ export function evaluateAutoDeployReadiness({
   if (!resolvedRepo) {
     pushHardReason('リポジトリ名を解決できませんでした');
   }
-  const parsedMemo = parseCanonicalPrMemo(pr.body ?? '', resolvedRepo);
+  const { parsedMemo } = evaluation;
   const decisionCheck = evaluateMemoForRelease(parsedMemo, {
     headSha: pr.headSha.trim().toLowerCase(),
     baseSha: pr.baseSha.trim().toLowerCase(),
     holdEventId: expectedHoldEventId,
   });
   const memoReasons = {
-    EMPTY_PR_BODY:
-      evaluation.validRecords.length > 0
-        ? 'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）'
-        : 'PR 本文の ### 差分検証メモに有効な記録がない',
-    MISSING_MEMO_SECTION:
-      evaluation.validRecords.length > 0
-        ? 'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）'
-        : 'PR 本文の ### 差分検証メモに有効な記録がない',
+    EMPTY_PR_BODY: evaluation.hasComments
+      ? 'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）'
+      : 'PR 本文の ### 差分検証メモに有効な記録がない',
+    MISSING_MEMO_SECTION: evaluation.hasComments
+      ? 'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）'
+      : 'PR 本文の ### 差分検証メモに有効な記録がない',
     MULTIPLE_MEMO_SECTIONS:
       'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
     DUPLICATE_MEMO_ROW: 'PR 本文の ### 差分検証メモに重複した項目行がある',
     PR_DECISION_HOLD: 'PR 本文の公開前判定が「公開保留」',
-    PR_DECISION_NOT_RELEASABLE: 'PR 本文の公開前判定が未記入',
+    PR_DECISION_NOT_RELEASABLE:
+      'PR 本文の公開前判定には「公開可能」か「公開保留」を記入してください',
     HOLD_EVENT_ID_MISMATCH:
       'PR 本文の保留解除基準が最新の ClosedEvent.id と一致しない',
     RECORDED_HEAD_SHA_MISMATCH:
@@ -2732,10 +1477,11 @@ export function evaluateAutoDeployReadiness({
       'PR 本文の前回配信 SHA が最新の本番配信 SHA（40 桁）と一致しない',
     IMPACT_SUMMARY_MISSING: '影響範囲と選定理由が記入されていない',
     EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE:
-      '確認結果・証跡リンクに同一リポジトリ以外の GitHub URL が含まれている（外部参考リンクは ## 参考 等の別セクションへ記載してください）',
-    EVIDENCE_INVALID_OR_FAILED:
-      '合格の確認結果・証跡が記入されていない、または失敗・失効・未完了の記述が含まれている',
-    REQUIRED_ITEMS_UNVERIFIED: '未検証の公開前必須項目が残っている',
+      '確認結果・証跡リンクに同一リポジトリ以外の URL が含まれている（外部参考リンクは ## 参考 等の別セクションへ記載してください）',
+    EVIDENCE_MISSING:
+      '確認結果・証跡リンクに検証結果の要約または参照を記入してください',
+    EVIDENCE_REFERENCE_INVALID:
+      '確認結果・証跡リンクの参照先が不正です。コメント ID または Actions run URL を確認してください',
     UNVERIFIED_FIELD_MISSING: '未検証の必須項目と理由が未記入',
     REQUIRED_RESULT_NOT_PASSED: '公開前必須結果が「合格」ではない',
   };
@@ -2936,7 +1682,11 @@ export function renderVerificationGuide({
     status: evaluation.status,
   });
   const marker = `${GUIDE_MARKER_PREFIX} ${markerPayload} -->`;
-  const statusLabel = STATUS_LABELS[evaluation.status];
+  const isDependabot = isDependabotPr(pr);
+  const statusLabel =
+    isDependabot && evaluation.status === 'missing'
+      ? 'Dependabot の依存更新'
+      : STATUS_LABELS[evaluation.status];
 
   const statusRows = [
     '| 項目 | 状態 |',
@@ -2947,24 +1697,34 @@ export function renderVerificationGuide({
     `| 統合候補 SHA | ${pr.mergeCandidateSha ? `\`${pr.mergeCandidateSha}\`` : '未生成（GitHub 側の統合候補確認待ち）'} |`,
   ];
 
-  if (evaluation.matchedRecord) {
+  const memo = evaluation.parsedMemo.ok ? evaluation.parsedMemo.memo : null;
+  if (evaluation.status === 'current' && memo) {
     statusRows.push(
-      `| 確認した記録 | ${formatRecordLocation(evaluation.matchedRecord)} |`,
-      `| 未検証の必須項目 | ${evaluation.hasUnverifiedItems ? 'あり（理由の記載を確認済み）' : 'なし'} |`,
+      '| 確認した記録 | PR 本文 |',
+      `| 公開前必須結果 | ${memo.requiredResult} |`,
     );
-  } else if (evaluation.latestRecord) {
-    const prev = evaluation.latestRecord;
+  } else if (
+    evaluation.status === 'stale-head' ||
+    evaluation.status === 'stale-base'
+  ) {
     statusRows.push(
-      `| 前回の有効な記録 | ${formatRecordLocation(prev)}（base: \`${prev.recordedBaseSha}\` / head: \`${prev.recordedHeadSha}\`） |`,
+      `| 前回の記録 | PR 本文（base: \`${evaluation.lastRecordedBaseSha}\` / head: \`${evaluation.lastRecordedHeadSha}\`） |`,
     );
   }
-
   /** @type {string[]} */
   const blocks = [
     `${marker}\n### PR 差分検証ガイド（${statusLabel}）`,
     statusRows.join('\n'),
   ];
 
+  if (memo) {
+    const warnings = findReviewLines(pr.body ?? '');
+    if (warnings.length > 0) {
+      blocks.push(
+        `> **記録の確認**　${warnings.join('、')} の説明と集計を照合してください。必須項目の不合格・未検証は \`公開前必須結果\` に反映し、公開を取り消すときは \`公開前判定\` を \`公開保留\` に変更してください。自由文は自動配信の判定に使いません。`,
+      );
+    }
+  }
   if (releaseContext) {
     const closingMatches = detectHoldIssueClosingKeywords(
       pr.body,
@@ -2977,10 +1737,9 @@ export function renderVerificationGuide({
       );
     }
 
-    const prBodyFields = extractPrBodyReleaseFields(pr.body);
     const standaloneHoldComments = findStandaloneOwnerHoldComments({
       comments,
-      prBodyDecision: prBodyFields.preReleaseDecision,
+      prBodyDecision: memo?.decision ?? null,
       releaseOwners: releaseContext.releaseOwners,
     });
     if (standaloneHoldComments.length > 0) {
@@ -3133,18 +1892,6 @@ export function renderVerificationGuide({
     );
   }
 
-  if (evaluation.status === 'ambiguous-sha') {
-    blocks.push(
-      '> **要確認**: 短縮 SHA が一意に特定できません。記録の比較元 SHA（base）と対象 SHA（head）には 40 文字の完全な SHA を記入してください。',
-    );
-  }
-
-  if (evaluation.status === 'current' && evaluation.usedShortSha) {
-    blocks.push(
-      '> 補足: 現在の記録は短縮 SHA で一致しています。衝突を防ぐため、今後の記録では 40 文字の完全な SHA を記入してください。',
-    );
-  }
-
   const impactTableRows = [
     '| 対象・区分 | 確認内容 | 理由・該当パス |',
     '| --- | --- | --- |',
@@ -3175,34 +1922,24 @@ export function renderVerificationGuide({
     );
   }
 
-  const isDependabot = isDependabotPr(pr);
   if (releaseContext && !isDependabot) {
     blocks.push(renderPrTemplateSnippet({ pr, releaseContext }));
   }
 
   let nextAction;
-  if (
-    evaluation.status === 'current' &&
-    evaluation.matchedRecord?.sourceKind === 'comment'
-  ) {
-    nextAction =
-      '現在の差分検証記録をコメントで確認しました。自動配信の公開判定には PR 本文の `### 差分検証メモ` が必要です。長い証跡は本文からコメント ID を参照できます。';
+  if (isDependabot) {
+    nextAction = releaseContext?.dependabotPolicy?.eligible
+      ? '自動マージの対象依存です。必須 CI と、保留解除後に未配信の通常変更が混入していないことを確認してください。'
+      : 'Dependabot の更新内容を手動で確認し、必要な検証結果を記録してください。スキルの同期コミットがある場合は、そのコミットを含む最新 head の CI を確認してください。';
   } else if (evaluation.status === 'current') {
-    nextAction = evaluation.hasUnverifiedItems
-      ? '現在の `base`・`head` に対する差分検証記録を確認済みです。未検証の必須項目が残っているため、公開前判定では引き継ぎ内容を確認してください。'
-      : '現在の `base`・`head` に対する差分検証記録を確認済みです。';
-  } else if (isDependabot && evaluation.status === 'missing') {
-    nextAction =
-      'Dependabot PR のため通常 PR 向けの `### 差分検証メモ` 記入は不要です。対象依存の自動マージ条件（必須 CI・ポリシー）とマージ後の本番配信ゲート（公開可能状態・未配信の通常変更なし）で判定されます。対象外依存で手動マージする場合は、通常 PR と同様に差分検証記録を記入してください。';
+    nextAction = '現在の `base`・`head` に対する差分検証記録を確認済みです。';
   } else if (evaluation.status === 'missing') {
     nextAction =
       'PR 本文の `### 差分検証メモ` を記入するとこの案内が更新されます。長い証跡はコメントに記載し、本文からコメント ID を参照できます。新しい記録には 40 文字の完全な SHA（比較元 `base` と対象 `head`）を記入してください。';
   } else if (evaluation.status === 'stale-head') {
     nextAction = `前回の有効な記録（\`${evaluation.lastRecordedHeadSha}\`）の後に追加コミットが入っています。前回記録からの差分と PR 全体差分を確認したうえで、PR 本文の \`### 差分検証メモ\` を最新 \`head\`（\`${pr.headSha}\`）へ更新してください。`;
-  } else if (evaluation.status === 'stale-base') {
-    nextAction = `\`head\`（\`${pr.headSha}\`）は同じですが、比較元 \`base\` が \`${evaluation.lastRecordedBaseSha}\` から \`${pr.baseSha}\` へ進んでいます（最新候補の再確認待ち）。最新の統合候補で影響先を確認し、PR 本文の \`### 差分検証メモ\` を新しい \`base\`（\`${pr.baseSha}\`）と \`head\`（\`${pr.headSha}\`）へ更新してください。`;
   } else {
-    nextAction = `PR 本文の \`### 差分検証メモ\` の短縮 SHA を、40 文字の完全な SHA（base: \`${pr.baseSha}\`、head: \`${pr.headSha}\`）へ書き換えてください。`;
+    nextAction = `\`head\`（\`${pr.headSha}\`）は同じですが、比較元 \`base\` が \`${evaluation.lastRecordedBaseSha}\` から \`${pr.baseSha}\` へ進んでいます（最新候補の再確認待ち）。最新の統合候補で影響先を確認し、PR 本文の \`### 差分検証メモ\` を新しい \`base\`（\`${pr.baseSha}\`）と \`head\`（\`${pr.headSha}\`）へ更新してください。`;
   }
 
   blocks.push(

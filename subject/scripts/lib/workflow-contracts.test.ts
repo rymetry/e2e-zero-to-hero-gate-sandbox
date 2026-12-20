@@ -147,6 +147,18 @@ describe('workflow contracts', () => {
       expect(wf.permissions).toEqual({});
       expect(wf.concurrency).toBeUndefined();
       expect(deploy.name ?? 'deploy').toBe('deploy');
+      expect(deploy.if?.trim()).toMatch(
+        /^github\.ref == 'refs\/heads\/main' &&/,
+      );
+      if (deployStepId === 'execute') {
+        expect(
+          deploy.steps?.find((step) => step.id === deployStepId)?.env
+            ?.BASE_DEPLOYMENT_ID,
+        ).toBe(ghaExpr('needs.verify-and-build.outputs.base_deployment_id'));
+        expect(wf.jobs['verify-and-build'].outputs?.base_deployment_id).toBe(
+          ghaExpr('steps.gate.outputs.base_deployment_id'),
+        );
+      }
       expect(deploy.concurrency).toEqual({
         group: 'production-deploy',
         queue: 'max',
@@ -174,6 +186,7 @@ describe('workflow contracts', () => {
       });
       if (deployStepId === 'deploy') {
         expect(wf.jobs['readonly-reconcile'].permissions).toEqual({
+          actions: 'read',
           contents: 'read',
           issues: 'read',
           deployments: 'read',
@@ -334,6 +347,12 @@ describe('workflow contracts', () => {
         ghaExpr('needs.verify-and-build.outputs.pre_release_decision'),
       );
       if (deployStepId === 'deploy') {
+        expect(step?.env?.EXPECTED_COMMENTS_SHA256).toBe(
+          ghaExpr('needs.verify-and-build.outputs.comments_sha256'),
+        );
+        expect(build.outputs?.comments_sha256).toBe(
+          ghaExpr('steps.gate.outputs.comments_sha256'),
+        );
         expect(step?.env?.EXPECTED_PR_BODY_SHA256).toBe(
           ghaExpr('needs.verify-and-build.outputs.pr_body_sha256'),
         );
@@ -384,6 +403,7 @@ describe('workflow contracts', () => {
         issues: 'read',
         deployments: 'read',
         actions: 'read',
+        checks: 'read',
       },
       'check-all': {
         contents: 'read',
@@ -391,6 +411,7 @@ describe('workflow contracts', () => {
         issues: 'read',
         deployments: 'read',
         actions: 'read',
+        checks: 'read',
       },
       'auto-merge': {
         contents: 'write',

@@ -1033,7 +1033,7 @@ export function evaluateDependabotPolicy({
     ) {
       return ineligible(
         'UNVERIFIED_OR_FOREIGN_COMMIT',
-        'Dependabot の署名検証済みコミット以外が含まれています。ブランチの更新には @dependabot rebase を使用してください',
+        'Dependabot の署名検証済みコミット以外が含まれています。スキル同期などの追加コミットを確認し、手動で判断してください',
       );
     }
   }

@@ -11,6 +11,9 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { fetchCompleteActionsList } from './actions-list.mjs';
+import { fetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
+import { evaluateDependabotPolicy } from './lib/dependabot-policy.mjs';
 import {
   GITHUB_ACTIONS_APP_ID,
   REQUIRED_CHECK_NAME,
@@ -29,12 +32,13 @@ import {
   validateReferencedEvidenceComment,
 } from './lib/pr-verification.mjs';
 import {
+  extractGhHttpStatus,
   isGhHttpStatus,
-  matchesEvidenceComment,
+  isSha40,
   matchesEvidenceRun,
-  parseCanonicalPrMemo,
   parseStrictIsoMs,
   resolveNextGraphqlCursor,
+  verifyEvidenceComment,
 } from './lib/release-shared.mjs';
 
 const CHAPTERS_DIR = new URL('../src/content/chapters/', import.meta.url);
@@ -161,6 +165,23 @@ function formatError(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
+// 公開コメントには gh のコマンドラインや応答本文を載せない。
+/** @param {unknown} error */
+function apiFailure(error) {
+  const status = extractGhHttpStatus(error);
+  if (status) return `HTTP ${status}`;
+  if (error instanceof SyntaxError) return 'JSON の解析失敗';
+  if (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    /^[A-Z_]+$/.test(error.code)
+  )
+    return error.code;
+  return 'API 応答を確認できません';
+}
+
 function resolveRepositoryNameWithOwnerBestEffort() {
   const fromEnv = (
     process.env.GH_REPO ||
@@ -175,8 +196,8 @@ function resolveRepositoryNameWithOwnerBestEffort() {
     const viewed = gh(['repo', 'view', '--json', 'nameWithOwner']);
     const [owner, name] = String(viewed?.nameWithOwner ?? '').split('/', 2);
     if (owner && name) return { owner, name };
-  } catch {
-    // ローカル実行等でリポジトリ名を解決できなくても PR ガイド更新自体は継続する。
+  } catch (error) {
+    console.warn(`リポジトリ名の取得失敗（${apiFailure(error)}）`);
   }
   return null;
 }
@@ -271,7 +292,7 @@ export function fetchProductionDeploymentsGraphql(owner, name, ghFn = gh) {
     }
     const nodes = connection.nodes;
     for (const node of nodes) {
-      if (!node) continue;
+      if (!node) throw new Error('GitHub Deployments に欠落があります');
       deployments.push({
         id: node.databaseId,
         sha: node.commitOid,
@@ -346,10 +367,11 @@ function loadRepoReleaseStateBestEffort() {
           : null;
         holdIssueNumber = evaluated.holdIssueNumber ?? holdIssueNumber;
         holdFetchError = evaluated.holdFetchError;
-      } catch {
+      } catch (error) {
         holdState = '未取得';
         holdEventId = null;
-        holdFetchError = '公開保留管理 Issue の取得に失敗しました';
+        holdFetchError = `公開保留管理 Issue #${holdIssueNumber} の取得に失敗しました（${apiFailure(error)}）`;
+        console.warn(holdFetchError, formatError(error));
       }
     }
   }
@@ -378,12 +400,16 @@ function loadRepoReleaseStateBestEffort() {
         lastDeployedSha = state.lastDeployed.sha;
         lastDeployedAt = state.lastDeployed.cfDeployedAt;
       }
-    } catch {
-      deployFetchError = '本番配信履歴の取得に失敗しました';
+    } catch (error) {
+      deployFetchError = `本番配信履歴の取得に失敗しました（${apiFailure(error)}）`;
+      console.warn(deployFetchError, formatError(error));
     }
   }
 
+  // リポジトリと前回配信 SHA はこの実行中は固定。PR 本文や証跡は共有しない。
+  const cumulativeByBase = new Map();
   return {
+    cumulativeByBase,
     holdState,
     holdIssueNumber,
     holdEventId,
@@ -431,8 +457,15 @@ function toPrMeta(raw) {
  * @param {Record<string, any>} rawFile
  */
 function toDiffEntry(rawFile) {
+  if (
+    !rawFile?.filename ||
+    !rawFile.status ||
+    (rawFile.status === 'renamed' && !rawFile.previous_filename)
+  ) {
+    throw new Error('差分ファイルのパスまたは変更種別が欠落しています');
+  }
   return {
-    status: rawFile.status ?? 'modified',
+    status: rawFile.status,
     path: rawFile.filename,
     previousPath: rawFile.previous_filename ?? null,
   };
@@ -471,7 +504,7 @@ export function fetchUndeployedCumulativeBestEffort(
 
     const rawCommits = Array.isArray(compare?.commits) ? compare.commits : [];
     const undeployedCommits = rawCommits
-      .filter((commit) => typeof commit?.sha === 'string')
+      .filter((commit) => isSha40(commit?.sha))
       .map((commit) => ({
         sha: commit.sha,
         subject: String(commit.commit?.message ?? '').split('\n', 1)[0],
@@ -498,8 +531,13 @@ export function fetchUndeployedCumulativeBestEffort(
     /** @type {Map<number, { number: number, title: string, authorLogin: string }>} */
     const prMap = new Map();
     const prLookupTruncated =
-      Number.isInteger(compare?.total_commits) &&
-      compare.total_commits > undeployedCommits.length;
+      compare?.status !== 'ahead' ||
+      undeployedCommits.length === 0 ||
+      compare.total_commits !== undeployedCommits.length ||
+      rawCommits.length !== undeployedCommits.length ||
+      new Set(undeployedCommits.map((commit) => commit.sha)).size !==
+        undeployedCommits.length;
+    const lookupWarnings = [];
     let failedPrLookupCount = 0;
     for (const commit of undeployedCommits) {
       try {
@@ -509,29 +547,41 @@ export function fetchUndeployedCumulativeBestEffort(
             `repos/{owner}/{repo}/commits/${commit.sha}/pulls?per_page=100&page=${page}`,
           ]),
         );
-        for (const item of pulls) {
-          if (item?.base?.ref !== 'main' || !item.merged_at) continue;
+        const merged = pulls.filter(
+          (item) =>
+            item?.base?.ref === 'main' &&
+            item.merged_at &&
+            Number.isSafeInteger(item.number) &&
+            item.number > 0,
+        );
+        if (!merged.length) {
+          failedPrLookupCount += 1;
+          lookupWarnings.push(
+            `${commit.sha} の PR 照会で main にマージ済みの PR が見つかりません`,
+          );
+        }
+        for (const item of merged) {
           prMap.set(item.number, {
             number: item.number,
             title: item.title ?? '',
             authorLogin: item.user?.login ?? 'unknown',
           });
         }
-      } catch {
+      } catch (error) {
         failedPrLookupCount += 1;
+        lookupWarnings.push(
+          `${commit.sha} の PR 照会に失敗しました（${apiFailure(error)}）`,
+        );
       }
     }
 
-    /** @type {string[]} */
-    const lookupWarnings = [];
-    if (prLookupTruncated) {
+    if (
+      prLookupTruncated &&
+      cumulativeDiffStatus !== 'behind' &&
+      cumulativeDiffStatus !== 'diverged'
+    ) {
       lookupWarnings.push(
-        `Compare API のコミット一覧が ${undeployedCommits.length} 件で打ち切られました`,
-      );
-    }
-    if (failedPrLookupCount > 0) {
-      lookupWarnings.push(
-        `未配信コミットの PR 照会が ${failedPrLookupCount} 件失敗しました`,
+        `Compare API のコミット一覧を確認できません（${undeployedCommits.length} 件取得、合計 ${compare?.total_commits ?? '不明'} 件）`,
       );
     }
     if (lookupWarnings.length > 0) {
@@ -555,7 +605,7 @@ export function fetchUndeployedCumulativeBestEffort(
       cumulativeDiffStatus,
       cumulativeDiffErrorMessage,
     };
-  } catch {
+  } catch (error) {
     return {
       undeployedCumulativeFiles: [],
       undeployedCommits: [],
@@ -563,7 +613,7 @@ export function fetchUndeployedCumulativeBestEffort(
       failedPrLookupCount: 0,
       prLookupTruncated: false,
       cumulativeDiffStatus: /** @type {const} */ ('error'),
-      cumulativeDiffErrorMessage: `前回配信（${lastDeployedSha.slice(0, 7)}）からの差分取得に失敗しました`,
+      cumulativeDiffErrorMessage: `前回配信（${lastDeployedSha.slice(0, 7)}）からの差分取得に失敗しました（${apiFailure(error)}）`,
     };
   }
 }
@@ -657,7 +707,7 @@ export function verifyPrEvidenceReferences({
             );
           } else {
             unverifiedReasons.push(
-              `参照コメント #issuecomment-${ref.commentId} を照会できませんでした`,
+              `参照コメント #issuecomment-${ref.commentId} を照会できませんでした（${apiFailure(error)}）`,
             );
           }
           continue;
@@ -687,7 +737,7 @@ export function verifyPrEvidenceReferences({
         }
         continue;
       }
-      if (!matchesEvidenceComment(comment, { prNumber, headSha })) {
+      if (!verifyEvidenceComment(comment, { prNumber, headSha }).ok) {
         invalidReasons.push(
           '参照コメントの PR・head SHA・公開前必須結果が一致しません',
         );
@@ -734,13 +784,13 @@ export function verifyPrEvidenceReferences({
         continue;
       }
 
-      if (
-        run.status !== 'completed' ||
-        run.conclusion !== 'success' ||
-        !matchesEvidenceRun(run, { prNumber, headSha })
-      ) {
+      if (run.status !== 'completed' || run.conclusion !== 'success') {
         invalidReasons.push(
           `参照 Actions run #${ref.runId} が成功完了していません (${run.status ?? 'unknown'}/${run.conclusion ?? 'none'})`,
+        );
+      } else if (!matchesEvidenceRun(run, apiRepo, headSha)) {
+        invalidReasons.push(
+          `参照 Actions run #${ref.runId} の対象が一致しません (EVIDENCE_RUN_TARGET_MISMATCH)`,
         );
       }
     }
@@ -844,8 +894,11 @@ export function auditPrDecision(
       return { ok: false, reason: 'DECISION_BEFORE_HOLD_RELEASE' };
     }
     return audit;
-  } catch {
-    return { ok: false, reason: 'AUDIT_UNAVAILABLE' };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `AUDIT_UNAVAILABLE: PR #${pr.number} ${apiFailure(error)}`,
+    };
   }
 }
 
@@ -869,7 +922,10 @@ export function checkCurrentHead(headSha, repo, ghFn = gh) {
       )
       .sort((a, b) => Number(b.id) - Number(a.id))[0];
     return latest?.status === 'completed' && latest.conclusion === 'success';
-  } catch {
+  } catch (error) {
+    console.warn(
+      `必須 CI の取得失敗（${repo}@${headSha}、${apiFailure(error)}）`,
+    );
     return false;
   }
 }
@@ -902,21 +958,9 @@ function processPullRequest(
       `repos/{owner}/{repo}/issues/${prNumber}/comments?per_page=100&page=${page}`,
     ]),
   );
-  const prCommits = collectPages((page) =>
-    gh([
-      'api',
-      `repos/{owner}/{repo}/pulls/${prNumber}/commits?per_page=100&page=${page}`,
-    ]),
-  );
-  const prCommitShas = prCommits
-    .map((commit) => commit?.sha)
-    .filter((sha) => typeof sha === 'string');
-
-  const evaluation = evaluateVerificationRecords({
-    pr,
-    comments,
-    prCommitShas,
-  });
+  const resolvedRepo = repoReleaseState.repoFullName;
+  pr.repoFullName = resolvedRepo;
+  const evaluation = evaluateVerificationRecords({ pr, comments });
 
   /** @type {{ status: string, path: string, previousPath: string | null }[]} */
   let prFiles = [];
@@ -941,9 +985,9 @@ function processPullRequest(
       diffStatus = 'truncated';
       diffErrorMessage = `PR 差分が ${rawFiles.length} 件で打ち切られました（changed_files=${rawPr.changed_files ?? '不明'}）`;
     }
-  } catch {
+  } catch (error) {
     diffStatus = 'error';
-    diffErrorMessage = 'PR の変更差分を取得できませんでした';
+    diffErrorMessage = `PR #${prNumber} の変更差分を取得できませんでした（${apiFailure(error)}）`;
   }
 
   /** @type {{ status: string, path: string, previousPath: string | null }[]} */
@@ -968,36 +1012,29 @@ function processPullRequest(
         diffStatus = 'truncated';
         diffErrorMessage = `前回記録（${evaluation.lastRecordedHeadSha}）からの Compare API 差分が ${COMPARE_FILES_LIMIT} 件上限に達しました`;
       }
-    } catch {
+    } catch (error) {
       diffStatus = 'error';
-      diffErrorMessage = `前回記録（${evaluation.lastRecordedHeadSha}）からの差分取得に失敗しました`;
+      diffErrorMessage = `前回記録（${evaluation.lastRecordedHeadSha}）からの差分取得に失敗しました（${apiFailure(error)}）`;
     }
   }
 
-  const cumulative = repoReleaseState.lastDeployedSha
-    ? fetchUndeployedCumulativeBestEffort(
-        repoReleaseState.lastDeployedSha,
-        pr.baseSha,
-      )
-    : repoReleaseState.deployFetchError
-      ? {
-          undeployedCumulativeFiles: [],
-          undeployedCommits: [],
-          undeployedPullRequests: [],
-          failedPrLookupCount: 0,
-          prLookupTruncated: false,
-          cumulativeDiffStatus: /** @type {const} */ ('error'),
-          cumulativeDiffErrorMessage: `本番配信履歴の取得失敗により未配信累積差分を確認できません（${repoReleaseState.deployFetchError}）`,
-        }
-      : {
-          undeployedCumulativeFiles: [],
-          undeployedCommits: [],
-          undeployedPullRequests: [],
-          failedPrLookupCount: 0,
-          prLookupTruncated: false,
-          cumulativeDiffStatus: /** @type {const} */ ('not-applicable'),
-          cumulativeDiffErrorMessage: null,
-        };
+  const { cumulativeByBase, lastDeployedSha, deployFetchError } =
+    repoReleaseState;
+  if (!cumulativeByBase.has(pr.baseSha)) {
+    cumulativeByBase.set(
+      pr.baseSha,
+      lastDeployedSha
+        ? fetchUndeployedCumulativeBestEffort(lastDeployedSha, pr.baseSha)
+        : {
+            undeployedCumulativeFiles: [],
+            undeployedCommits: [],
+            undeployedPullRequests: [],
+            cumulativeDiffStatus: deployFetchError ? 'error' : 'not-applicable',
+            cumulativeDiffErrorMessage: deployFetchError,
+          },
+    );
+  }
+  const cumulative = cumulativeByBase.get(pr.baseSha);
 
   const impact = analyzeImpact({
     prFiles,
@@ -1028,10 +1065,27 @@ function processPullRequest(
     cumulativeDiffErrorMessage: cumulative.cumulativeDiffErrorMessage,
   };
 
-  const resolvedRepo = repoReleaseState.repoFullName;
-  const parsedPrMemo = isDependabotPr(pr)
-    ? null
-    : parseCanonicalPrMemo(pr.body ?? '', resolvedRepo ?? '');
+  const dependabot = isDependabotPr(pr);
+  if (dependabot && resolvedRepo) {
+    try {
+      const context = fetchLiveDependabotPrContext(resolvedRepo, prNumber);
+      if (
+        context.pr.baseSha !== pr.baseSha ||
+        context.pr.headSha !== pr.headSha
+      ) {
+        console.warn(
+          `PR #${prNumber} の依存更新の照合中に base または head が変わりました`,
+        );
+        return;
+      }
+      releaseContext.dependabotPolicy = evaluateDependabotPolicy(context);
+    } catch (error) {
+      console.warn(
+        `PR #${prNumber} の依存更新の取得失敗（${apiFailure(error)}）`,
+      );
+    }
+  }
+  const parsedPrMemo = dependabot ? null : evaluation.parsedMemo;
   const evidenceRefs = parsedPrMemo?.ok ? parsedPrMemo.memo.evidenceRefs : [];
   if (parsedPrMemo?.ok && resolvedRepo && repoReleaseState.holdReleasedAt) {
     pr.audit = auditPrDecision(pr, parsedPrMemo.memo, repoReleaseState);
@@ -1207,9 +1261,62 @@ function parseArgs(args) {
   return { prNumber, allOpen, baseBranch, dryRun };
 }
 
+function skippedScheduledDeploy() {
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_run') return false;
+  let run;
+  try {
+    run = JSON.parse(
+      readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'),
+    ).workflow_run;
+    if (
+      run?.path !== '.github/workflows/deploy-production.yml' ||
+      run.event !== 'schedule' ||
+      run.conclusion !== 'success' ||
+      !Number.isSafeInteger(run.id) ||
+      !Number.isSafeInteger(run.run_attempt)
+    )
+      return false;
+    const jobs = fetchCompleteActionsList(
+      (page) => {
+        const result = gh([
+          'api',
+          `repos/{owner}/{repo}/actions/runs/${run.id}/jobs?per_page=100&page=${page}`,
+        ]);
+        if (!Number.isSafeInteger(result?.total_count))
+          throw new Error('jobs の total_count がありません');
+        return result;
+      },
+      'jobs',
+      '定期配信ジョブ',
+    );
+    const deploy = jobs.filter((job) => job.name === 'deploy');
+    if (
+      deploy.length !== 1 ||
+      deploy[0].run_id !== run.id ||
+      deploy[0].run_attempt !== run.run_attempt ||
+      deploy[0].status !== 'completed'
+    ) {
+      throw new Error('対象の deploy ジョブの完了を確認できません');
+    }
+    return deploy[0].conclusion === 'skipped';
+  } catch (error) {
+    console.warn(
+      `定期配信 run #${run?.id ?? '不明'} のジョブ照合失敗。全件再確認します（${apiFailure(error)}）`,
+      formatError(error),
+    );
+    return false;
+  }
+}
+
 /** @param {string[]} args */
 function main(args) {
   const { prNumber, allOpen, baseBranch, dryRun } = parseArgs(args);
+  if (allOpen && skippedScheduledDeploy()) {
+    console.log(
+      '定期配信の deploy ジョブはスキップされたため全件再確認を省きます',
+    );
+    return;
+  }
   const metadata = loadChapterMetadata();
   const repoReleaseState = loadRepoReleaseStateBestEffort();
   const botLogin =

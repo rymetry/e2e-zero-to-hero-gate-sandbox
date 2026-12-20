@@ -474,83 +474,94 @@ describe('ensureAutoMergeDisabled', () => {
 });
 
 describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause races', () => {
-  it('disables existing autoMerge reservation via lightweight metadata without calling full context fetch when paused', () => {
-    const calls: string[] = [];
-    const sent: Array<{ method: string; path: string }> = [];
-    const summary: string[] = [];
-    let fullContextCalled = false;
+  it.each([false, true])(
+    'cancels an existing reservation and reports an unavailable pause check (lookup failed: %s)',
+    (failed) => {
+      const calls: string[] = [];
+      const sent: Array<{ method: string; path: string }> = [];
+      const summary: string[] = [];
+      let fullContextCalled = false;
 
-    const result = runDependabotAutoMerge({
-      argv: [],
-      env: {
-        GH_REPO: REPO,
-        PR_NUMBER: '101',
-        DEPENDABOT_AUTO_MERGE_PAUSED: 'true',
-      },
-      fetchLiveDependabotPrContext: () => {
-        fullContextCalled = true;
-        throw new Error('commits/files/diff fetch failed with HTTP 500');
-      },
-      ghJson: (args) => {
-        const joined = args.join(' ');
-        if (joined.includes('ReadDependabotPrLightweightMeta')) {
-          calls.push('lightweight-meta');
-          return {
-            data: {
-              repository: {
-                pullRequest: {
-                  id: PR_NODE_ID,
-                  number: 101,
-                  state: 'OPEN',
-                  merged: false,
-                  headRefOid: HEAD_SHA,
-                  author: { __typename: 'Bot', login: 'dependabot' },
-                  autoMergeRequest: {
-                    enabledAt: '2026-12-19T01:00:00Z',
-                    mergeMethod: 'SQUASH',
+      const check = () =>
+        runDependabotAutoMerge({
+          argv: [],
+          env: {
+            GH_REPO: REPO,
+            PR_NUMBER: '101',
+            DEPENDABOT_AUTO_MERGE_PAUSED: failed ? '' : 'true',
+          },
+          fetchLiveDependabotPrContext: () => {
+            fullContextCalled = true;
+            throw new Error('commits/files/diff fetch failed with HTTP 500');
+          },
+          ghJson: (args) => {
+            const joined = args.join(' ');
+            if (joined.includes('/workflows/'))
+              throw makeHttpError(502, 'Bad Gateway');
+            if (joined.includes('ReadDependabotPrLightweightMeta')) {
+              calls.push('lightweight-meta');
+              return {
+                data: {
+                  repository: {
+                    pullRequest: {
+                      id: PR_NODE_ID,
+                      number: 101,
+                      state: 'OPEN',
+                      merged: false,
+                      headRefOid: HEAD_SHA,
+                      author: { __typename: 'Bot', login: 'dependabot' },
+                      autoMergeRequest: {
+                        enabledAt: '2026-12-19T01:00:00Z',
+                        mergeMethod: 'SQUASH',
+                      },
+                    },
                   },
                 },
-              },
-            },
-          };
-        }
-        if (joined.includes('disablePullRequestAutoMerge')) {
-          calls.push('disable');
-          return {
-            data: {
-              disablePullRequestAutoMerge: {
-                pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
-              },
-            },
-          };
-        }
-        if (joined.includes('ReadDependabotAutoMergeState')) {
-          calls.push('read-back');
-          return {
-            data: {
-              repository: {
-                pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
-              },
-            },
-          };
-        }
-        throw new Error(`Unexpected ghJson: ${joined}`);
-      },
-      ghSend: (method, path) => {
-        sent.push({ method, path });
-        return {};
-      },
-      appendStepSummary: (lines) => summary.push(...lines),
-      log: () => {},
-    });
+              };
+            }
+            if (joined.includes('disablePullRequestAutoMerge')) {
+              calls.push('disable');
+              return {
+                data: {
+                  disablePullRequestAutoMerge: {
+                    pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+                  },
+                },
+              };
+            }
+            if (joined.includes('ReadDependabotAutoMergeState')) {
+              calls.push('read-back');
+              return {
+                data: {
+                  repository: {
+                    pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+                  },
+                },
+              };
+            }
+            throw new Error(`Unexpected ghJson: ${joined}`);
+          },
+          ghSend: (method, path) => {
+            sent.push({ method, path });
+            return {};
+          },
+          appendStepSummary: (lines) => summary.push(...lines),
+          log: () => {},
+        });
 
-    expect(fullContextCalled).toBe(false);
-    expect(result.action).toBe('skipped');
-    expect(result.disabledStaleAutoMerge).toBe(true);
-    expect(calls).toEqual(['lightweight-meta', 'disable', 'read-back']);
-    expect(sent).toEqual([]);
-    expect(summary.join('\n')).toContain('autoMergeRequest === null');
-  });
+      if (failed) {
+        expect(check).toThrow(/PAUSE_STATUS_UNKNOWN.*502/);
+      } else {
+        const result = check();
+        expect(result.action).toBe('skipped');
+        expect(result.disabledStaleAutoMerge).toBe(true);
+      }
+      expect(fullContextCalled).toBe(false);
+      expect(calls).toEqual(['lightweight-meta', 'disable', 'read-back']);
+      expect(sent).toEqual([]);
+      expect(summary.join('\n')).toContain('autoMergeRequest === null');
+    },
+  );
 
   it('never disables autoMerge on a human or non-Bot PR during paused fast-path or ineligible evaluation', () => {
     const calls: string[] = [];

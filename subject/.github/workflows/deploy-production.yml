@@ -28,6 +28,7 @@ jobs:
       pr_number: ${{ steps.gate.outputs.pr_number }}
       candidate_kind: ${{ steps.gate.outputs.candidate_kind }}
       hold_event_id: ${{ steps.gate.outputs.hold_event_id }}
+      comments_sha256: ${{ steps.gate.outputs.comments_sha256 }}
       pr_body_sha256: ${{ steps.gate.outputs.pr_body_sha256 }}
       pre_release_decision: ${{ steps.gate.outputs.pre_release_decision }}
       manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
@@ -183,6 +184,7 @@ jobs:
           PR_NUMBER: ${{ needs.verify-and-build.outputs.pr_number }}
           CANDIDATE_KIND: ${{ needs.verify-and-build.outputs.candidate_kind }}
           EXPECTED_HOLD_EVENT_ID: ${{ needs.verify-and-build.outputs.hold_event_id }}
+          EXPECTED_COMMENTS_SHA256: ${{ needs.verify-and-build.outputs.comments_sha256 }}
           EXPECTED_PR_BODY_SHA256: ${{ needs.verify-and-build.outputs.pr_body_sha256 }}
           EXPECTED_MANIFEST_SHA256: ${{ needs.verify-and-build.outputs.manifest_sha256 }}
           PRE_RELEASE_DECISION: ${{ needs.verify-and-build.outputs.pre_release_decision }}
@@ -215,6 +217,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       issues: read
       deployments: read
