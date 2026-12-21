@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   fetchProductionReleaseDeployments,
-  fetchTrackingIssues,
+  fetchTrackingHistory,
 } from '../post-deploy-remind.mjs';
 import {
   classifyPostDeployObservation,
@@ -137,6 +137,10 @@ describe('formatReminderMarker & parseReminderMarker', () => {
       deployEventId: 'deploy-run-100',
       sha: SHA_A,
     });
+    expect(parseReminderMarker(`識別子 <id> を確認。\n\n${marker}`)).toEqual({
+      deployEventId: 'deploy-run-100',
+      sha: SHA_A,
+    });
     for (const malformed of [
       null,
       undefined,
@@ -162,8 +166,17 @@ describe('formatReminderMarker & parseReminderMarker', () => {
   });
 });
 
+type MarkerExample = [string, (text: string) => string];
+const htmlContainers: MarkerExample[] = [
+  'div',
+  'section',
+  'article',
+  'figure',
+].map((tag) => [tag, (text: string) => `<${tag}>\n\n${text}\n\n</${tag}>`]);
+
 describe('reminder markers in examples', () => {
-  it.each([
+  it.each<MarkerExample>([
+    ...htmlContainers,
     ['preformatted HTML', (text: string) => `<pre>\n${text}\n</pre>`],
     [
       'HTML blockquote',
@@ -1113,7 +1126,7 @@ describe('planPostDeployReminders & renderReminderComment', () => {
     expect(afterActions).toEqual([]);
   });
 
-  it('never replays historical deployments when a completed tracking issue is closed (Bug B)', () => {
+  it('never replays historical deployments when a completed tracking issue is closed', () => {
     const targets = collectActualDeploymentTargets({
       githubDeployments: [
         {
@@ -1342,6 +1355,11 @@ describe('planPostDeployReminders & renderReminderComment', () => {
     ]).toEqual([`deploy-run-50:${SHA_C}`]);
   });
 
+  const trackingInput = {
+    allowedAuthors: [POST_DEPLOY_BOT_LOGIN],
+    targets: [{ deployEventId: 'deploy-run-1', targetSha: SHA_A }],
+  };
+
   it.each([
     ['no label', `${TRACKING_ISSUE_MARKER}\r\noperator note`],
     ['leading blank', `\r\n${renderTrackingIssueBody()}`],
@@ -1360,7 +1378,16 @@ describe('planPostDeployReminders & renderReminderComment', () => {
         state: 'open',
       };
       const unrelated = { ...unlabelled, number: 78, body: 'unrelated' };
-      const result = fetchTrackingIssues([POST_DEPLOY_BOT_LOGIN], (args) => {
+      const history = fetchTrackingHistory(trackingInput, (args) => {
+        if (args[1].includes('/issues/79/comments?'))
+          return args[1].endsWith('page=1')
+            ? [
+                {
+                  user: unlabelled.user,
+                  body: `operator note\n${formatReminderMarker('deploy-run-1', SHA_A)} \t\r\n`,
+                },
+              ]
+            : [];
         const query = new URL(args[1], 'https://api.github.com').searchParams;
         const page = query.get('page');
         expect(query.get('state')).toBe('all');
@@ -1370,7 +1397,9 @@ describe('planPostDeployReminders & renderReminderComment', () => {
             ? [unlabelled]
             : [];
       });
+      const result = history.openTrackingIssues;
       expect(result).toEqual([unlabelled]);
+      expect(history.unnotifiedTargets).toEqual([]);
       const targets = collectActualDeploymentTargets({
         githubDeployments: [
           {
@@ -1389,12 +1418,7 @@ describe('planPostDeployReminders & renderReminderComment', () => {
         planPostDeployReminders({
           targets,
           trackingIssueCandidates: result,
-          allTrackingIssueComments: [
-            {
-              user: { login: POST_DEPLOY_BOT_LOGIN },
-              body: `operator note\n${formatReminderMarker('deploy-run-1', SHA_A)}`,
-            },
-          ],
+          allTrackingIssueComments: history.allTrackingIssueComments,
         }),
       ).toEqual([]);
       expect(
@@ -1405,6 +1429,85 @@ describe('planPostDeployReminders & renderReminderComment', () => {
       ).toMatchObject([{ kind: 'comment-tracking-issue', issueNumber: 79 }]);
     },
   );
+
+  it.each([
+    ['renamed', '記録', `追記\n${renderTrackingIssueBody()}`],
+    [
+      'edited heading',
+      TRACKING_ISSUE_TITLE,
+      `追記\n${TRACKING_ISSUE_MARKER}\n# 記録`,
+    ],
+    [
+      'collapsed',
+      TRACKING_ISSUE_TITLE,
+      `<details>\n${renderTrackingIssueBody()}\n</details>`,
+    ],
+    ['empty', '記録', null],
+  ])(
+    'stops before replaying reminders after a tracking issue edit: %s',
+    (_, title, body) => {
+      const user = { login: POST_DEPLOY_BOT_LOGIN };
+      const issue = {
+        number: 10,
+        title,
+        body,
+        user,
+        comments: 2,
+        state: 'closed',
+      };
+      const marker = formatReminderMarker('deploy-run-1', SHA_A);
+      const fetch = (args: string[]) => {
+        const path = args[1];
+        if (path.includes('/issues/10/comments?')) {
+          if (path.endsWith('page=1')) return [{ user, body: '記録' }];
+          if (path.endsWith('page=2')) return [{ user, body: marker }];
+          return [];
+        }
+        return path.endsWith('page=1') ? [issue] : [];
+      };
+      expect(() => fetchTrackingHistory(trackingInput, fetch)).toThrow(
+        '追跡 Issue #10 の識別行を確認してください',
+      );
+      expect(() => fetchTrackingHistory(trackingInput, fetch)).toThrow(
+        TRACKING_ISSUE_MARKER,
+      );
+    },
+  );
+
+  it('ignores quoted reminders and foreign authors when checking an apparent first run', () => {
+    const user = { login: POST_DEPLOY_BOT_LOGIN };
+    const foreign = { login: 'stranger' };
+    const issue = { number: 10, title: '記録', body: '', user, comments: 2 };
+    const calls: string[] = [];
+    const marker = formatReminderMarker('deploy-run-1', SHA_A);
+    const result = fetchTrackingHistory(trackingInput, ([, path]) => {
+      if (path.includes('/comments?')) {
+        calls.push(path);
+        return path.endsWith('page=1')
+          ? [
+              { user, body: `> ${marker}` },
+              { user: foreign, body: marker },
+            ]
+          : [];
+      }
+      return path.endsWith('page=1')
+        ? [
+            issue,
+            { ...issue, number: 11, user: foreign },
+            { ...issue, number: 12, pull_request: {} },
+            { ...issue, number: 13, comments: 0 },
+          ]
+        : [];
+    });
+    expect(result.openTrackingIssues).toEqual([]);
+    expect(result.unnotifiedTargets).toEqual(trackingInput.targets);
+    expect(calls).toEqual(
+      [1, 2].map(
+        (page) =>
+          `repos/{owner}/{repo}/issues/10/comments?per_page=100&page=${page}`,
+      ),
+    );
+  });
 
   it('requires the original title or generated heading when the marker is the first line', () => {
     const issue = {
@@ -1456,7 +1559,8 @@ ${TRACKING_ISSUE_MARKER}
     );
   });
 
-  it.each([
+  it.each<MarkerExample>([
+    ...htmlContainers,
     ['preformatted HTML', (text: string) => `<pre>\n${text}\n</pre>`],
     [
       'HTML blockquote',

@@ -32,4 +32,6 @@ jobs:
       - run: bash .github/scripts/sync-skills.sh --check
       - run: pnpm check
       - run: pnpm test
+      - name: 公開保留の判定と入力検証の変異テスト
+        run: pnpm exec mutator --include scripts/lib/release-hold.mjs
       - run: pnpm build

@@ -670,6 +670,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
   it.each([
     ['initial', 1],
     ['pre-enable', 2],
+    ['post-approval', 3],
     ['post-enable', 3],
     ['pre-merge', 3],
   ] as const)(
@@ -677,6 +678,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
     (phase, failure) => {
       let checks = 0;
       const events: string[] = [];
+      const summary: string[] = [];
       const reservation = { enabled_by: { login: 'github-actions[bot]' } };
       expect(() =>
         runDependabotAutoMerge({
@@ -684,7 +686,10 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           env: { GH_REPO: REPO, PR_NUMBER: '101' },
           fetchLiveDependabotPrContext: () =>
             makeDependabotNpmContext({
-              autoMerge: phase === 'pre-enable' ? reservation : null,
+              autoMerge:
+                phase === 'pre-enable' || phase === 'post-approval'
+                  ? reservation
+                  : null,
             }),
           ghJson: (args) => {
             const path = args[1];
@@ -756,7 +761,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           },
           log: () => {},
           warn: (...args) => events.push(args.join(' ')),
-          appendStepSummary: () => {},
+          appendStepSummary: (lines) => summary.push(...lines),
         }),
       ).toThrow(/503/);
       expect(events).toEqual([
@@ -766,6 +771,15 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
       expect(events[0]).toContain('502');
       expect(events[0]).toContain('PR #101');
       expect(events[0]).toContain(phase);
+      const report = summary.join('\n');
+      expect(report).toContain('PR #101');
+      expect(report).toContain(phase);
+      expect(report).toContain('PAUSE_STATUS_UNKNOWN');
+      expect(report).toContain('HTTP 502');
+      expect(report).toContain(
+        '自動マージ予約の解除を確認できませんでした（HTTP 503）',
+      );
+      expect(report).not.toContain('解除済み');
     },
   );
 

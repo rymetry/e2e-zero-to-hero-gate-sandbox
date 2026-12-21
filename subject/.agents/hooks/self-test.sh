@@ -256,6 +256,26 @@ expect 'pr-reminder emits guidance via env wrapper with options' "0 $reminder_ex
   "$(out="$(run_pr_reminder_codex 'env -i -u OLD -C /tmp --ignore-environment --unset BAR --chdir /work FOO=1 gh pr create --fill')"; echo "$? $out")"
 expect 'pr-reminder emits guidance via command wrapper' "0 $reminder_expected" \
   "$(out="$(run_pr_reminder_claude 'command gh pr create --fill')"; echo "$? $out")"
+for wrapper in 'time' 'time -p' 'timeout 30' 'timeout .5s' 'timeout 1.' 'timeout -k 5s 10m' 'nohup' 'sudo -u user' \
+  'xargs' 'xargs -n 1' 'env FOO=1 /usr/bin/timeout 30 nohup'; do
+  expect "pr-reminder sees creation after $wrapper" "0 $reminder_expected" \
+    "$(out="$(run_pr_reminder_codex "$wrapper gh pr create --fill")"; echo "$? $out")"
+  expect "pr-reminder skips help after $wrapper" '0 ' \
+    "$(out="$(run_pr_reminder_claude "$wrapper gh pr create --help")"; echo "$? $out")"
+  expect "pr-reminder ignores echo after $wrapper" '0 ' \
+    "$(out="$(run_pr_reminder_codex "$wrapper echo gh pr create")"; echo "$? $out")"
+done
+for command in "bash -c 'gh pr create --fill'" "/bin/sh -lc 'cd repo && gh pr new'" \
+  'while gh pr create; do break; done' '{ gh pr create --fill; }' "xargs -I{} sh -c 'gh pr create -t {}'"; do
+  expect "pr-reminder sees creation in $command" "0 $reminder_expected" \
+    "$(out="$(run_pr_reminder_codex "$command")"; echo "$? $out")"
+done
+for command in "bash -c 'gh pr create --help'" "sh -lc 'echo gh pr create'" "bash -c echo 'gh pr create'" \
+  "echo bash -c 'gh pr create'" 'while gh pr create -h; do break; done' '{ gh pr create --help; }' \
+  'timeout gh pr create' 'sudo -u gh pr create' 'xargs -I gh pr create' 'xargs --help gh pr create'; do
+  expect "pr-reminder ignores $command" '0 ' \
+    "$(out="$(run_pr_reminder_claude "$command")"; echo "$? $out")"
+done
 expect 'pr-reminder recognizes the gh pr new alias' "0 $reminder_expected" \
   "$(out="$(run_pr_reminder_claude 'gh pr new --fill')"; echo "$? $out")"
 expect 'pr-reminder recognizes a command substitution in a quoted assignment' "0 $reminder_expected" \

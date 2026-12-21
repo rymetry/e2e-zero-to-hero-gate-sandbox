@@ -1,6 +1,7 @@
 // 本番配信ゲート（案 C 改）の純粋ロジック。
 // 外部 I/O（gh / git / fs / process / fetch）を持たず、入口スクリプトから受け取ったデータだけで決定論的に判定する。
 
+import { evaluateDeployHoldGate } from './release-hold.mjs';
 import {
   compareStrictIso,
   DEPLOY_RECORD_ENVIRONMENT,
@@ -13,6 +14,7 @@ import {
   isSha40,
   isTrustedOwner,
   matchesEvidenceRun,
+  mayContainReleaseDecision,
   parseCanonicalPrMemo,
   parseDeploymentPayload,
   parseStrictIsoMs,
@@ -56,136 +58,6 @@ export const DEPLOY_WORKFLOW_PATHS = Object.freeze([
 ]);
 
 export const DEPLOY_MUTATING_JOB_NAMES = Object.freeze(['deploy', 'rollback']);
-
-export const HOLD_ISSUE_QUERY = `
-query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    nameWithOwner
-    issue(number: $number) {
-      number
-      state
-      stateReason
-      author { login }
-      timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
-        totalCount
-        nodes {
-          ... on ClosedEvent {
-            id
-            createdAt
-            actor { login }
-            closer { __typename }
-          }
-        }
-      }
-    }
-  }
-}
-`;
-
-/**
- * @typedef {{
- *   repo?: string | null,
- *   isPullRequest?: boolean,
- *   number?: number | null,
- *   state?: string | null,
- *   stateReason?: string | null,
- *   author?: { login?: string | null } | null,
- *   timelineItems?: {
- *     totalCount?: number | null,
- *     nodes?: ReadonlyArray<{
- *       id?: string | null,
- *       createdAt?: string | null,
- *       actor?: { login?: string | null } | null,
- *       closer?: { __typename?: string | null } | null,
- *     } | null> | null,
- *   } | null,
- * }} GraphqlHoldIssue
- */
-
-/**
- * @param {any} response
- * @returns {GraphqlHoldIssue | null}
- */
-export function parseHoldIssueGraphqlResponse(response) {
-  if (response?.errors !== undefined) {
-    if (!Array.isArray(response.errors)) {
-      throw new Error('公開保留管理 Issue の GraphQL errors が不正です');
-    }
-    if (response.errors.length > 0) {
-      throw new Error(
-        response.errors.map((err) => err?.message ?? String(err)).join('; '),
-      );
-    }
-  }
-  const repository = response?.data?.repository;
-  if (!repository?.issue) return null;
-  const nodes = repository.issue.timelineItems?.nodes;
-  if (Array.isArray(nodes) && nodes.length > 1) {
-    throw new Error(
-      '公開保留管理 Issue の最新 ClosedEvent が 1 件に絞られていません',
-    );
-  }
-  return {
-    ...repository.issue,
-    repo:
-      typeof repository.nameWithOwner === 'string'
-        ? repository.nameWithOwner
-        : '',
-  };
-}
-
-/**
- * GraphQL の最新 ClosedEvent と取得件数から公開可能な期間または保留期間を特定する。
- * @param {GraphqlHoldIssue | null | undefined} issue
- * @param {Parameters<typeof evaluateHoldIssue>[1]} options
- */
-export function evaluateGraphqlHoldIssue(issue, options) {
-  const { nodes, totalCount } = issue?.timelineItems ?? {};
-  const latest = Array.isArray(nodes) ? nodes.at(-1) : null;
-  const state = evaluateHoldIssue(
-    issue
-      ? {
-          isPullRequest: issue.isPullRequest === true,
-          repo: issue.repo,
-          number: issue.number,
-          author: issue.author?.login,
-          state: issue.state,
-          stateReason: issue.stateReason,
-          latestClosedEvent: latest
-            ? { ...latest, actor: latest.actor?.login }
-            : null,
-        }
-      : null,
-    options,
-  );
-  if (state.kind !== 'OPEN' && state.kind !== 'RELEASED') return state;
-
-  if (
-    typeof totalCount !== 'number' ||
-    !Number.isSafeInteger(totalCount) ||
-    totalCount < 0 ||
-    !Array.isArray(nodes) ||
-    nodes.length > totalCount ||
-    (totalCount > 0 && nodes.length === 0) ||
-    (state.kind === 'OPEN' &&
-      totalCount > 0 &&
-      (typeof latest?.id !== 'string' ||
-        !/^\S+$/.test(latest.id) ||
-        parseStrictIsoMs(latest.createdAt) === null))
-  ) {
-    return evaluateHoldIssue({ fetchError: true }, options);
-  }
-  if (state.kind === 'RELEASED') return state;
-  // クローズの理由にかかわらず再オープンは別の保留期間。
-  return {
-    ...state,
-    holdEventId:
-      totalCount === 0
-        ? `open:${options.expectedIssueNumber}:initial`
-        : `open:${options.expectedIssueNumber}:after:${latest?.id}`,
-    lastClosedAt: latest?.createdAt ?? null,
-  };
-}
 
 const STATUS_DESCRIPTION_MAX_LENGTH = 140;
 
@@ -398,10 +270,11 @@ export function selectPendingBaseline(records) {
     }
     ids.add(databaseId);
     if (
-      latestState === 'FAILURE' &&
-      /^v1 reconciled=baseline-not-registered run=[1-9]\d*$/.test(
-        latestDescription ?? '',
-      )
+      recoveryReceipt(record)?.kind === 'missing-run' ||
+      (latestState === 'FAILURE' &&
+        /^v1 reconciled=baseline-not-registered run=[1-9]\d*$/.test(
+          latestDescription ?? '',
+        ))
     )
       continue;
     if (latestState !== null || pending !== null) {
@@ -412,6 +285,271 @@ export function selectPendingBaseline(records) {
     pending = record;
   }
   return pending;
+}
+
+/**
+ * @typedef {Parameters<typeof selectPendingBaseline>[0][number]} RecoveryRecord
+ */
+/**
+ * @param {{databaseId:number,latestState:string|null,latestDescription?:string|null}} record
+ */
+export function recoveryReceipt(record) {
+  const match =
+    /^v1 recovery=(exclude-failed|missing-run|duplicate) target=([1-9]\d*) run=([1-9]\d*) reason=\S.*$/u.exec(
+      record.latestDescription ?? '',
+    );
+  return record.latestState === 'FAILURE' &&
+    match &&
+    match[2] === String(record.databaseId) &&
+    Number.isSafeInteger(Number(match[3])) &&
+    record.latestDescription?.length <= STATUS_DESCRIPTION_MAX_LENGTH
+    ? { kind: match[1], run: match[3] }
+    : null;
+}
+
+/**
+ * GraphQL の最新状態と REST の履歴を突き合わせる。成功の取り消しや、後から加えた inactive だけでの除外は認めない。
+ * @param {RecoveryRecord} record
+ * @param {any[]} statuses
+ * @param {string} kind
+ * @param {string} repo
+ */
+export function assertRecoveryStatuses(record, statuses, kind, repo) {
+  const receipt = recoveryReceipt(record);
+  const latest = statuses?.[0];
+  const prior = receipt ? statuses.slice(1) : statuses;
+  const invalid = 'RECOVERY_STATUS: 最新状態と復旧対象の履歴を確認できません';
+  if (
+    (record.latestState === null
+      ? statuses.length !== 0
+      : latest?.state !== record.latestState.toLowerCase() ||
+        (latest.description ?? null) !== record.latestDescription) ||
+    (receipt &&
+      (latest.creator?.login !== 'github-actions[bot]' ||
+        latest.log_url !==
+          `https://github.com/${repo}/actions/runs/${receipt.run}`))
+  ) {
+    throw new Error(invalid);
+  }
+  if (kind === 'exclude-failed') {
+    const terminal = prior[0]?.state === 'inactive' ? prior.slice(1) : prior;
+    if (
+      !terminal.length ||
+      terminal.some(
+        (s) =>
+          !['failure', 'error'].includes(s?.state) ||
+          s?.description?.startsWith('v1 recovery='),
+      )
+    )
+      throw new Error(invalid);
+    return;
+  }
+  if (record.payload?.deployMode === 'baseline') {
+    if (kind !== 'missing-run' || prior.length !== 0) throw new Error(invalid);
+    return;
+  }
+  const phases = prior
+    .map((s) =>
+      s?.state === 'queued' && s.description === `v1 phase=${PHASE_PRE_FENCE}`
+        ? 'Q'
+        : s?.state === 'in_progress' &&
+            s.description === `v1 phase=${PHASE_CF_DISPATCH_STARTED}`
+          ? 'D'
+          : '?',
+    )
+    .join('');
+  if (!/^D?Q?$/.test(phases)) throw new Error(invalid);
+}
+
+/**
+ * 承認対象は常に 1 件。重複の場合も、残す記録の実行元・対象版を確かめる。
+ * @param {readonly RecoveryRecord[]} records
+ * @param {number|null} id
+ * @param {string} kind
+ */
+export function planDeploymentRecovery(records, id, kind) {
+  const target = records.find((d) => d.databaseId === id);
+  if (
+    id === null ||
+    !target ||
+    target.environment !== DEPLOY_RECORD_ENVIRONMENT ||
+    !['exclude-failed', 'missing-run', 'duplicate'].includes(kind) ||
+    records.filter((d) => d.databaseId === id).length !== 1
+  ) {
+    throw new Error(
+      'RECOVERY_TARGET: recovery_kind と対象の GitHub Deployment ID を確認してください',
+    );
+  }
+  const receipt = recoveryReceipt(target);
+  if (receipt?.kind === kind) {
+    assertDeploymentRecords(records);
+    return null;
+  }
+  const others = records.filter((d) => d !== target);
+  assertDeploymentRecords(others);
+  const live = deriveLiveDeploymentState(others);
+  const payload = target.payload;
+  const conflict =
+    'RECOVERY_CONFLICT: 実行元、対象版、稼働履歴または重複記録を一意に照合できません';
+  if (receipt || !live.ok) throw new Error(conflict);
+  const baseline =
+    live.lastDeployed?.deployMode === 'baseline'
+      ? others.find((d) => d.databaseId === live.lastDeployed.databaseId)
+          ?.payload
+      : null;
+  if (kind === 'exclude-failed') {
+    if (
+      !['FAILURE', 'ERROR', 'INACTIVE'].includes(target.latestState) ||
+      !live.lastDeployed ||
+      live.unresolved.length ||
+      (payload?.schema === DEPLOY_RECORD_SCHEMA &&
+        payload.targetSha === target.sha &&
+        isSha40(target.sha))
+    )
+      throw new Error(conflict);
+    return {
+      target,
+      live: live.lastDeployed,
+      baseline,
+      peer: null,
+      successes: live.succeeded,
+    };
+  }
+  assertDeploymentRecords([target]);
+  if (
+    !payload ||
+    !Number.isSafeInteger(payload.sourceRunId) ||
+    payload.sourceRunId < 1 ||
+    ![null, 'QUEUED', 'IN_PROGRESS'].includes(target.latestState)
+  )
+    throw new Error(conflict);
+  if (payload.deployMode === 'baseline') {
+    if (kind !== 'missing-run' || selectPendingBaseline(records) !== target)
+      throw new Error(conflict);
+    return { target, live: null, baseline: null, peer: null, successes: [] };
+  }
+  const peers = others.filter(
+    (d) =>
+      d.payload?.deployRequestId === payload.deployRequestId &&
+      !['FAILURE', 'ERROR', 'INACTIVE'].includes(d.latestState),
+  );
+  const peer = peers[0] ?? null;
+  if (
+    !live.lastDeployed ||
+    typeof payload.deployRequestId !== 'string' ||
+    !/^\S+$/.test(payload.deployRequestId) ||
+    parseStrictIsoMs(payload.claimedAt) === null ||
+    !Number.isSafeInteger(payload.sourceJobId) ||
+    payload.sourceJobId < 1 ||
+    !['forward', 'catch-up', 'early-deploy', 'rollback'].includes(
+      payload.deployMode,
+    ) ||
+    peers.length !== (kind === 'duplicate' ? 1 : 0) ||
+    live.unresolved.some((d) => d !== peer) ||
+    (peer &&
+      (peer.sha !== target.sha ||
+        [
+          'deployMode',
+          'sourceRunId',
+          'sourceJobId',
+          'claimedAt',
+          'rollbackToVersionId',
+          'baseDeployedSha',
+        ].some((key) => peer.payload?.[key] !== payload[key])))
+  )
+    throw new Error(conflict);
+  return {
+    target,
+    live: live.lastDeployed,
+    baseline,
+    peer,
+    successes: live.succeeded,
+  };
+}
+
+/**
+ * @param {NonNullable<ReturnType<typeof planDeploymentRecovery>>} plan
+ * @param {{current:any,version:any,publicBuild:any,cfVersions:any[],cfDeployments:any[]}} observed
+ * @param {{sha:string, deploymentId:string, versionId:string, deployedAt:string, confirm:boolean, legacyBuildId:string}} input
+ */
+export function assertRecoveryObservation(
+  { target, live, baseline, peer, successes },
+  observed,
+  input,
+) {
+  const { current, version, publicBuild, cfVersions, cfDeployments } = observed;
+  const payload = target.payload;
+  const needsBackfill =
+    peer && peer.latestState !== 'SUCCESS' && !input.confirm;
+  // 初回配信が中断した時点では、稼働中の旧版にまだ build-info.json がない。
+  const legacy =
+    publicBuild.legacy &&
+    /^[A-Za-z0-9_-]+$/.test(input.legacyBuildId) &&
+    (!live ||
+      (!needsBackfill &&
+        baseline?.baselineShaVerification === 'legacy-build-record' &&
+        baseline.legacyBaselineBuildId === input.legacyBuildId &&
+        baseline.legacyBuildInfoEvidence === publicBuild.legacy &&
+        baseline.cfDeploymentId === current.id &&
+        baseline.cfVersionId === version.versionId &&
+        compareStrictIso(baseline.cfDeployedAt, current.createdOn) === 0));
+  if (
+    !isSha40(input.sha) ||
+    current.id !== input.deploymentId ||
+    version.versionId !== input.versionId ||
+    compareStrictIso(current.createdOn, input.deployedAt) !== 0 ||
+    cfVersions.filter((v) => v.id === version.versionId).length !== 1 ||
+    (publicBuild.sha !== input.sha && !legacy) ||
+    (live &&
+      !needsBackfill &&
+      (live.sha !== input.sha ||
+        live.cfDeploymentId !== current.id ||
+        live.cfVersionId !== version.versionId ||
+        compareStrictIso(live.cfDeployedAt, current.createdOn) !== 0))
+  ) {
+    throw new Error(
+      'RECOVERY_LIVE_MISMATCH: 入力、Cloudflare の稼働版、公開 SHA、GitHub 記録を再確認してください',
+    );
+  }
+  if (!live || ['FAILURE', 'ERROR', 'INACTIVE'].includes(target.latestState))
+    return;
+  const request = payload.deployRequestId;
+  const conflict =
+    'RECOVERY_CF_CONFLICT: 未配信または既存の成功記録との同一性を証明できません';
+  if (peer && !input.confirm) {
+    const result = evaluateCloudflareRecovery({
+      deployment: { ...payload, databaseId: target.databaseId },
+      statusHistory: [],
+      sourceRunStatus: 'completed',
+      cfDeployments,
+      cfVersions,
+    });
+    const recorded = successes.filter((d) => d.cfDeploymentId === current.id);
+    if (
+      target.sha !== input.sha ||
+      result.action !== 'BACKFILL_SUCCESS' ||
+      result.cfDeploymentId !== current.id ||
+      result.cfVersionId !== version.versionId ||
+      cfDeployments.filter((d) => d.message?.includes(request)).length !== 1 ||
+      (needsBackfill
+        ? recorded.length > 0 ||
+          payload.baseDeployedSha !== live.sha ||
+          compareStrictIso(live.cfDeployedAt, payload.claimedAt) !== -1
+        : recorded.length !== 1 || peer.databaseId !== live.databaseId)
+    )
+      throw new Error(conflict);
+    return;
+  }
+  // 一致 0 件だけでは未配信と決めない。要求後に別の配信があれば、この操作では解消しない。
+  if (
+    !input.confirm ||
+    peer?.latestState === 'SUCCESS' ||
+    payload.baseDeployedSha !== live.sha ||
+    compareStrictIso(current.createdOn, payload.claimedAt) !== -1 ||
+    cfDeployments.some((d) => d.message?.includes(request)) ||
+    cfVersions.some((v) => v.tag === request)
+  )
+    throw new Error(conflict);
 }
 
 /** @param {{ state?: unknown } | null | undefined} latestStatus */
@@ -442,6 +580,11 @@ export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
       );
     }
     ids.add(databaseId);
+    if (
+      environment === DEPLOY_RECORD_ENVIRONMENT &&
+      recoveryReceipt(record)?.kind === 'exclude-failed'
+    )
+      continue;
     if (
       pendingOnly &&
       ['SUCCESS', 'FAILURE', 'ERROR', 'INACTIVE'].includes(latestState)
@@ -609,18 +752,21 @@ export function deriveLiveDeploymentState(deployments) {
 function compareDecisionTuple(body, repoFullName, expected) {
   const parsed = parseCanonicalPrMemo(body, repoFullName);
   if (!parsed.ok) {
-    // 見出しの誤字などで判定行だけが残る場合、メモの新規記入とは断定できない。
-    if (
-      parsed.reason === 'EMPTY_PR_BODY' ||
-      (parsed.reason === 'MISSING_MEMO_SECTION' &&
-        !/^ {0,3}\|\s*公開前判定\s*\|/m.test(
-          stripVisibleMarkdownIgnoredRegions(body),
-        ))
-    )
-      return false;
-    return null;
+    // 不完全な下書きにも判定が残っていれば、修正を新規記入とは断定できない。
+    const previous =
+      parsed.reason === 'MISSING_MEMO_SECTION'
+        ? stripVisibleMarkdownIgnoredRegions(body)
+        : body;
+    return mayContainReleaseDecision(previous) ? null : false;
   }
   const { memo } = parsed;
+  if (
+    memo.decision &&
+    memo.decision !== '公開可能' &&
+    !memo.decision.startsWith('公開保留') &&
+    !isPlaceholderText(memo.decision)
+  )
+    return null;
   return (
     memo.decision === '公開可能' &&
     memo.holdEventId === expected.holdEventId &&
@@ -749,7 +895,7 @@ export function resolveExplicitDecisionTimestamp({
       expectedTuple,
     );
     if (matches === null)
-      return { ok: false, reason: 'UNPROVABLE_EDIT_HISTORY' };
+      return { ok: false, reason: 'AMBIGUOUS_DECISION_HISTORY' };
     if (!matches) break;
     firstMatchingIndex -= 1;
   }
@@ -2106,44 +2252,6 @@ export function decideNextCloudflarePage({
     return { hasMore: false, incompleteReason: 'MAX_PAGES_EXCEEDED' };
   }
   return { hasMore: true, nextPage: currentPage + 1 };
-}
-
-/**
- * 操作に対応する公開状態を判定し、選定済みの場合は現在の期間 ID も照合する。
- * @param {{
- *   mode: string,
- *   holdState: ReturnType<typeof evaluateHoldIssue>,
- *   expectedHoldEventId?: string | null,
- * }} input
- */
-// mutator-critical
-export function evaluateDeployHoldGate({
-  mode,
-  holdState,
-  expectedHoldEventId,
-}) {
-  if (mode === 'early-deploy' || mode === 'rollback') {
-    if (holdState.kind !== 'OPEN') {
-      return {
-        ok: false,
-        reason:
-          mode === 'early-deploy' && holdState.kind === 'RELEASED'
-            ? 'EARLY_DEPLOY_NOT_ON_HOLD'
-            : holdState.reason,
-      };
-    }
-  } else if (mode === 'forward' || mode === 'catch-up') {
-    if (holdState.blocksDeploy) return { ok: false, reason: holdState.reason };
-  } else {
-    return { ok: false, reason: 'INVALID_DEPLOY_MODE' };
-  }
-  if (
-    expectedHoldEventId !== undefined &&
-    (!expectedHoldEventId || holdState.holdEventId !== expectedHoldEventId)
-  ) {
-    return { ok: false, reason: 'HOLD_EVENT_ID_MISMATCH' };
-  }
-  return { ok: true, reason: 'OK' };
 }
 
 /**

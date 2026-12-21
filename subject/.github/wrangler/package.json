@@ -1,0 +1,8 @@
+{
+  "name": "e2e-zero-to-hero-deploy-wrangler",
+  "private": true,
+  "description": "Isolated pinned Wrangler CLI used exclusively by production deploy workflows.",
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  }
+}

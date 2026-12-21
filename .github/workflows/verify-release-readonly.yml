@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - subject: deploy-production
-            tests: scripts/deploy-production.test.ts scripts/lib/deploy-gate.test.ts scripts/lib/release-contract.test.ts scripts/lib/decision-history.test.ts scripts/lib/deployment-time.test.ts scripts/lib/visible-memo.test.ts
+            tests: scripts/deploy-production.test.ts scripts/lib/deploy-gate.test.ts scripts/lib/release-contract.test.ts scripts/lib/release-hold.test.ts scripts/lib/decision-history.test.ts scripts/lib/deployment-time.test.ts scripts/lib/visible-memo.test.ts
           - subject: pr-verification
             tests: scripts/lib/pr-verification.test.ts scripts/lib/pr-verification-cli.test.ts
           - subject: deploy-production-manual

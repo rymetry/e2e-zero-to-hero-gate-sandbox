@@ -273,7 +273,7 @@ export function formatReminderMarker(deployEventId, sha) {
 export function parseReminderMarker(text) {
   const lines = topLevelMarkdownLines(text?.split(/\r?\n/) ?? []);
   const markers = lines.flatMap((line) => {
-    const match = REMINDER_MARKER_V2_LINE.exec(line);
+    const match = REMINDER_MARKER_V2_LINE.exec(line.trimEnd());
     return match ? [match] : [];
   });
   if (markers.length !== 1) return null;
@@ -483,6 +483,26 @@ export function collectActualDeploymentTargets({
 }
 
 /**
+ * @param {GitHubIssue} issue
+ * @param {readonly string[]} allowedAuthors
+ */
+export function isAllowedTrackingIssue(issue, allowedAuthors) {
+  if (issue.pull_request || typeof issue.user?.login !== 'string') return false;
+  const login = issue.user.login.trim().toLowerCase();
+  return (
+    login.length > 0 &&
+    allowedAuthors.some((author) => author.trim().toLowerCase() === login)
+  );
+}
+
+/** @param {number} number */
+export function invalidTrackingIssue(number) {
+  return new Error(
+    `追跡 Issue #${number} の識別行を確認してください。本文の先頭に ${TRACKING_ISSUE_MARKER} を一つだけ置き、直後の見出しを「# ${TRACKING_ISSUE_TITLE}」に戻してください。`,
+  );
+}
+
+/**
  * 配信後確認の単一追跡 Issue 候補（管理マーカー・作成者一致・PR 除外）を抽出する。
  * @template {GitHubIssue} T
  * @param {readonly T[]} issues
@@ -493,16 +513,8 @@ export function findTrackingIssueCandidates(
   issues,
   allowedAuthors = [POST_DEPLOY_BOT_LOGIN],
 ) {
-  const allowed = new Set(
-    allowedAuthors.map((login) => login.trim().toLowerCase()).filter(Boolean),
-  );
   return issues.filter((issue) => {
-    if (
-      issue.pull_request ||
-      typeof issue.user?.login !== 'string' ||
-      !allowed.has(issue.user.login.trim().toLowerCase())
-    )
-      return false;
+    if (!isAllowedTrackingIssue(issue, allowedAuthors)) return false;
 
     const source = (issue.body ?? '')
       .split(/\r?\n/)
@@ -523,7 +535,7 @@ export function findTrackingIssueCandidates(
       marker !== lines.lastIndexOf(TRACKING_ISSUE_MARKER) ||
       (!atStart && lines[marker + 1] !== heading)
     ) {
-      throw new Error(`追跡 Issue #${issue.number} の識別行を確認してください`);
+      throw invalidTrackingIssue(issue.number);
     }
     return true;
   });

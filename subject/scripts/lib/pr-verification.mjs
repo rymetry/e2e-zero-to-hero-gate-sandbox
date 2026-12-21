@@ -1,8 +1,8 @@
 import {
   deriveLiveDeploymentState,
-  evaluateGraphqlHoldIssue,
   matchesRecordedDeployment,
 } from './deploy-gate.mjs';
+import { evaluateGraphqlHoldIssue } from './release-hold.mjs';
 import {
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
@@ -53,7 +53,7 @@ export {
  * }} PullRequestComment
  *
  * @typedef {{
- *   status: 'current' | 'baseline-pending' | 'stale-base' | 'stale-head' | 'missing',
+ *   status: 'current' | 'baseline-pending' | 'stale-base' | 'stale-head' | 'missing' | 'invalid-format',
  *   parsedMemo: ReturnType<typeof parseCanonicalPrMemo>,
  *   hasComments: boolean,
  *   lastRecordedHeadSha: string | null,
@@ -171,7 +171,7 @@ export {
  *   authorLogin: string,
  * }} StandaloneOwnerHoldComment
  *
- * @typedef {import('./deploy-gate.mjs').GraphqlHoldIssue} GraphqlHoldIssue
+ * @typedef {import('./release-hold.mjs').GraphqlHoldIssue} GraphqlHoldIssue
  *
  * @typedef {{
  *   id: number,
@@ -211,7 +211,9 @@ const BOT_COMMENT_PREFIXES = [GUIDE_MARKER_PREFIX, '<!-- post-deploy-check:'];
 
 const BASELINE_PENDING = 'なし（基準登録後に再記入）';
 const STANDALONE_HOLD_COMMENT_PATTERN =
-  /(?:(?:公開(?:前判定|可能|許可)?|配信|リリース|デプロイ)(?:を|は|の|に)?(?:一時|いったん|一旦)?(?:保留|取り?消|撤回|中止|停止|キャンセル|止め|取り?下げ|見送り?)|^取り?消)(?!し?線|管理|(?:を|の)?解除|の手順|では|し?(?:ない|ません)|しなく|を取り?消)/;
+  /(?:公開(?:前判定|可能(?:の判定)?|許可)?|配信|リリース|デプロイ)(?:を|は|の|に|から)?(?:一時|いったん|一旦)?(?:保留|取り?消|撤回|中止|停止|キャンセル|止め|取り?下げ|見送|見合わせ|しないで)|^取り?消/g;
+const HOLD_REFERENCE_OR_NEGATION =
+  /^(?:し?線|管理|(?:を|の|は|でしたが)?解除|の(?:手順|動作)|では|に?し?(?:ない|ません)|しなく|を取り?消)/;
 
 const FRONTMATTER_BLOCK_PATTERN = /^---\n([\s\S]*?)\n---(?=\n|$)/;
 const ASSET_CHAPTER_REF_PATTERN =
@@ -402,6 +404,7 @@ const STATUS_LABELS = {
   current: '有効な記録を確認済み',
   'baseline-pending': '記録あり（前回配信 SHA の記入待ち）',
   missing: '記録なし',
+  'invalid-format': '書式の修正が必要',
   'stale-head': '追加 push 後の旧記録',
   'stale-base': 'base 更新に伴う最新候補の再確認待ち',
 };
@@ -483,7 +486,7 @@ export function validateReferencedEvidenceComment({
       reason:
         bodyCheck.reason === 'EVIDENCE_COMMENT_EMPTY'
           ? `参照コメント #issuecomment-${commentId} に可視本文がありません (EVIDENCE_COMMENT_EMPTY)`
-          : `参照コメント #issuecomment-${commentId} の head SHA・公開前必須結果・公開前判定を確認してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)`,
+          : `参照コメント #issuecomment-${commentId} の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)`,
     };
   }
   if (!hasReleaseOwners) {
@@ -521,6 +524,8 @@ export function evaluateVerificationRecords({ pr, comments }) {
     lastRecordedHeadSha: memo && isSha40(memo.headSha) ? memo.headSha : null,
     lastRecordedBaseSha: memo && isSha40(memo.baseSha) ? memo.baseSha : null,
   };
+  if (!parsedMemo.ok && parsedMemo.diagnostic)
+    return { ...result, status: 'invalid-format' };
   if (
     !parsedMemo.ok ||
     !result.lastRecordedHeadSha ||
@@ -548,10 +553,12 @@ export function evaluateVerificationRecords({ pr, comments }) {
 /** @param {import('./release-shared.mjs').ReviewRow[]} notes */
 function findReviewLines(notes) {
   return notes
-    .filter(({ value }) =>
-      /例[:：]|未記入|\bTBD\b|<(?!https?:\/\/)[^<>]+>|赤のまま|失敗|未実施|失効|不合格|未検証|未確認|\bfail(?:ed|ure|ures)?\b|exit\s+[1-9]/i.test(
-        value,
-      ),
+    .filter(
+      ({ value, label }) =>
+        label === '表の外' ||
+        /例[:：]|未記入|\bTBD\b|<(?!https?:\/\/)[^<>]+>|赤のまま|失敗|未実施|失効|不合格|公開保留|未検証|未確認|\bfail(?:ed|ure|ures)?\b|exit\s+[1-9]/i.test(
+          value,
+        ),
     )
     .map(({ line, label }) => `PR 本文 ${line} 行目（${label}）`);
 }
@@ -1278,9 +1285,12 @@ export function findStandaloneOwnerHoldComments({
         !/^\|\s*公開前判定\s*\|/.test(text)
       )
         return false;
-      return STANDALONE_HOLD_COMMENT_PATTERN.test(
-        text.replace(/`[^`]+`/g, ' ').replace(/[\s*_~]/g, ''),
-      );
+      const plain = text.replace(/[\s*`_~]/g, '');
+      for (const match of plain.matchAll(STANDALONE_HOLD_COMMENT_PATTERN)) {
+        const rest = plain.slice(match.index + match[0].length);
+        if (!HOLD_REFERENCE_OR_NEGATION.test(rest)) return true;
+      }
+      return false;
     });
     if (!requested) continue;
 
@@ -1445,14 +1455,6 @@ export function evaluateAutoDeployReadiness({
     MISSING_MEMO_SECTION: evaluation.hasComments
       ? 'PR 本文の ### 差分検証メモに有効な記録がない（コメントのみでは自動配信対象外）'
       : 'PR 本文の ### 差分検証メモに有効な記録がない',
-    INVALID_MEMO_HEADING:
-      'PR 本文の見出しは装飾せず ### 差分検証メモ と記入してください',
-    MULTIPLE_MEMO_SECTIONS:
-      'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
-    INVALID_MEMO_TABLE:
-      '差分検証メモの見出し直下に、ひな形の列見出しと区切り行を含む表を記入してください',
-    DUPLICATE_MEMO_ROW:
-      'PR 本文の差分検証メモに重複または装飾した項目があります。見出し直下の表に各項目を一度だけ記入してください',
     PR_DECISION_HOLD: 'PR 本文の公開前判定が「公開保留」',
     PR_DECISION_NOT_RELEASABLE:
       'PR 本文の公開前判定には「公開可能」か「公開保留」を記入してください',
@@ -1482,7 +1484,8 @@ export function evaluateAutoDeployReadiness({
     )
   ) {
     pushHardReason(
-      memoReasons[decisionCheck.reason] ??
+      (!parsedMemo.ok ? parsedMemo.diagnostic : undefined) ??
+        memoReasons[decisionCheck.reason] ??
         `PR 本文の差分検証メモが公開条件を満たしていない（${decisionCheck.reason}）`,
     );
   }
@@ -1554,7 +1557,10 @@ export function evaluateAutoDeployReadiness({
   ) {
     if (pr.audit?.ok !== true) {
       const auditReason = pr.audit?.reason ?? 'AUDIT_UNAVAILABLE';
-      const reason = `PR 本文の編集履歴・判定時刻を確認できません（${auditReason}）`;
+      const reason =
+        auditReason === 'AMBIGUOUS_DECISION_HISTORY'
+          ? '過去の版で公開前判定を特定できません。「公開保留」で一度保存し、解除後に再検証してから「公開可能」に更新してください（AMBIGUOUS_DECISION_HISTORY）'
+          : `PR 本文の編集履歴・判定時刻を確認できません（${auditReason}）`;
       if (auditReason.startsWith('AUDIT_UNAVAILABLE')) {
         reasons.push(reason);
       } else {
@@ -1704,8 +1710,18 @@ export function renderVerificationGuide({
   });
   const marker = `${GUIDE_MARKER_PREFIX} ${markerPayload} -->`;
   const isDependabot = isDependabotPr(pr);
-  const statusLabel =
-    isDependabot && evaluation.status === 'missing'
+  const historyAction =
+    evaluation.status === 'current' && !isDependabot && pr.audit?.ok === false
+      ? {
+          AMBIGUOUS_DECISION_HISTORY:
+            '書式の訂正だけでは判定時刻を更新できません。正しい表で「公開保留」を保存し、解除後に再検証してから「公開可能」に更新してください。',
+          UNPROVABLE_EDIT_HISTORY:
+            '本文と全編集履歴を再取得してください。履歴の欠損や取得上限で確認できない場合は、新しい PR で差分を再検証してください。',
+        }[pr.audit.reason]
+      : undefined;
+  const statusLabel = historyAction
+    ? '公開判定の再確認が必要'
+    : isDependabot && evaluation.status === 'missing'
       ? 'Dependabot の依存更新'
       : STATUS_LABELS[evaluation.status];
 
@@ -1956,12 +1972,17 @@ export function renderVerificationGuide({
     nextAction = releaseContext?.dependabotPolicy?.eligible
       ? '自動マージの対象依存です。必須 CI と、保留解除後に未配信の通常変更が混入していないことを確認してください。'
       : 'Dependabot の更新内容を手動で確認し、必要な検証結果を記録してください。スキルの同期コミットがある場合は、そのコミットを含む最新 head の CI を確認してください。';
+  } else if (historyAction) {
+    nextAction = historyAction;
   } else if (evaluation.status === 'current') {
     nextAction = '現在の `base`・`head` に対する差分検証記録を確認済みです。';
   } else if (evaluation.status === 'baseline-pending') {
     nextAction =
       '基準登録後に `前回配信 SHA` を最新の 40 桁 SHA に更新し、保留解除後に `保留解除基準` と公開判定を再確認してください。';
-  } else if (evaluation.status === 'missing') {
+  } else if (
+    evaluation.status === 'missing' ||
+    evaluation.status === 'invalid-format'
+  ) {
     nextAction =
       'PR 本文の `### 差分検証メモ` を記入するとこの案内が更新されます。長い証跡はコメントに記載し、本文からコメント ID を参照できます。新しい記録には 40 文字の完全な SHA（比較元 `base` と対象 `head`）を記入してください。';
   } else if (evaluation.status === 'stale-head') {

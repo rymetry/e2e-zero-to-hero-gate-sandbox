@@ -594,6 +594,14 @@ describe('workflow contracts', () => {
       (s) => s.id === 'execute',
     );
     expect(executeStep).toBeDefined();
+    expect(triggers.workflow_dispatch?.inputs?.recovery_kind).toMatchObject({
+      type: 'choice',
+      default: 'standard',
+      options: ['standard', 'exclude-failed', 'missing-run', 'duplicate'],
+    });
+    expect(executeStep?.env?.RECOVERY_KIND).toBe(
+      ghaExpr('inputs.recovery_kind'),
+    );
     expect(executeStep?.env?.TARGET_DEPLOYMENT_ID).toBe(
       ghaExpr('inputs.target_deployment_id'),
     );

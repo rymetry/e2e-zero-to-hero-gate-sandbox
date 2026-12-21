@@ -13,13 +13,12 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchCompleteActionsList } from './actions-list.mjs';
 import { fetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
+import { verifyRecoveryReceipt } from './deployment-history.mjs';
 import { evaluateDependabotPolicy } from './lib/dependabot-policy.mjs';
 import {
   assertDeploymentRecords,
   GITHUB_ACTIONS_APP_ID,
-  HOLD_ISSUE_QUERY,
   parseDeploymentState,
-  parseHoldIssueGraphqlResponse,
   REQUIRED_CHECK_NAME,
   resolveExplicitDecisionTimestamp,
 } from './lib/deploy-gate.mjs';
@@ -37,7 +36,12 @@ import {
   validateReferencedEvidenceComment,
 } from './lib/pr-verification.mjs';
 import {
+  HOLD_ISSUE_QUERY,
+  parseHoldIssueGraphqlResponse,
+} from './lib/release-hold.mjs';
+import {
   apiFailure,
+  extractGhHttpStatus,
   isGhHttpStatus,
   isSha40,
   matchesEvidenceRun,
@@ -260,7 +264,10 @@ export function fetchProductionDeploymentsGraphql(owner, name, ghFn = gh) {
     cursor = nextCursor;
   }
 
-  assertDeploymentRecords(deployments.map(toGuideDeploymentRecord));
+  const records = deployments.map(toGuideDeploymentRecord);
+  assertDeploymentRecords(records);
+  for (const record of records)
+    verifyRecoveryReceipt(`${owner}/${name}`, record, ghFn);
   return deployments;
 }
 
@@ -422,6 +429,7 @@ function createCommitLookups() {
   return {
     bySha: new Map(),
     consecutiveFailures: 0,
+    remainingServerRetries: 3,
     interruption: /** @type {string | null} */ (null),
   };
 }
@@ -436,12 +444,27 @@ function lookupCommitPrs(sha, lookups, ghFn) {
   if (lookups.interruption) return null;
   let result;
   try {
-    const pulls = collectPages((page) =>
-      ghFn([
-        'api',
-        `repos/{owner}/{repo}/commits/${sha}/pulls?per_page=100&page=${page}`,
-      ]),
-    );
+    const pulls = collectPages((page) => {
+      const path = `repos/{owner}/{repo}/commits/${sha}/pulls?per_page=100&page=${page}`;
+      for (;;) {
+        try {
+          return ghFn(['api', path]);
+        } catch (error) {
+          const status = extractGhHttpStatus(error);
+          if (
+            status === null ||
+            status < 500 ||
+            status >= 600 ||
+            !lookups.remainingServerRetries
+          )
+            throw error;
+          lookups.remainingServerRetries -= 1;
+          console.warn(
+            `${sha} の PR 照会を再試行します（HTTP ${status}、ページ ${page}）`,
+          );
+        }
+      }
+    });
     const merged = pulls.filter(
       (item) =>
         item?.base?.ref === 'main' &&

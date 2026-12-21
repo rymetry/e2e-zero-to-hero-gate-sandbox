@@ -10,7 +10,7 @@ import {
   DEPENDABOT_LOGIN,
   evaluateDependabotPolicy,
 } from './lib/dependabot-policy.mjs';
-import { resolveNextGraphqlCursor } from './lib/release-shared.mjs';
+import { apiFailure, resolveNextGraphqlCursor } from './lib/release-shared.mjs';
 import {
   DEFAULT_REQUIRED_CHECK_NAME,
   GITHUB_ACTIONS_APP_ID,
@@ -1187,9 +1187,27 @@ export function runDependabotAutoMerge(deps = {}) {
     return true;
   }
 
+  function withReservationSummary(phase, status, operation) {
+    try {
+      return operation();
+    } catch (error) {
+      appendStepSummary([
+        `### Dependabot Auto-Merge: 自動マージ予約の確認失敗 (PR #${prNumber})`,
+        `- 検知箇所: \`${phase}\``,
+        `- 停止状態: \`${status.reason}\` (${status.detail})`,
+        `- 自動マージ予約の解除を確認できませんでした（${apiFailure(error)}）`,
+      ]);
+      throw error;
+    }
+  }
+
   const pauseStatus = checkPrPause('initial');
   function skipIneligible(target, policy) {
-    const disabledStaleAutoMerge = disableReservation(target);
+    const disabledStaleAutoMerge = withReservationSummary(
+      'initial',
+      pauseStatus,
+      () => disableReservation(target),
+    );
     const foreignReservation =
       !target.isDependabotAuthor && target.hasReservation;
     if (disabledStaleAutoMerge) {
@@ -1233,7 +1251,9 @@ export function runDependabotAutoMerge(deps = {}) {
   }
 
   if (pauseStatus.paused) {
-    const lightPr = fetchLightweightPrMetadata(repo, prNumber);
+    const lightPr = withReservationSummary('initial', pauseStatus, () =>
+      fetchLightweightPrMetadata(repo, prNumber),
+    );
     const policy = evaluateDependabotPolicy({
       pr: null,
       commits: null,
@@ -1314,7 +1334,9 @@ export function runDependabotAutoMerge(deps = {}) {
 
   /** @param {'pre-enable' | 'post-approval' | 'post-enable' | 'pre-merge'} phase */
   function abortPaused(phase, status, reservationTarget) {
-    const disabledAutoMerge = disableReservation(reservationTarget);
+    const disabledAutoMerge = withReservationSummary(phase, status, () =>
+      disableReservation(reservationTarget),
+    );
     log(
       `[abort] PR #${prNumber}: ${phase} で停止 (${status.reason}) を検知したため中止しました`,
     );

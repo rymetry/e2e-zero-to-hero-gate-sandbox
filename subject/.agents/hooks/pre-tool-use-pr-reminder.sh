@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # gh pr create / new 実行前に差分検証メモの記入を案内する軽量 hook（非ブロック、常に exit 0）。
-# 対象構文: 単一・連結コマンド、env/command ラッパー、引用符・基本的なリダイレクト・ヒアドキュメント・コメント、単純な if/then/do/else/! 前置、$(...) のコマンド置換。
+# 対象構文: 単一・連結コマンド、env/command/time/timeout/nohup/sudo/xargs、sh/bash -c/-lc (2 段まで)、引用符・基本的なリダイレクト・ヒアドキュメント・コメント、単純な if/then/while/do/else/! 前置と波括弧、$(...) のコマンド置換。
 # 対象外: elif/case/eval/シェル関数・エイリアスなどの複雑な制御構文（GitHub Actions の pr-verification.yml で担保）。
 set -uo pipefail
 
@@ -193,55 +193,33 @@ matched="$(jq -r '
     . == "-R" or . == "--repo" or
     . == "-T" or . == "--template";
 
-  def is_gh_cmd:
-    . == "gh" or endswith("/gh");
-
-  def is_env_cmd:
-    . == "env" or endswith("/env");
-
-  def is_env_assign:
-    test("^[A-Za-z_][A-Za-z0-9_]*=");
-
   def is_help_flag:
     . == "-h" or . == "--help" or startswith("--help=");
 
-  def is_gh_pr_create:
+  def command_head:
+    if test("^[A-Za-z_][A-Za-z0-9_]*=|^(if|then|while|do|else|!|[{])$") then "start"
+    else
+      split("/") | last
+      | if test("^(gh|env|command|time|timeout|nohup|sudo|xargs)$") then .
+        elif . == "sh" or . == "bash" then "shell"
+        else "reject" end
+    end;
+
+  def is_gh_pr_create($depth):
     reduce .[] as $w (
       "start";
       if . == "reject" or . == "done" then .
-      elif . == "start" then
-        if ($w | is_gh_cmd) then "gh"
-        elif ($w | is_env_assign) then "start"
-        elif ($w == "if" or $w == "then" or $w == "do" or $w == "else" or $w == "!") then "start"
-        elif $w == "command" then "cmd_wrapper"
-        elif ($w | is_env_cmd) then "env_wrapper"
-        else "reject"
-        end
-      elif . == "cmd_wrapper" then
-        if $w == "-p" then "cmd_wrapper"
-        elif $w == "--" then "cmd_exec"
-        elif ($w | is_gh_cmd) then "gh"
-        elif ($w | is_env_cmd) then "env_wrapper"
-        elif $w == "command" then "cmd_wrapper"
-        else "reject"
-        end
-      elif . == "cmd_exec" then
-        if ($w | is_gh_cmd) then "gh"
-        elif ($w | is_env_cmd) then "env_wrapper"
-        else "reject"
-        end
-      elif . == "env_wrapper" then
-        if ($w | is_gh_cmd) then "gh"
-        elif $w == "command" then "cmd_wrapper"
-        elif ($w | is_env_cmd) then "env_wrapper"
-        elif ($w | is_env_assign) then "env_wrapper"
-        elif ($w == "-i" or $w == "-" or $w == "-0" or $w == "--null" or $w == "--ignore-environment") then "env_wrapper"
-        elif ($w == "-u" or $w == "--unset" or $w == "-C" or $w == "--chdir") then "env_opt_val"
-        elif (($w | startswith("--unset=")) or ($w | startswith("--chdir=")) or ($w | startswith("-u")) or ($w | startswith("-C"))) then "env_wrapper"
-        elif $w == "--" then "start"
-        else "reject"
-        end
-      elif . == "env_opt_val" then "env_wrapper"
+      elif . == "start" then $w | command_head
+      elif . == "shell" then
+        if $depth > 0 and ($w == "-c" or $w == "-lc") then "script" else "reject" end
+      elif . == "script" then
+        if ($w | tokenize_commands | any(is_gh_pr_create($depth - 1))) then "done" else "reject" end
+      elif . == "timeout" then
+        if ($w | test("^([0-9]+([.][0-9]*)?|[.][0-9]+)[smhd]?$")) then "start"
+        elif ($w | test("^(-[ks]|--kill-after|--signal)$")) then "timeout_value"
+        elif ($w | test("^(--|--foreground|--preserve-status|--signal=.+|--kill-after=.+)$")) then .
+        else "reject" end
+      elif endswith("_value") then rtrimstr("_value")
       elif . == "gh" then
         if $w == "pr" then "pr"
         elif ($w == "-R" or $w == "--repo" or $w == "--hostname") then "gh_opt_val"
@@ -265,12 +243,21 @@ matched="$(jq -r '
         elif ($w | takes_create_value) then "create_opt_val"
         else "create_args"
         end
-      else "reject"
+      elif $w == "--" then "start"
+      elif . == "command" and $w == "-p" then .
+      elif . == "time" and $w == "-p" then .
+      elif . == "env" and ($w | test("^(-[uC]|--unset|--chdir)$")) then "env_value"
+      elif . == "env" and ($w | test("^(-|-i|-0|--null|--ignore-environment|--unset=.+|--chdir=.+|-[uC].+|[A-Za-z_][A-Za-z0-9_]*=.*)$")) then .
+      elif . == "sudo" and ($w == "-u" or $w == "--user") then "sudo_value"
+      elif . == "sudo" and ($w | test("^(-[nEH]+|-u.+|--user=.+)$")) then .
+      elif . == "xargs" and ($w | test("^-[InPL]$")) then "xargs_value"
+      elif . == "xargs" and ($w | test("^(-[0rt]+|-[InPL].+)$")) then .
+      else $w | command_head
       end
     )
     | (. == "create_args" or . == "create_opt_val" or . == "done");
 
-  (.tool_input.command // null) | tokenize_commands | any(is_gh_pr_create)
+  (.tool_input.command // null) | tokenize_commands | any(is_gh_pr_create(2))
 ' <<<"$input" 2>/dev/null)" || exit 0
 
 if [ "$matched" = true ]; then

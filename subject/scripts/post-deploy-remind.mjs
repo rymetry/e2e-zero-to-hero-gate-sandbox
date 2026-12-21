@@ -11,11 +11,13 @@ import {
   collectAlreadyNotifiedKeys,
   DEPLOY_RECORD_ENVIRONMENT,
   findTrackingIssueCandidates,
+  invalidTrackingIssue,
+  isAllowedTrackingIssue,
   POST_DEPLOY_BOT_LOGIN,
   POST_DEPLOY_LABEL,
   planPostDeployReminders,
 } from './lib/post-deploy-reminder.mjs';
-import { resolveNextGraphqlCursor } from './lib/release-shared.mjs';
+import { apiFailure, resolveNextGraphqlCursor } from './lib/release-shared.mjs';
 
 const INCLUDED_PR_LOOKUP_LIMIT = 50;
 
@@ -242,7 +244,10 @@ function collectIncludedPrs(baseDeployedSha, targetSha) {
           authorLogin: pr.user?.login ?? 'unknown',
         });
       }
-    } catch {
+    } catch (error) {
+      console.warn(
+        `[warn] ${sha} の PR 照会に失敗しました（${apiFailure(error)}）`,
+      );
       lookupFailedCount += 1;
     }
   }
@@ -261,26 +266,74 @@ async function fetchLiveRunningSha(siteUrl) {
       `${siteUrl.replace(/\/$/, '')}/build-info.json`,
       { headers: { 'cache-control': 'no-cache' } },
     );
-    if (!response.ok) return null;
+    if (!response.ok) {
+      console.warn(
+        `[warn] 公開 SHA の取得に失敗しました（HTTP ${response.status}）`,
+      );
+      return null;
+    }
     const data = await response.json();
-    return typeof data?.sha === 'string' ? data.sha : null;
-  } catch {
-    return null;
+    if (typeof data?.sha === 'string') return data.sha;
+    console.warn('[warn] build-info.json に公開 SHA がありません');
+  } catch (error) {
+    console.warn(
+      `[warn] 公開 SHA の取得に失敗しました（${apiFailure(error)}）`,
+    );
   }
+  return null;
 }
 
 /**
- * @param {readonly string[]} allowedAuthors
+ * @template {{ deployEventId: string, targetSha: string }} T
+ * @param {{ allowedAuthors: readonly string[], botLogin?: string, targets: readonly T[] }} input
  * @param {(args: string[], input?: string) => any} [ghFn]
  */
-export function fetchTrackingIssues(allowedAuthors, ghFn = gh) {
+export function fetchTrackingHistory(
+  { allowedAuthors, botLogin = POST_DEPLOY_BOT_LOGIN, targets },
+  ghFn = gh,
+) {
   const issues = collectPages((page) =>
     ghFn([
       'api',
       `repos/{owner}/{repo}/issues?state=all&per_page=100&page=${page}`,
     ]),
   );
-  return findTrackingIssueCandidates(issues, allowedAuthors);
+  const trackingIssues = findTrackingIssueCandidates(issues, allowedAuthors);
+  const openTrackingIssues = trackingIssues.filter(
+    (issue) => issue.state === 'open',
+  );
+  const readComments = (issue) =>
+    collectPages((page) =>
+      ghFn([
+        'api',
+        `repos/{owner}/{repo}/issues/${issue.number}/comments?per_page=100&page=${page}`,
+      ]),
+    );
+  const allTrackingIssueComments =
+    openTrackingIssues.length > 1 ? [] : trackingIssues.flatMap(readComments);
+  const alreadyNotified = collectAlreadyNotifiedKeys(
+    allTrackingIssueComments,
+    botLogin,
+  );
+  const unnotifiedTargets = targets.filter(
+    (target) =>
+      !alreadyNotified.has(`${target.deployEventId}:${target.targetSha}`),
+  );
+
+  // 編集で候補から外れた Issue の履歴は、投稿が必要なときだけ照合する。
+  if (unnotifiedTargets.length && openTrackingIssues.length <= 1) {
+    for (const issue of issues) {
+      if (
+        issue.comments === 0 ||
+        trackingIssues.includes(issue) ||
+        !isAllowedTrackingIssue(issue, allowedAuthors)
+      )
+        continue;
+      if (collectAlreadyNotifiedKeys(readComments(issue), botLogin).size)
+        throw invalidTrackingIssue(issue.number);
+    }
+  }
+  return { openTrackingIssues, allTrackingIssueComments, unnotifiedTargets };
 }
 
 async function main(argv) {
@@ -317,33 +370,12 @@ async function main(argv) {
     return;
   }
 
-  const allTrackingIssues = fetchTrackingIssues(allowedTrackingAuthors);
-  const openTrackingIssues = allTrackingIssues.filter(
-    (issue) => issue.state === 'open',
-  );
-
-  /** @type {Array<{ body: string | null, user: { login: string } | null }>} */
-  const allTrackingIssueComments = [];
-  if (openTrackingIssues.length <= 1) {
-    for (const issue of allTrackingIssues) {
-      const comments = collectPages((page) =>
-        gh([
-          'api',
-          `repos/{owner}/{repo}/issues/${issue.number}/comments?per_page=100&page=${page}`,
-        ]),
-      );
-      allTrackingIssueComments.push(...comments);
-    }
-  }
-
-  const alreadyNotified = collectAlreadyNotifiedKeys(
-    allTrackingIssueComments,
-    botLogin,
-  );
-  const unnotifiedTargets = targets.filter(
-    (target) =>
-      !alreadyNotified.has(`${target.deployEventId}:${target.targetSha}`),
-  );
+  const { openTrackingIssues, allTrackingIssueComments, unnotifiedTargets } =
+    fetchTrackingHistory({
+      allowedAuthors: allowedTrackingAuthors,
+      botLogin,
+      targets,
+    });
 
   /** @type {Record<string, ReturnType<typeof collectIncludedPrs>>} */
   const includedPrsByEventId = {};

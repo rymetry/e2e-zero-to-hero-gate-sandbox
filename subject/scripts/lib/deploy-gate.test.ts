@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   DEPLOY_MUTATING_JOB_NAMES,
@@ -8,7 +9,6 @@ import {
   deriveLiveDeploymentState,
   EXPECTED_WORKER_NAME,
   evaluateCloudflareRecovery,
-  evaluateDeployHoldGate,
   evaluateHoldIssue,
   evaluateManualReconcileOverride,
   evaluateNormalPrRelease,
@@ -40,6 +40,7 @@ import {
   verifyEvidenceCommentBody,
   verifyReferencedEvidence,
 } from './deploy-gate.mjs';
+import { evaluateDeployHoldGate } from './release-hold.mjs';
 import {
   evaluateHoldIssue as evaluateHoldIssueFromShared,
   extractGhHttpStatus,
@@ -227,12 +228,34 @@ describe('parseStrictIsoMs / isSha40 / parseStructuredKeyValues', () => {
     expect(parseDeploymentPayload('{invalid')).toBeNull();
   });
 
+  it('binds the configured Worker to the independently pinned destination', () => {
+    const worker = 'e2e-zero-to-hero';
+    const config = JSON.parse(
+      readFileSync(
+        new URL('../../wrangler.jsonc', import.meta.url),
+        'utf8',
+      ).replace(/^\s*\/\/.*$/gm, ''),
+    );
+    expect(EXPECTED_WORKER_NAME).toBe(worker);
+    expect(config.name).toBe(worker);
+    expect(validateStaticAssetsWranglerConfig(config)).toEqual({
+      ok: true,
+      reason: 'OK',
+    });
+    expect(
+      validateStaticAssetsWranglerConfig(
+        { ...config, name: 'e2e-zero-to-hero' },
+        'e2e-zero-to-hero-gate-sandbox',
+      ),
+    ).toEqual({ ok: false, reason: 'WORKER_NAME_MISMATCH' });
+  });
+
   it('exports stable release-gate protocol constants', () => {
     expect(DEPLOY_RECORD_ENVIRONMENT).toBe('production-release');
     expect(DEPLOY_RECORD_SCHEMA).toBe('deploy-record-v2');
     expect(REQUIRED_CHECK_NAME).toBe('check');
     expect(GITHUB_ACTIONS_APP_ID).toBe(15368);
-    expect(EXPECTED_WORKER_NAME).toBe('e2e-zero-to-hero');
+
     expect(PHASE_PRE_FENCE).toBe('pre-fence');
     expect(PHASE_CF_DISPATCH_STARTED).toBe('cf-dispatch-started');
     expect(DEPLOY_WORKFLOW_PATHS).toEqual([
@@ -1494,6 +1517,8 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
       expect(parseCanonicalPrMemo(body, REPO)).toEqual({
         ok: false,
         reason: 'MULTIPLE_MEMO_SECTIONS',
+        diagnostic:
+          'PR 本文 29 行目の見出しが重複しています。差分検証メモを一つにまとめてください',
       });
     },
   );
@@ -1525,7 +1550,12 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
       ]);
     }
     expect(parseCanonicalPrMemo(`${body}\n\n### 差分検証メモ\n`, REPO)).toEqual(
-      { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' },
+      {
+        ok: false,
+        reason: 'MULTIPLE_MEMO_SECTIONS',
+        diagnostic:
+          'PR 本文 23 行目の見出しが重複しています。差分検証メモを一つにまとめてください',
+      },
     );
   });
 
@@ -1596,6 +1626,8 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
     expect(parseCanonicalPrMemo('### 差分検証メモ\n\nメモのみ', REPO)).toEqual({
       ok: false,
       reason: 'INVALID_MEMO_TABLE',
+      diagnostic:
+        'PR 本文 3 行目の説明を表の後に移し、見出し直下に表を置いてください',
     });
 
     const memoWithNotes = makePrBody().replace(
@@ -4282,13 +4314,13 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
 
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         assets: { directory: './dist' },
       }),
     ).toEqual({ ok: true, reason: 'OK' });
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         main: 'evil.js',
         assets: { directory: './dist' },
       }),
@@ -4691,17 +4723,17 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     ).toEqual({ ok: true, reason: 'OK' });
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         main: '',
         assets: { directory: './dist' },
       }),
     ).toEqual({ ok: false, reason: 'UNEXPECTED_WORKER_SCRIPT' });
     expect(
-      validateStaticAssetsWranglerConfig({ name: 'e2e-zero-to-hero' }),
+      validateStaticAssetsWranglerConfig({ name: EXPECTED_WORKER_NAME }),
     ).toEqual({ ok: false, reason: 'ASSETS_DIRECTORY_MISMATCH' });
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         assets: { directory: './public' },
       }),
     ).toEqual({ ok: false, reason: 'ASSETS_DIRECTORY_MISMATCH' });

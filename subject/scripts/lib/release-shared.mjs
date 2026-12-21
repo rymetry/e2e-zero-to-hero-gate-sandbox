@@ -9,6 +9,7 @@ const ISO_UTC_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 const MEMO_HEADING_PATTERN =
   /^ {0,3}###[ \t]+差分検証メモ(?:[ \t]+#+)?[ \t]*\r?$/;
+const MEMO_TITLES = new Set(['差分検証メモ']);
 const MEMO_HEADER = /^ {0,3}\|[ \t]*項目[ \t]*\|[ \t]*内容[ \t]*\|[ \t]*$/;
 const EVIDENCE_HEADER =
   /^ {0,3}\|[ \t]*項目[ \t]*\|[ \t]*記入内容[ \t]*\|[ \t]*$/;
@@ -21,6 +22,8 @@ export const TEMPLATE_PLACEHOLDER_PATTERN =
   /^(?:<[^<>\n]*\p{Script=Han}[^<>\n]*>|TBD|未記入|（未記入）|\(未記入\)|<!--.*-->)$|<EV-xxxx>/u;
 const BR_TAG_PATTERN = /<br\s*\/?>/gi;
 const HTML_TAG = /<(\/?)([a-z][\w-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
+const HTML_VOID_ELEMENT =
+  /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
 const HTML_TAG_AT = new RegExp(HTML_TAG.source, 'iy');
 const INVISIBLE_ENTITY =
   /&(?:[a-z]*space|nbsp|ensp|emsp(?:13|14)?|thinsp|hairsp|numsp|puncsp|tab|newline|shy|zwn?j|lrm|rlm|nobreak|af|it|ic|applyfunction|invisibletimes|invisiblecomma);/gi;
@@ -635,7 +638,7 @@ function isReleaseRecordLine(line) {
  * @param {Set<number>} [topLevelOffsets]
  */
 function scanVisibleMarkdown(markdown, topLevelOffsets) {
-  const text = markdown.replace(/\r\n/g, '\n');
+  const text = markdown.replace(/\r\n?/g, '\n');
   const len = text.length;
   /** @type {string[]} */
   const out = [];
@@ -647,10 +650,11 @@ function scanVisibleMarkdown(markdown, topLevelOffsets) {
   let fenceIndent = '';
   let quotedFence = false;
   let indentedExample = false;
+  /** @type {{key:string,start:number}[]} */
   const containers = [];
-  let nestedRecord = false;
-  let htmlLine = false;
-  let htmlUntilBlank = false;
+  let openedAt = 0;
+  let htmlUntilBlank = -1;
+  let nestedAt = -1;
   let i = 0;
 
   while (i < len) {
@@ -682,11 +686,28 @@ function scanVisibleMarkdown(markdown, topLevelOffsets) {
 
     if (state === 'comment') {
       const closeIdx = text.indexOf('-->', i);
-      if (closeIdx === -1) {
-        break;
+      const prefix = text.slice(
+        text.lastIndexOf('\n', openedAt - 1) + 1,
+        openedAt,
+      );
+      const comment = text.slice(i, closeIdx < 0 ? len : closeIdx);
+      // 表のセル内で閉じないコメントは次の行を隠せない。
+      if (
+        TABLE_ROW_LINE_PATTERN.test(prefix) &&
+        (closeIdx < 0 || comment.includes('\n'))
+      ) {
+        out.push('<!--');
+        state = 'normal';
+        continue;
       }
-      // 案内に元の行番号を残し、コメントをまたぐ別々の行を結合しない。
-      out.push(text.slice(i, closeIdx).replace(/[^\n]/g, ''));
+      if (closeIdx < 0) break;
+      if (
+        prefix.trim() &&
+        comment.includes('\n') &&
+        comment.split('\n').some(isReleaseRecordLine)
+      )
+        nestedAt = openedAt;
+      out.push(comment.replace(/[^\n]/g, ''));
       state = 'normal';
       i = closeIdx + 3;
       continue;
@@ -715,6 +736,7 @@ function scanVisibleMarkdown(markdown, topLevelOffsets) {
         BACKTICK_FENCE_OPEN_PATTERN.exec(content) ??
         TILDE_FENCE_OPEN_PATTERN.exec(content);
       if (fenceOpen) {
+        openedAt = i;
         state = 'fence';
         fenceIndent = listIndent;
         quotedFence = Boolean(quote);
@@ -737,22 +759,16 @@ function scanVisibleMarkdown(markdown, topLevelOffsets) {
         const close = text.indexOf(end, i + rawBlock[0].length);
         const blockEnd = close < 0 ? len : close + end.length;
         const block = text.slice(i, blockEnd);
-        if (block.split('\n').some(isReleaseRecordLine)) nestedRecord = true;
+        if (block.split('\n').some(isReleaseRecordLine)) nestedAt = i;
         out.push(block);
         i = blockEnd;
         continue;
       }
-      if (!line.trim()) htmlUntilBlank = false;
-      if (/^ {0,3}<\/?[a-z][\w-]*(?=[\s/>])/i.test(line)) htmlUntilBlank = true;
-      if ((htmlUntilBlank || containers.length) && isReleaseRecordLine(line))
-        nestedRecord = true;
-      if (!listIndent && !quote && !containers.length && !htmlUntilBlank)
-        topLevelOffsets?.add(i);
-      htmlLine =
-        /^\s*</.test(line) &&
-        (!line.includes('>') ||
-          />\s*$/.test(line) ||
-          /^\s*<(?:pre|script|style|textarea)\b/i.test(line));
+      if (!line.trim()) htmlUntilBlank = -1;
+      if (/^ {0,3}<\/?[a-z][\w-]*(?=[\s/>])/i.test(line)) htmlUntilBlank = i;
+      const htmlStart = containers[0]?.start ?? htmlUntilBlank;
+      if (htmlStart >= 0 && isReleaseRecordLine(line)) nestedAt = htmlStart;
+      if (!listIndent && !quote && htmlStart < 0) topLevelOffsets?.add(i);
     }
 
     if (
@@ -774,24 +790,31 @@ function scanVisibleMarkdown(markdown, topLevelOffsets) {
         i += 6;
         continue;
       }
+      openedAt = i;
       state = 'comment';
       i += 4;
       continue;
     }
 
-    if (text[i] === '<' && (htmlLine || containers.length)) {
+    if (text[i] === '<') {
       HTML_TAG_AT.lastIndex = i;
       const tag = HTML_TAG_AT.exec(text);
       if (tag) {
-        if (tag[0].split('\n').some(isReleaseRecordLine)) nestedRecord = true;
+        if (tag[0].split('\n').some(isReleaseRecordLine)) nestedAt = i;
         const key = tag[2].toLowerCase();
+        // 折りたたみ、取消、引用、コードなどは空行の後も表示に影響する。
         if (tag[1]) {
-          if (containers.at(-1) === key) containers.pop();
+          if (containers.at(-1)?.key === key) containers.pop();
         } else if (
-          !tag[0].endsWith('/>') &&
-          !/^(?:br|hr|img|input|wbr)$/.test(key)
+          // HTML の非空要素は /> でも閉じない。通知識別行には最上位の行だけを使う。
+          (topLevelOffsets &&
+            htmlUntilBlank >= 0 &&
+            !HTML_VOID_ELEMENT.test(key)) ||
+          /^(?:details|summary|del|s|strike|blockquote|pre|code|script|style|textarea|table)$/.test(
+            key,
+          )
         ) {
-          containers.push(key);
+          containers.push({ key, start: i });
         }
         out.push(tag[0]);
         i = HTML_TAG_AT.lastIndex;
@@ -820,12 +843,17 @@ function scanVisibleMarkdown(markdown, topLevelOffsets) {
     i += 1;
   }
 
-  const visible = out.join('');
-  return {
-    visible,
-    complete: state === 'normal' && !nestedRecord,
-    source: text,
-  };
+  const offset = state === 'normal' ? nestedAt : openedAt;
+  const diagnostic =
+    offset < 0
+      ? null
+      : memoProblem(
+          text.slice(0, offset).split('\n').length - 1,
+          state === 'normal'
+            ? 'から始まる HTML 要素やコメントの外に表と見出しを置いてください'
+            : `の${state === 'fence' ? 'コードフェンス' : 'HTML コメント'}を閉じてください`,
+        );
+  return { visible: out.join(''), diagnostic, source: text };
 }
 
 /**
@@ -918,54 +946,122 @@ function containsLabel(raw, reserved) {
 }
 
 /**
- * @typedef {{label: string, value: string, line: number}} ReviewRow
+ * 読み取れない過去の版では装飾された判定も新規記入の根拠にはできない。
+ * @param {string} body
  */
+export function mayContainReleaseDecision(body) {
+  return body
+    .split(/\r\n?|\n/)
+    .some(
+      (line) =>
+        containsLabel(line, '公開可能') ||
+        (line.includes('|') && containsLabel(line, '公開前判定')),
+    );
+}
+
+/**
+ * @typedef {{label: string, value: string, line: number}} ReviewRow
+ * @typedef {'DUPLICATE_MEMO_ROW'|'INVALID_MEMO_TABLE'|'INVALID_MEMO_HEADING'|'MULTIPLE_MEMO_SECTIONS'} MemoFormatError
+ */
+
+/**
+ * @param {number} index
+ * @param {string} message
+ * @param {MemoFormatError} [reason]
+ */
+function memoProblem(index, message, reason = 'INVALID_MEMO_TABLE') {
+  return /** @type {const} */ ({
+    ok: false,
+    reason,
+    diagnostic: `PR 本文 ${index + 1} 行目${message}`,
+  });
+}
+
+/**
+ * 表の外では説明文の部分一致を重複としない。装飾や不可視文字だけを挟んだ項目名は区別できない。
+ * @param {string} label
+ * @param {Set<string>} fields
+ */
+function competingLabel(label, fields) {
+  const plain = decodeNumericReferences(label)
+    .replace(HTML_TAG, '')
+    .replace(INVISIBLE_ENTITY, '')
+    .replace(/[\s\p{Default_Ignorable_Code_Point}*_~`]/gu, '');
+  return [...fields].some(
+    (field) =>
+      field.replaceAll(' ', '') === plain ||
+      (plain.includes('[') && containsLabel(plain, field)),
+  );
+}
 
 /**
  * @param {string[]} lines
  * @param {string[]} source
- * @param {Set<string>} fields
  * @param {number} [memoStart]
- * @returns {{ok: true, rows: Map<string, string>, notes: ReviewRow[], hiddenReference: boolean} | {ok: false, reason: 'DUPLICATE_MEMO_ROW' | 'INVALID_MEMO_TABLE'}}
  */
-function readReleaseRows(lines, source, fields, memoStart) {
-  const duplicate = /** @type {const} */ ({
-    ok: false,
-    reason: 'DUPLICATE_MEMO_ROW',
-  });
+function readReleaseRows(lines, source, memoStart) {
   /** @type {Map<string, string>} */
   const rows = new Map();
   /** @type {ReviewRow[]} */
   const notes = [];
-  for (const [cell] of lines
-    .join('\n')
-    .matchAll(/<t[hd]\b[^>]*>[\s\S]*?<\/t[hd]\s*>/gi)) {
-    if ([...fields].some((field) => containsLabel(cell, field)))
-      return duplicate;
-  }
-  // 空行・見出し・区切り行をまたいで必須項目を集めないよう、表の開始行を照合する。
   let hiddenReference = false;
-  let block = 0;
-  let recordBlock = memoStart;
+  const isMemo = memoStart !== undefined;
+  const fields = isMemo ? MEMO_FIELDS : COMMENT_FIELDS;
+  // 証跡コメントでは head SHA がある表を起点にする。別表から結果を補わない。
+  let start =
+    memoStart ??
+    lines.findIndex(
+      (line) =>
+        TABLE_ROW_LINE_PATTERN.test(line) &&
+        splitMarkdownTableCells(line)[0] === 'head SHA',
+    );
+  if (!isMemo) {
+    if (start < 0) return memoProblem(0, 'に head SHA がありません');
+    while (
+      start > 0 &&
+      TABLE_ROW_LINE_PATTERN.test(lines[start - 1]) &&
+      !TABLE_DIVIDER.test(lines[start - 1])
+    )
+      start--;
+    const header = source[start - 2] ?? '';
+    if (
+      !TABLE_DIVIDER.test(source[start - 1] ?? '') ||
+      !(MEMO_HEADER.test(header) || EVIDENCE_HEADER.test(header))
+    )
+      return memoProblem(start, 'の上に列見出しと区切り行が必要です');
+  }
+  let end = start;
+  while (
+    end < lines.length &&
+    TABLE_ROW_LINE_PATTERN.test(lines[end]) &&
+    !TABLE_DIVIDER.test(lines[end])
+  )
+    end++;
+
+  const text = lines.join('\n');
+  // HTML 表では次のセルや行の前の終了タグが省略されることがある。
+  for (const cell of text.matchAll(
+    /<t[hd]\b[^>]*>([\s\S]*?)(?=<\/?t[hdr]\b|$)/gi,
+  )) {
+    if (competingLabel(cell[1], fields))
+      return memoProblem(
+        text.slice(0, cell.index).split('\n').length - 1,
+        'の HTML 表に同じ項目があります。過去の記録はコードブロックで引用してください',
+        'DUPLICATE_MEMO_ROW',
+      );
+  }
+
   for (const [index, line] of lines.entries()) {
     const raw = line.trim();
-    const isRow =
-      TABLE_ROW_LINE_PATTERN.test(line) &&
-      raw.endsWith('|') &&
-      !isEscapedAt(raw, raw.length - 1);
-    if (TABLE_DIVIDER.test(line)) {
-      block = index + 1;
-      continue;
-    }
-    if (!isRow) block = index + 1;
-    if (!line.includes('|')) {
-      if (
-        /<t[hd]\b/i.test(line) &&
-        [...fields].some((field) => containsLabel(line, field))
-      )
-        return duplicate;
-      continue;
-    }
+    const inside = start <= index && index < end;
+    if (
+      !inside &&
+      isMemo &&
+      (raw.includes('公開保留') ||
+        (raw.includes('|') && [...fields].some((field) => raw.includes(field))))
+    )
+      notes.push({ label: '表の外', value: raw, line: index + 1 });
+    if (!line.includes('|')) continue;
     const [label, ...cells] = splitMarkdownTableCells(raw);
     if (!fields.has(label)) {
       if (source[index] !== line && raw.startsWith('|')) {
@@ -976,22 +1072,71 @@ function readReleaseRows(lines, source, fields, memoStart) {
             [...fields].some((field) => containsLabel(cell, field)),
           )
         ) {
-          return { ok: false, reason: 'INVALID_MEMO_TABLE' };
+          return memoProblem(
+            index,
+            'のコメントが列を分けています。縦棒をエスケープしてください',
+          );
         }
       }
-      // 本文の正本は定型の行だけ。引用や箇条書きでは最初の | の前に接頭辞が付く。
-      if (memoStart !== undefined && block === memoStart) return duplicate;
-      const candidate = raw.startsWith('|') ? label : `${label}|${cells[0]}`;
-      if (
-        !/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}a-zA-Z0-9]+$/u.test(
-          candidate,
-        ) &&
-        [...fields].some((field) => containsLabel(candidate, field))
-      )
-        return duplicate;
+      const candidate =
+        BLOCKQUOTE_LINE_PATTERN.test(raw) || LIST_ITEM_LINE_PATTERN.test(raw)
+          ? (cells[0] ?? '')
+          : label;
+      if (competingLabel(candidate, fields))
+        return memoProblem(
+          index,
+          'の項目名は装飾や空白を加えず、ひな形どおりに記入してください',
+          'DUPLICATE_MEMO_ROW',
+        );
+      if (isMemo && inside)
+        return memoProblem(
+          index,
+          'の余分な行を表の外に移し、ひな形の 9 項目だけを残してください',
+          'DUPLICATE_MEMO_ROW',
+        );
       continue;
     }
-    if (!isRow || rows.has(label) || cells.length === 0) return duplicate;
+    // 表から離れた「head SHA | 説明」は列の区切りだけでは記録にならない。
+    if (
+      label.endsWith(' SHA') &&
+      !raw.startsWith('|') &&
+      !raw.endsWith('|') &&
+      cells.length === 1 &&
+      !lines[index - 1]?.trim() &&
+      !lines[index + 1]?.trim() &&
+      !/[a-f0-9]{40}/i.test(cells[0])
+    )
+      continue;
+    if (
+      !TABLE_ROW_LINE_PATTERN.test(line) ||
+      !raw.endsWith('|') ||
+      isEscapedAt(raw, raw.length - 1) ||
+      !cells.length
+    )
+      return memoProblem(
+        index,
+        'の行頭と行末を縦棒で囲み、項目と内容を分けてください',
+        'DUPLICATE_MEMO_ROW',
+      );
+    if (!inside && (isMemo || label !== '公開前判定')) {
+      if (index >= end && !lines[end]?.trim() && !rows.has(label))
+        return memoProblem(
+          end,
+          'の空行を取り除き、同じ表に続けて記入してください',
+          'DUPLICATE_MEMO_ROW',
+        );
+      return memoProblem(
+        index,
+        `の「${label}」は正本の表の外にあります。ひな形の表に一度だけ記入してください`,
+        'DUPLICATE_MEMO_ROW',
+      );
+    }
+    if (rows.has(label))
+      return memoProblem(
+        index,
+        `の「${label}」が重複しています。表に一度だけ記入してください`,
+        'DUPLICATE_MEMO_ROW',
+      );
     // GFM は HTML コメントより先に列を分ける。機械判定値はコメントの両側から合成しない。
     if (source[index] !== line) {
       const [originalLabel, ...original] = splitMarkdownTableCells(
@@ -1004,20 +1149,11 @@ function readReleaseRows(lines, source, fields, memoStart) {
         (!NOTE_FIELDS.has(label) &&
           original[0].replace(/<!--.*?-->/g, ' ').trim() !== cells[0])
       ) {
-        return { ok: false, reason: 'INVALID_MEMO_TABLE' };
+        return memoProblem(
+          index,
+          'の項目名・値・列がコメントで分断されています。注記は値の前後に置き、縦棒をエスケープしてください',
+        );
       }
-    }
-    if (memoStart !== undefined || label !== '公開前判定') {
-      if (recordBlock === undefined) {
-        const header = source[block - 2] ?? '';
-        if (
-          !TABLE_DIVIDER.test(source[block - 1] ?? '') ||
-          !(MEMO_HEADER.test(header) || EVIDENCE_HEADER.test(header))
-        )
-          return duplicate;
-        recordBlock = block;
-      }
-      if (recordBlock !== block) return duplicate;
     }
     // 2 列の表で表示される値だけで記入の有無を判定し、後続列の参照も検査する。
     const first = cells[0];
@@ -1036,7 +1172,7 @@ function readReleaseRows(lines, source, fields, memoStart) {
     rows.set(label, value);
     if (NOTE_FIELDS.has(label)) notes.push({ label, value, line: index + 1 });
   }
-  return { ok: true, rows, notes, hiddenReference };
+  return /** @type {const} */ ({ ok: true, rows, notes, hiddenReference });
 }
 
 /** @param {string | undefined} value */
@@ -1047,16 +1183,21 @@ function readToken(value) {
 /**
  * @param {string[]} lines
  * @param {string[]} source
- * @returns {{ok:false, reason:'MISSING_MEMO_SECTION'|'MULTIPLE_MEMO_SECTIONS'|'INVALID_MEMO_HEADING'|'INVALID_MEMO_TABLE'} | {ok:true, start:number}}
+ * @returns {{ok:false, reason:'MISSING_MEMO_SECTION'}|ReturnType<typeof memoProblem>|{ok:true,start:number}}
  */
 function findMemoSection(lines, source) {
   let start = -1;
-  let ambiguous = false;
+  let ambiguous = -1;
   for (const [index, line] of lines.entries()) {
     if (MEMO_HEADING_PATTERN.test(line)) {
-      if (start >= 0) return { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' };
+      if (start >= 0)
+        return memoProblem(
+          index,
+          'の見出しが重複しています。差分検証メモを一つにまとめてください',
+          'MULTIPLE_MEMO_SECTIONS',
+        );
       if (!MEMO_HEADING_PATTERN.test(source[index]))
-        return { ok: false, reason: 'INVALID_MEMO_TABLE' };
+        return memoProblem(index, 'の見出しからコメントを取り除いてください');
       start = index + 1;
     } else if (
       (ATX_HEADING_PATTERN.test(line) ||
@@ -1064,17 +1205,36 @@ function findMemoSection(lines, source) {
         /^ {0,3}(?:=+|-+)[ \t]*$/.test(lines[index + 1] ?? '')) &&
       containsLabel(line, '差分検証メモ')
     ) {
-      ambiguous = true;
+      const title = line
+        .replace(ATX_HEADING_PATTERN, '')
+        .replace(/\s+#+\s*$/, '');
+      let next = index + 1;
+      while (next < lines.length && !lines[next].trim()) next++;
+      if (
+        competingLabel(title, MEMO_TITLES) ||
+        (TABLE_ROW_LINE_PATTERN.test(lines[next] ?? '') &&
+          isReleaseRecordLine(lines[next]))
+      )
+        ambiguous = index;
     }
   }
+  if (ambiguous >= 0)
+    return memoProblem(
+      ambiguous,
+      'の見出しを確認してください。「### 差分検証メモ」を装飾せず一つだけ置いてください',
+      'INVALID_MEMO_HEADING',
+    );
   if (start < 0) return { ok: false, reason: 'MISSING_MEMO_SECTION' };
-  if (ambiguous) return { ok: false, reason: 'INVALID_MEMO_HEADING' };
   while (start < lines.length && !lines[start].trim()) start++;
-  if (
-    !MEMO_HEADER.test(source[start]) ||
-    !TABLE_DIVIDER.test(source[start + 1])
-  )
-    return { ok: false, reason: 'INVALID_MEMO_TABLE' };
+  if (!MEMO_HEADER.test(source[start] ?? ''))
+    return memoProblem(
+      start,
+      source[start] && !source[start].includes('|')
+        ? 'の説明を表の後に移し、見出し直下に表を置いてください'
+        : 'に列見出し「項目」「内容」をひな形どおりに記入してください',
+    );
+  if (!TABLE_DIVIDER.test(source[start + 1] ?? ''))
+    return memoProblem(start + 1, 'に 2 列の区切り行を記入してください');
   return { ok: true, start: start + 2 };
 }
 
@@ -1105,6 +1265,7 @@ function referenceLabel(label) {
  *         | 'INVALID_MEMO_TABLE'
  *         | 'MULTIPLE_MEMO_SECTIONS'
  *         | 'DUPLICATE_MEMO_ROW',
+ *       diagnostic?: string,
  *     }
  *   | {
  *       ok: true,
@@ -1133,13 +1294,13 @@ export function parseCanonicalPrMemo(body, repoFullName, prNumber) {
   if (typeof body !== 'string' || body.trim().length === 0) {
     return { ok: false, reason: 'EMPTY_PR_BODY' };
   }
-  const { visible, complete, source } = scanVisibleMarkdown(body);
-  if (!complete) return { ok: false, reason: 'INVALID_MEMO_TABLE' };
+  const { visible, diagnostic, source } = scanVisibleMarkdown(body);
+  if (diagnostic) return diagnostic;
   const lines = visible.split('\n');
   const original = source.split('\n');
   const section = findMemoSection(lines, original);
   if (!section.ok) return section;
-  const record = readReleaseRows(lines, original, MEMO_FIELDS, section.start);
+  const record = readReleaseRows(lines, original, section.start);
   if (!record.ok) return record;
   const { rows, notes } = record;
   const lastDeployedSha = readToken(rows.get('前回配信 SHA'));
@@ -1225,7 +1386,8 @@ function parseEvidenceReferences(
       (_, image, label, angled, plain) => {
         if (image || isNoneOrEmptyValue(label)) invalidEvidenceReference = true;
         recordUrl(angled ?? plain);
-        return '\n';
+        // リンクの表示名は隣の角括弧を解釈するときの本文に含める。宛先としては再解釈しない。
+        return ` ${label.replace(/[^\p{L}\p{N}]/gu, '')} `;
       },
     )
     .replace(HTML_TAG, (tag, _close, name) => {
@@ -1251,15 +1413,18 @@ function parseEvidenceReferences(
     const hasText = /[\p{L}\p{N}]/u.test(
       summary.replace(HTML_TAG, '').replace(/\[[^[\]]*\]/g, ''),
     );
-    const plain = summary
-      .replace(/`+[^`]*`+/g, (part) => ' '.repeat(part.length))
-      .replace(/\[[^[\]]*\](?![[(])/g, (raw, offset) => {
-        const label = summary.slice(offset + 1, offset + raw.length - 1);
-        return (hasText || /\s/.test(label) || /^x$/i.test(label)) &&
-          !definitions.has(referenceLabel(label))
-          ? ''
-          : raw;
-      });
+    const outsideCode = summary.replace(
+      /(?<![\\`])(`+)(?!`)[^`]+\1(?!`)/g,
+      (part) => ' '.repeat(part.length),
+    );
+    if (/(?:(?<!&)#|\bGH-)\d+\b/i.test(outsideCode)) return true;
+    const plain = outsideCode.replace(/\[[^[\]]*\](?![[(])/g, (raw, offset) => {
+      const label = summary.slice(offset + 1, offset + raw.length - 1);
+      return (hasText || /\s/.test(label) || /^x$/i.test(label)) &&
+        !definitions.has(referenceLabel(label))
+        ? ''
+        : raw;
+    });
     return plain.includes('[') || /\w+:\/\//.test(plain);
   });
 
@@ -1319,20 +1484,16 @@ export function validateCanonicalMemoContent({ memo }) {
  * @param {string} [expectedHeadSha]
  */
 export function verifyEvidenceCommentBody(body, expectedHeadSha) {
-  const { visible, complete, source } = scanVisibleMarkdown(
+  const { visible, diagnostic, source } = scanVisibleMarkdown(
     typeof body === 'string' ? body : '',
   );
   if (!visible.trim()) return { ok: false, reason: 'EVIDENCE_COMMENT_EMPTY' };
 
-  const record = readReleaseRows(
-    visible.split('\n'),
-    source.split('\n'),
-    COMMENT_FIELDS,
-  );
+  const record = readReleaseRows(visible.split('\n'), source.split('\n'));
   const rows = record.ok ? record.rows : null;
   const headSha = readToken(rows?.get('head SHA'));
   if (
-    !complete ||
+    diagnostic ||
     !rows ||
     !isSha40(headSha) ||
     (expectedHeadSha !== undefined && headSha !== expectedHeadSha) ||
@@ -1386,7 +1547,7 @@ export function matchesEvidenceRun(run, repo, headSha) {
  * @param {{ baseSha: string, headSha: string, holdEventId: string }} expected
  */
 export function evaluateMemoForRelease(parsed, expected) {
-  if (!parsed.ok) return parsed;
+  if (!parsed.ok) return { ok: false, reason: parsed.reason };
   const { memo } = parsed;
   if (memo.decision.startsWith('公開保留'))
     return { ok: false, reason: 'PR_DECISION_HOLD' };

@@ -13,11 +13,14 @@ import {
 } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { fetchCompleteActionsList } from './actions-list.mjs';
 import { fetchLiveDependabotPrContext as defaultFetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
+import { verifyRecoveryReceipt } from './deployment-history.mjs';
 import { evaluateDependabotPolicy } from './lib/dependabot-policy.mjs';
 import {
   assertDeploymentRecords,
+  assertRecoveryObservation,
   DEPLOY_MUTATING_JOB_NAMES,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
@@ -26,15 +29,12 @@ import {
   deriveLiveDeploymentState,
   EXPECTED_WORKER_NAME,
   evaluateCloudflareRecovery,
-  evaluateDeployHoldGate,
-  evaluateGraphqlHoldIssue,
   evaluateManualReconcileOverride,
   evaluateNormalPrRelease,
   evaluateStopConfirmation,
   extractRealCfDeploymentMeta,
   formatSuccessStatusDescription,
   GITHUB_ACTIONS_APP_ID,
-  HOLD_ISSUE_QUERY,
   isSha40,
   PHASE_CF_DISPATCH_STARTED,
   PHASE_PRE_FENCE,
@@ -42,9 +42,9 @@ import {
   parseCloudflareApiPage,
   parseDeploymentPayload,
   parseDeploymentState,
-  parseHoldIssueGraphqlResponse,
   parseStrictIsoMs,
   parseStructuredKeyValues,
+  planDeploymentRecovery,
   REQUIRED_CHECK_NAME,
   selectHighestEligibleCommit,
   selectPendingBaseline,
@@ -52,6 +52,12 @@ import {
   validateStaticAssetsWranglerConfig,
   verifyArtifactManifestBinding,
 } from './lib/deploy-gate.mjs';
+import {
+  evaluateDeployHoldGate,
+  evaluateGraphqlHoldIssue,
+  HOLD_ISSUE_QUERY,
+  parseHoldIssueGraphqlResponse,
+} from './lib/release-hold.mjs';
 import {
   apiFailure,
   compareStrictIso,
@@ -179,7 +185,9 @@ const GATE_DIFF_WATCHED_PATHS = Object.freeze([
   'wrangler.jsonc',
   'scripts/deploy-production.mjs',
   'scripts/actions-list.mjs',
+  'scripts/deployment-history.mjs',
   'scripts/lib/deploy-gate.mjs',
+  'scripts/lib/release-hold.mjs',
   'scripts/lib/release-shared.mjs',
   'scripts/lib/dependabot-policy.mjs',
   'scripts/dependabot-fetch.mjs',
@@ -210,7 +218,12 @@ function defaultCheckNoGateDiff(targetSha, cwd, runGit = defaultGit) {
       cwd,
     );
     return true;
-  } catch {
+  } catch (error) {
+    if (error?.status !== 1) {
+      throw new Error('配信設定/スクリプト変更の比較に失敗しました', {
+        cause: error,
+      });
+    }
     return false;
   }
 }
@@ -534,7 +547,10 @@ export function createDeployProductionCli(overrides = {}) {
         parseHoldIssueGraphqlResponse(response),
         options,
       );
-    } catch {
+    } catch (error) {
+      errorLog(
+        `保留管理 Issue #${issueNum} の取得失敗（${apiFailure(error)}）`,
+      );
       return evaluateGraphqlHoldIssue(null, options);
     }
   }
@@ -586,7 +602,7 @@ export function createDeployProductionCli(overrides = {}) {
       if (cursor) args.push('-f', `cursor=${cursor}`);
       const res = ghJson(args);
       const conn = res?.data?.repository?.deployments;
-      if (!conn || !Array.isArray(conn.nodes)) {
+      if (res?.errors?.length || !conn || !Array.isArray(conn.nodes)) {
         throw new Error('GitHub Deployments の GraphQL 取得に失敗しました');
       }
       for (const node of conn.nodes) {
@@ -609,6 +625,7 @@ export function createDeployProductionCli(overrides = {}) {
       if (nextCursor === null) break;
       cursor = nextCursor;
     }
+    for (const record of all) verifyRecoveryReceipt(repo, record, ghJson);
     return all;
   }
 
@@ -736,6 +753,21 @@ export function createDeployProductionCli(overrides = {}) {
     return latest?.status === 'completed' && latest?.conclusion === 'success';
   }
 
+  /** @param {string} sha @param {string} cwd */
+  function readMergeCommit(sha, cwd) {
+    try {
+      return {
+        firstParentSha: git(['rev-parse', `${sha}^1`], cwd),
+        mergeTreeSha: git(['rev-parse', `${sha}^{tree}`], cwd),
+      };
+    } catch (error) {
+      errorLog(
+        `マージコミットの第一親・tree の取得失敗（${error?.status ?? apiFailure(error)}）`,
+      );
+      return { firstParentSha: null, mergeTreeSha: null };
+    }
+  }
+
   /**
    * @param {string} repo
    * @param {string} commitSha
@@ -744,7 +776,8 @@ export function createDeployProductionCli(overrides = {}) {
     try {
       const commit = ghJson(['api', `repos/${repo}/git/commits/${commitSha}`]);
       return typeof commit?.tree?.sha === 'string' ? commit.tree.sha : null;
-    } catch {
+    } catch (error) {
+      errorLog(`検証対象の Git tree の取得失敗（${apiFailure(error)}）`);
       return null;
     }
   }
@@ -906,15 +939,10 @@ export function createDeployProductionCli(overrides = {}) {
     )
       return null;
 
-    let firstParentSha = null;
-    let mergeTreeSha = null;
-    try {
-      firstParentSha = git(['rev-parse', `${mergeCommitSha}^1`], gitCwd);
-      mergeTreeSha = git(['rev-parse', `${mergeCommitSha}^{tree}`], gitCwd);
-    } catch {
-      firstParentSha = null;
-      mergeTreeSha = null;
-    }
+    const { firstParentSha, mergeTreeSha } = readMergeCommit(
+      mergeCommitSha,
+      gitCwd,
+    );
 
     const headTreeSha = fetchGitCommitTreeSha(repo, prNode.headRefOid);
     const requiredCheckPassed = checkRequiredCiPassed(repo, prNode.headRefOid);
@@ -980,15 +1008,7 @@ export function createDeployProductionCli(overrides = {}) {
       }
       const pr = matching[0];
       if (pr.user?.login === 'dependabot[bot]' && pr.user?.type === 'Bot') {
-        let firstParentSha = null;
-        let mergeTreeSha = null;
-        try {
-          firstParentSha = git(['rev-parse', `${sha}^1`], gitCwd);
-          mergeTreeSha = git(['rev-parse', `${sha}^{tree}`], gitCwd);
-        } catch {
-          firstParentSha = null;
-          mergeTreeSha = null;
-        }
+        const { firstParentSha, mergeTreeSha } = readMergeCommit(sha, gitCwd);
         const headTreeSha = fetchGitCommitTreeSha(repo, pr.head.sha);
         if (
           !isSha40(firstParentSha) ||
@@ -1419,12 +1439,16 @@ export function createDeployProductionCli(overrides = {}) {
           headers: { 'cache-control': 'no-cache' },
         },
       );
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        errorLog(`公開 build-info.json の取得失敗（HTTP ${resp.status}）`);
+        return null;
+      }
       const json = await resp.json();
       return typeof json?.sha === 'string' && json.sha.trim().length > 0
         ? json.sha.trim()
         : null;
-    } catch {
+    } catch (error) {
+      errorLog(`公開 build-info.json の取得失敗（${apiFailure(error)}）`);
       return null;
     }
   }
@@ -2378,7 +2402,8 @@ export function createDeployProductionCli(overrides = {}) {
     return pending;
   }
 
-  async function readLiveBaseline() {
+  /** @param {string[]} targetDeployRequestIds */
+  async function readLiveBaseline(targetDeployRequestIds = []) {
     const accountId = (env.CLOUDFLARE_ACCOUNT_ID ?? '').trim();
     const apiToken = (env.CLOUDFLARE_API_TOKEN ?? '').trim();
     const siteUrl = (env.SITE_URL ?? '').trim();
@@ -2391,7 +2416,7 @@ export function createDeployProductionCli(overrides = {}) {
       accountId,
       apiToken,
       workerName: EXPECTED_WORKER_NAME,
-      targetDeployRequestIds: [],
+      targetDeployRequestIds,
     });
     const sorted = [...cfDeployments].sort(
       (a, b) => compareStrictIso(b.createdOn, a.createdOn) ?? 0,
@@ -2421,7 +2446,7 @@ export function createDeployProductionCli(overrides = {}) {
       );
     }
     const publicBuild = await readBaselinePublicSha(siteUrl);
-    return { current, version, publicBuild };
+    return { current, version, publicBuild, cfDeployments, cfVersions };
   }
 
   async function cmdSeedBaseline() {
@@ -2575,6 +2600,189 @@ export function createDeployProductionCli(overrides = {}) {
     return { liveState, pendingError, historyError };
   }
 
+  /**
+   * @param {string} repo
+   * @param {Record<string,any>|null} payload
+   * @param {string} kind
+   * @param {number} self
+   */
+  function verifyRecoverySource(repo, payload, kind, self) {
+    const runId = payload?.sourceRunId;
+    const jobId = payload?.sourceJobId;
+    if (runId === undefined && jobId === undefined && kind === 'exclude-failed')
+      return;
+    if (!Number.isSafeInteger(runId) || runId < 1 || runId === self)
+      throw new Error('RECOVERY_SOURCE_RUN: 実行元 ID が不正です');
+    const notFound = Symbol('HTTP 404');
+    function read(path, label) {
+      try {
+        return ghJson(['api', `repos/${repo}/actions/${path}`]);
+      } catch (error) {
+        if (kind !== 'duplicate' && isGhHttpStatus(error, 404)) return notFound;
+        throw new Error(`RECOVERY_SOURCE_${label}: ${apiFailure(error)}`, {
+          cause: error,
+        });
+      }
+    }
+    const run = read(`runs/${runId}`, 'RUN');
+    const missing = run === notFound;
+    if (
+      !missing &&
+      (kind === 'missing-run' ||
+        run?.id !== runId ||
+        run.status !== 'completed')
+    ) {
+      throw new Error(
+        'RECOVERY_SOURCE_RUN: 実行元の状態が指定した復旧方法と一致しません',
+      );
+    }
+    if (jobId !== undefined) {
+      if (!Number.isSafeInteger(jobId) || jobId < 1)
+        throw new Error('RECOVERY_SOURCE_JOB: 実行元のジョブ ID が不正です');
+      const job = read(`jobs/${jobId}`, 'JOB');
+      if (
+        !(missing && job === notFound) &&
+        (job?.id !== jobId ||
+          job.run_id !== runId ||
+          job.status !== 'completed')
+      )
+        throw new Error(
+          'RECOVERY_SOURCE_JOB: 実行元のジョブが終了したと確認できません',
+        );
+    }
+    if (!missing) return;
+    // 絞り込み付きの検索は結果に上限がある。全件の取得と、自分の実行が見えていることを別途確かめる。
+    const runs = fetchCompleteActionsList(
+      (page) => {
+        const response = ghJson([
+          'api',
+          `repos/${repo}/actions/runs?per_page=100&page=${page}`,
+        ]);
+        if (!Number.isSafeInteger(response?.total_count))
+          throw new Error('RECOVERY_SOURCE_RUN: total_count が不正です');
+        return response;
+      },
+      'workflow_runs',
+      '復旧時の実行一覧',
+    );
+    if (
+      runs.some((r) => r.id === runId) ||
+      !runs.some(
+        (r) =>
+          r.id === self &&
+          r.status === 'in_progress' &&
+          r.path === '.github/workflows/deploy-production-manual.yml',
+      )
+    ) {
+      throw new Error('RECOVERY_SOURCE_RUN: 実行元の削除を確認できません');
+    }
+  }
+
+  /**
+   * @param {string} repo
+   * @param {ReturnType<typeof fetchReleaseDeployments>} records
+   * @param {string} kind
+   * @param {number|null} id
+   */
+  async function reconcileRecord(repo, records, kind, id) {
+    const plan = planDeploymentRecovery(records, id, kind);
+    if (!plan) {
+      writeGithubOutputs({ outcome: 'noop' });
+      appendSummary([
+        `- Deployment #${id} の復旧記録を確認しました。重複登録はしません。`,
+      ]);
+      return;
+    }
+    const { target, peer } = plan;
+    const self = Number(env.GITHUB_RUN_ID);
+    const reason = env.DEPLOY_REASON?.trim();
+    const description = `v1 recovery=${kind} target=${id} run=${self} reason=${reason}`;
+    if (
+      !Number.isSafeInteger(self) ||
+      self < 1 ||
+      !reason ||
+      /[\r\n\u2028\u2029]/.test(reason) ||
+      description.length > STATUS_DESCRIPTION_MAX_LENGTH
+    )
+      throw new Error(
+        'RECOVERY_INPUT: 実行 ID と根拠を含む 1 行の理由が必要です。監査記録は 140 文字以内にしてください',
+      );
+    const initial = fetchHoldState(repo);
+    if (initial.kind !== 'OPEN')
+      throw new Error('RECOVERY_HOLD: 保留管理 Issue を再オープンしてください');
+    if (!plan.live) checkBaselineHistory(repo, records);
+    verifyRecoverySource(repo, target.payload, kind, self);
+    const observation = await readLiveBaseline(
+      peer ? [target.payload.deployRequestId] : [],
+    );
+    assertRecoveryObservation(plan, observation, {
+      sha: env.TARGET_SHA?.trim(),
+      deploymentId: env.CF_DEPLOYMENT_ID?.trim(),
+      versionId: env.CF_VERSION_ID?.trim(),
+      deployedAt: env.CF_DEPLOYED_AT?.trim(),
+      confirm: env.CONFIRM_NOT_DEPLOYED_ON_CLOUDFLARE === 'true',
+      legacyBuildId: env.LEGACY_BASELINE_BUILD_ID?.trim() ?? '',
+    });
+
+    const active = fetchActiveDeployJobs(repo).filter(
+      (job) =>
+        DEPLOY_MUTATING_JOB_NAMES.includes(job.jobName) &&
+        job.status === 'in_progress',
+    );
+    if (
+      active.length !== 1 ||
+      active[0].runId !== self ||
+      active[0].jobName !== 'deploy' ||
+      active[0].workflowPath !==
+        '.github/workflows/deploy-production-manual.yml'
+    )
+      throw new Error(
+        'RECOVERY_ACTIVE_JOB: 自分以外の配信ジョブがないことを確認できません',
+      );
+    if (!isDeepStrictEqual(fetchReleaseDeployments(repo), records))
+      throw new Error(
+        'RECOVERY_HISTORY_CHANGED: 照合中に配信記録が変わりました',
+      );
+    verifyRecoveryReceipt(repo, target, ghJson, kind);
+    if (peer && peer.latestState !== 'SUCCESS')
+      verifyRecoveryReceipt(repo, peer, ghJson, kind);
+    const gate = evaluateDeployHoldGate({
+      mode: 'rollback',
+      holdState: fetchHoldState(repo),
+      expectedHoldEventId: initial.holdEventId,
+    });
+    if (!gate.ok) throw new Error(`RECOVERY_HOLD: ${gate.reason}`);
+
+    ghSend('POST', `repos/${repo}/deployments/${id}/statuses`, {
+      state: 'failure',
+      auto_inactive: false,
+      description,
+      log_url: `https://github.com/${repo}/actions/runs/${self}`,
+    });
+    const after = fetchGateDeployments(repo);
+    const expected = records.map((record) =>
+      record === target
+        ? { ...target, latestDescription: description, latestState: 'FAILURE' }
+        : record,
+    );
+    if (!isDeepStrictEqual(after, expected))
+      throw new Error(
+        'RECOVERY_READBACK: 監査記録を確認できません。再実行前に最新状態を確認してください',
+      );
+    const { current, version, publicBuild } = observation;
+    appendSummary([
+      `- 復旧対象 #${id} (${kind})、実行元 ${target.payload?.sourceRunId ?? '記録なし'}、復旧 run ${self}、理由 ${reason}`,
+      `- 稼働版 ${current.id} / ${version.versionId} / ${current.createdOn} / ${publicBuild.sha ?? env.LEGACY_BASELINE_BUILD_ID}`,
+      ...(peer
+        ? [
+            `- 残した Deployment #${peer.databaseId} の状態は ${peer.latestState ?? '未記録'} です。未確定なら通常の reconcile で照合してください。`,
+          ]
+        : []),
+      '- 保留を維持し、停止確認を再実行してください。',
+    ]);
+    writeGithubOutputs({ outcome: 'cleared' });
+  }
+
   async function cmdReconcile() {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const accountId = (env.CLOUDFLARE_ACCOUNT_ID ?? '').trim();
@@ -2588,6 +2796,9 @@ export function createDeployProductionCli(overrides = {}) {
     );
 
     const rawDeps = fetchReleaseDeployments(repo);
+    const kind = env.RECOVERY_KIND?.trim() || 'standard';
+    if (kind !== 'standard')
+      return reconcileRecord(repo, rawDeps, kind, targetDeploymentId);
     // 基準登録は配信を行わない。通常配信の「Cloudflare 一致 0 件」は未成立の証明にならない。
     if (
       rawDeps.some(
@@ -2619,7 +2830,7 @@ export function createDeployProductionCli(overrides = {}) {
           ? 'BASELINE_SOURCE_RUN_MISSING'
           : 'BASELINE_SOURCE_RUN_UNAVAILABLE';
         throw new Error(
-          `${reason}: 基準登録 #${pending.databaseId} の実行元 run #${sourceRunId} を取得できません（${missing ? 'HTTP 404' : apiFailure(error)}）。実行元の終了を確認できないため停止を維持します。閲覧権限と run の有無を確認してください。稼働版が同じ場合は元の入力で seed-baseline を再実行できます。`,
+          `${reason}: 基準登録 #${pending.databaseId} の実行元 run #${sourceRunId} を取得できません（${missing ? 'HTTP 404' : apiFailure(error)}）。実行元の終了を確認できないため停止を維持します。閲覧権限と run の有無を確認してください。稼働版が同じ場合は元の入力で seed-baseline を再実行できます。削除が確認できた場合は docs/release-recovery.md の missing-run を参照してください。`,
           { cause: error },
         );
       }
@@ -2793,6 +3004,10 @@ export function createDeployProductionCli(overrides = {}) {
           }
         } catch (error) {
           sourceRunError = `SOURCE_RUN_UNAVAILABLE: ${apiFailure(error)}`;
+          if (isGhHttpStatus(error, 404))
+            appendSummary([
+              '- 削除が確認できた場合は docs/release-recovery.md の missing-run を参照してください。',
+            ]);
         }
       } else {
         sourceRunError = 'SOURCE_RUN_ID_INVALID';
@@ -2856,10 +3071,18 @@ export function createDeployProductionCli(overrides = {}) {
         continue;
       }
 
-      if (sourceRunError && res.action === 'INDETERMINATE') {
+      if (
+        res.action === 'INDETERMINATE' &&
+        (sourceRunError ||
+          statusHistoryFetchError ||
+          res.reason === 'INVALID_DEPLOYMENT_RECORD' ||
+          statusHistory.some(
+            (st) => !['queued', 'in_progress'].includes(st.state.toLowerCase()),
+          ))
+      ) {
         unresolvedRemaining += 1;
         appendSummary([
-          `- Deployment #${dep.databaseId}: 実行元を確認できるまで未配信の確定を止めます (${res.reason})`,
+          `- Deployment #${dep.databaseId}: 実行元と配信履歴を確認できるまで未配信の確定を止めます (${res.reason})`,
         ]);
         continue;
       }
@@ -3082,6 +3305,7 @@ export function createDeployProductionCli(overrides = {}) {
     }
     const deploymentsFetchError = deploymentsError !== null;
     const nowIso = now();
+    const recoveryGuide = `[復旧手順](https://github.com/${repo}/blob/main/docs/release-recovery.md)に従い承認付き \`reconcile\` で対象を照合します。`;
 
     /** @type {string[]} */
     const bodyLines = [];
@@ -3103,6 +3327,7 @@ export function createDeployProductionCli(overrides = {}) {
           `- 未確定 Deployment: ${stop.unresolvedDeploymentIds.length > 0 ? stop.unresolvedDeploymentIds.map((id) => `#${id}`).join(', ') : 'なし'}`,
           `- 実行中 deploy / rollback ジョブ: ${stop.otherActiveJobs.length} 件`,
           '- 進行中の配信結果が確定・記録されるまで停止完了とは扱いません。',
+          `- ジョブ終了後も未確定の記録が残る場合は、${recoveryGuide}`,
         );
       } else if (stop.status === 'NOT_ON_HOLD') {
         const liveState = deploymentsFetchError
@@ -3121,7 +3346,9 @@ export function createDeployProductionCli(overrides = {}) {
           '### 停止確認未確定 (STOP_INDETERMINATE)',
           `- 確認時刻: \`${nowIso}\``,
           `- 理由: \`${stop.reason}\``,
-          '- 保留状態と実行中の処理を確認し、停止確認を再実行してください。',
+          deploymentsError
+            ? `- 配信履歴を取得・検証できません。取得権限と \`production-release\` の履歴を確認します。旧形式の失敗記録が原因なら、${recoveryGuide}`
+            : '- 保留状態と実行中の処理を確認し、停止確認を再実行してください。',
         );
       }
     } else if (eventAction === 'closed') {

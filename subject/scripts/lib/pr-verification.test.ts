@@ -1661,7 +1661,7 @@ v3 の更新です。${extraBody ? `\n\n${extraBody}` : ''}
 `;
 }
 
-describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard, and standalone owner hold comments', () => {
+describe('hold issue evaluation, deployment selection, closing keyword guard, and standalone owner hold comments', () => {
   it('never announces a release from a contradictory ClosedEvent connection', () => {
     const issue = {
       number: 80,
@@ -2820,7 +2820,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
   });
 });
 
-describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy readiness preview', () => {
+describe('releaseContext guide rendering, cumulative impact, and auto-deploy readiness preview', () => {
   const readyReleaseContext: ReleaseContext = {
     repoFullName: 'rymetry/e2e-zero-to-hero',
     holdState: '公開可能',
@@ -2903,6 +2903,35 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
         reasons,
         label: `${label}（理由: ${reasons.join(' / ')}）`,
       });
+    },
+  );
+
+  it.each([
+    ['AMBIGUOUS_DECISION_HISTORY', '「公開保留」で一度保存', '新しい PR'],
+    ['UNPROVABLE_EDIT_HISTORY', '新しい PR', '「公開保留」で一度保存'],
+  ])(
+    'shows the recovery for %s without claiming a valid decision',
+    (reason, action, other) => {
+      const pr = makePr({
+        user: { login: 'rymetry', type: 'User' },
+        body: makeV3PrBody(),
+        audit: { ok: false, reason },
+      });
+      const guide = renderVerificationGuide({
+        pr,
+        releaseContext: readyReleaseContext,
+        evaluation: evaluateVerificationRecords({ pr, comments: [] }),
+        impact: analyzeImpact({
+          prFiles: [],
+          diffStatus: 'ok',
+          chapterOrder: CHAPTER_ORDER,
+        }),
+      });
+      expect(guide).toContain(reason);
+      expect(guide).toContain(action);
+      expect(guide).not.toContain(other);
+      expect(guide).not.toContain('有効な記録を確認済み');
+      expect(guide).toContain('| マージ後の自動配信見込み | マージのみ');
     },
   );
 
@@ -3733,7 +3762,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     ).toMatchObject({
       eligible: false,
       reasons: [
-        'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
+        'PR 本文 24 行目の見出しが重複しています。差分検証メモを一つにまとめてください',
       ],
     });
 
@@ -3773,7 +3802,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     ).toMatchObject({
       eligible: false,
       reasons: [
-        'PR 本文の差分検証メモに重複または装飾した項目があります。見出し直下の表に各項目を一度だけ記入してください',
+        'PR 本文 18 行目の「公開前判定」が重複しています。表に一度だけ記入してください',
       ],
     });
 
@@ -4421,7 +4450,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
         expectedAllowed: false,
         expectedGateReason: 'MULTIPLE_MEMO_SECTIONS',
         expectedReadinessReason:
-          'PR 本文に ### 差分検証メモが複数あるため自動配信対象外（単一セクションへ統合してください）',
+          'PR 本文 24 行目の見出しが重複しています。差分検証メモを一つにまとめてください',
       },
     ];
 
@@ -6580,7 +6609,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       expect(invalidBodyUnderEmptyOwners).toEqual({
         ok: false,
         reason:
-          '参照コメント #issuecomment-7102 の head SHA・公開前必須結果・公開前判定を確認してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+          '参照コメント #issuecomment-7102 の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
       });
     }
 
@@ -7163,7 +7192,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     expect(editedFailedRes).toEqual({
       status: 'invalid',
       reasons: [
-        '参照コメント #issuecomment-7321 の head SHA・公開前必須結果・公開前判定を確認してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+        '参照コメント #issuecomment-7321 の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
       ],
     });
 
@@ -7293,7 +7322,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
       expect(checkCommentBody(7402, body)).toEqual({
         status: 'invalid',
         reasons: [
-          '参照コメント #issuecomment-7402 の head SHA・公開前必須結果・公開前判定を確認してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+          '参照コメント #issuecomment-7402 の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
         ],
       });
       expect(checkCommentBody(7403, boundEvidenceBody(body))).toEqual({
@@ -7305,7 +7334,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     expect(checkCommentBody(7404, held)).toEqual({
       status: 'invalid',
       reasons: [
-        '参照コメント #issuecomment-7404 の head SHA・公開前必須結果・公開前判定を確認してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+        '参照コメント #issuecomment-7404 の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
       ],
     });
 
@@ -7588,6 +7617,115 @@ describe('canonical PR guide', () => {
     });
   };
 
+  it.each([
+    [makeV3PrBody({ holdEventId: '' }), 'missing'],
+    [makeV3PrBody({ decision: '検討中' }), 'missing'],
+    [makeV3PrBody().replace('必須結果 | 合格', '必須結果 | 保留'), 'missing'],
+    [makeV3PrBody({ lastDeployedSha: 'abc' }), 'missing'],
+    [makeV3PrBody({ lastDeployedSha: 'なし' }), 'baseline-pending'],
+    [
+      makeV3PrBody({ decision: '公開保留' }).replace(
+        '必須結果 | 合格',
+        '必須結果 | 未検証',
+      ),
+      'current',
+    ],
+    [
+      makeV3PrBody({ decision: '公開保留' }).replace(
+        '必須結果 | 合格',
+        '必須結果 | 不合格',
+      ),
+      'current',
+    ],
+  ])(
+    'distinguishes the record status of a non-releasable memo (%#)',
+    (body, status) => {
+      const pr = makePr({ body });
+      expect(evaluateVerificationRecords({ pr, comments: [] }).status).toBe(
+        status,
+      );
+      expect(render(body)).not.toContain(
+        '| マージ後の自動配信見込み | 自動配信対象',
+      );
+    },
+  );
+
+  it.each([
+    [`${makeV3PrBody()}| 備考 | 追記 |`, '18 行目', '余分な行'],
+    [makeV3PrBody().replace('| head SHA', '\n| head SHA'), '11 行目', '空行'],
+    [makeV3PrBody().replace('公開可能 |', '公開可能'), '17 行目', '行末'],
+    [
+      makeV3PrBody().replace('### 差分検証メモ', '## 差分検証メモ'),
+      '5 行目',
+      '見出し',
+    ],
+    [
+      makeV3PrBody().replace('差分検証メモ', '**差分検証メモ**'),
+      '5 行目',
+      '見出し',
+    ],
+    [makeV3PrBody().replace('head SHA', 'head　SHA'), '11 行目', '項目名'],
+    [makeV3PrBody().replace('| 内容 |', '| 記入例 |'), '7 行目', '列見出し'],
+    [makeV3PrBody().replace('| --- | --- |', '| -- |'), '8 行目', '区切り行'],
+    [
+      makeV3PrBody().replace('| 項目 |', '補足\n| 項目 |'),
+      '7 行目',
+      '見出し直下',
+    ],
+    [makeV3PrBody({ extraBody: '~~~' }), '5 行目', 'コードフェンス'],
+    [makeV3PrBody({ extraBody: '<!--' }), '5 行目', 'HTML コメント'],
+    [makeV3PrBody({ extraBody: '<details>' }), '5 行目', 'HTML 要素'],
+    [makePrTemplateBody(), '9 行目', '余分な行'],
+    [makeV3PrBody() + makeV3PrBody(), '22 行目', '見出しが重複'],
+  ])(
+    'identifies the source line and fix for invalid syntax (%#)',
+    (body, line, problem) => {
+      const guide = render(body);
+      expect(guide).toContain('| 記録状態 | 書式の修正が必要 |');
+      expect(guide).toContain(`PR 本文 ${line}`);
+      expect(guide).toContain(problem);
+      expect(guide).not.toContain('記録なし');
+      expect(guide).not.toContain('| マージ後の自動配信見込み | 自動配信対象');
+    },
+  );
+
+  it('explains the missing header of a referenced comment', () => {
+    const result = validateReferencedEvidenceComment({
+      commentId: 11,
+      authorLogin: 'rymetry',
+      releaseOwners: ['rymetry'],
+      body: `| head SHA | ${HEAD_1} |\n| 公開前必須結果 | 合格 |`,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain(
+      '列見出し（項目・内容または記入内容）と区切り行',
+    );
+  });
+
+  it('shows the line of a non-binding label outside the record', () => {
+    const guide = render(
+      makeV3PrBody({ extraBody: '| head SHA の一致 | 確認済み |' }),
+    );
+    expect(guide).toContain('PR 本文 5 行目（表の外）');
+    expect(guide).toContain('| マージ後の自動配信見込み | 自動配信対象');
+  });
+
+  it('points to hold requests in notes and outside the memo without stopping deployment', () => {
+    const guide = render(
+      makeV3PrBody({
+        extraBody: 'X-11 が未了のため公開保留',
+        impact: '公開保留とする',
+        result: '再確認が終わるまで公開保留とする',
+        unverified: 'X-11 が未了のため公開保留',
+      }),
+    );
+    expect(guide).toContain('| マージ後の自動配信見込み | 自動配信対象');
+    expect(guide).toContain('PR 本文 5 行目（表の外）');
+    expect(guide).toContain('PR 本文 15 行目（影響範囲と選定理由）');
+    expect(guide).toContain('PR 本文 17 行目（確認結果・証跡リンク）');
+    expect(guide).toContain('PR 本文 18 行目（未検証の必須項目と理由）');
+  });
+
   it.each(['CI は赤のまま', '修正前に失敗し修正後に成功', 'pnpm test 不合格'])(
     'shows the exact free text row for %s without changing the structured decision',
     (result) => {
@@ -7619,7 +7757,7 @@ describe('canonical PR guide', () => {
       `${body}\n\n  ## 参考\n| 影響範囲と選定理由 | 失敗 |`,
     );
     expect(duplicate).toContain(
-      'マージのみ（理由: PR 本文の差分検証メモに重複または装飾した項目があります',
+      'マージのみ（理由: PR 本文 21 行目の「影響範囲と選定理由」は正本の表の外にあります',
     );
     expect(duplicate).not.toContain('行目（影響範囲と選定理由）');
     const guide = render(`${body}\n\n  ## 参考\n| 過去の影響範囲 | 失敗 |`);
@@ -7715,8 +7853,14 @@ describe('canonical PR guide', () => {
     const requests = [
       '公開保留',
       '公開を保留します',
+      '`公開保留` にします',
+      '公開をいったん保留します',
       '本番配信を停止してください',
       '公開取り下げ',
+      '公開可能の判定を取り消します',
+      '公開可能から保留に変更します',
+      '公開を見合わせます',
+      '今回は公開しないでください',
       'デプロイを止めます',
       '自動配信は中止',
       'リリースをキャンセル',
@@ -7727,7 +7871,10 @@ describe('canonical PR guide', () => {
     const notes = [
       '> 公開保留',
       '公開保留ではありません',
+      '公開は保留にしません',
+      '公開保留でしたが解除しました',
       '公開保留を解除しました',
+      '公開保留は解除済みです。予定どおり公開します',
       '公開保留管理 Issue を確認',
       '公開保留の手順',
       '取消しません',
@@ -7761,15 +7908,15 @@ describe('canonical PR guide', () => {
 
   it('never substitutes a legacy matrix, standalone comment, short SHA or update log for a canonical memo', () => {
     const comments = [makeComment({ body: makeV3PrBody() })];
-    for (const body of [
-      '',
-      makeMatrixRecord(),
-      makePrTemplateBody(),
-      makeV3PrBody({ headSha: HEAD_1.slice(0, 7) }),
-      makeV3PrBody() + makeV3PrBody(),
+    for (const [body, status] of [
+      ['', '記録なし'],
+      [makeMatrixRecord(), '記録なし'],
+      [makePrTemplateBody(), '書式の修正が必要'],
+      [makeV3PrBody({ headSha: HEAD_1.slice(0, 7) }), '記録なし'],
+      [makeV3PrBody() + makeV3PrBody(), '書式の修正が必要'],
     ]) {
       const guide = render(body, comments);
-      expect(guide).toContain('| 記録状態 | 記録なし |');
+      expect(guide).toContain(`| 記録状態 | ${status} |`);
       expect(guide).toContain('PR 本文の `### 差分検証メモ` を記入');
       expect(guide).not.toContain(
         '| マージ後の自動配信見込み | 自動配信対象（',

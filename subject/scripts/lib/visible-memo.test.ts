@@ -41,6 +41,115 @@ const ok = { ok: true, reason: 'OK' };
 
 describe('visible release records', () => {
   it.each([
+    '`git rev-parse HEAD | cut -c1-40` で head SHA を確認',
+    'head SHA | 以下に説明する',
+    '## 差分検証メモの書き方',
+    '| head SHA の一致 | 合格 |',
+    '| head SHA 以降の追加コミット | - | 差分確認 | なし | 合格 | EV-0004 |',
+    '| 公開前必須の全観点（結果の集計） | X-01 | 合格 |',
+    '| PR 本文の `公開前判定` 欄 | - | 確認 |',
+    '<Callout>',
+    '<p align="center">\n<img src="image">',
+    '<video>\n<source src="demo">',
+  ])(
+    'keeps unrelated prose and tables separate from the record (%s)',
+    (line) => {
+      expect(check(`${line}\n\n${memo()}`)).toEqual(ok);
+      expect(check(`${memo()}\n\n## 参考\n\n${line}`)).toEqual(ok);
+      expect(verifyEvidenceCommentBody(`${proof}\n\n${line}`)).toEqual(ok);
+      expect(verifyEvidenceCommentBody(`${line}\n\n${proof}`)).toEqual(ok);
+    },
+  );
+
+  it.each([
+    `head SHA | ${'d'.repeat(40)}`,
+    '公開前判定 | 公開保留',
+    '項目 | 内容\n--- | ---\nhead SHA | 別の値',
+  ])('rejects a competing record without outer pipes (%s)', (line) => {
+    expect(check(`${memo()}\n\n${line}`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+    expect(verifyEvidenceCommentBody(`${proof}\n\n${line}`)).toEqual(
+      invalidProof,
+    );
+  });
+
+  it.each(['文書のみ', 'pnpm test 成功', 'なし'])(
+    'keeps an inline comment opener within its note cell (%s)',
+    (value) => {
+      const body = memo().replace(value, 'テンプレートの <!-- を消した');
+      expect(check(body)).toEqual(ok);
+      expect(check(`${body}\n| 公開前判定 | 公開保留 |`)).toEqual({
+        ok: false,
+        reason: 'DUPLICATE_MEMO_ROW',
+      });
+    },
+  );
+
+  it('rejects an extra plain row and hidden columns even in a free text field', () => {
+    expect(check(`${memo()}\n| 備考 | 追記 |`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+    expect(check(memo('結果 <!-- 例 | 追加 --> 成功'))).toEqual({
+      ok: false,
+      reason: 'INVALID_MEMO_TABLE',
+    });
+    expect(check(memo('結果 <!-- 例 \\| 追加 --> 成功'))).toEqual(ok);
+  });
+
+  it.each([
+    '<details><summary>取消済み</summary> 古い記録です。',
+    '前回の記録です。<details>',
+    '<details>取消済み',
+    '<details/>',
+  ])('rejects a record in a disclosure with inline text (%s)', (start) => {
+    const wrap = (body: string) => `${start}\n\n${body}\n\n</details>`;
+    expect(check(wrap(memo()))).toEqual({
+      ok: false,
+      reason: 'INVALID_MEMO_TABLE',
+    });
+    expect(verifyEvidenceCommentBody(wrap(proof))).toEqual(invalidProof);
+    expect(check(`${wrap('前回の記録')}\n\n${memo()}`)).toEqual(ok);
+  });
+
+  it.each(['\r', '\n', '\r\n'])(
+    'does not hide a competing decision across %j line breaks',
+    (nl) => {
+      const cancel = '| 公開前判定 | 公開保留 |';
+      for (const extra of [cancel, `手順 <!--\n\n${cancel}\n\n-->`]) {
+        const append = (body: string) =>
+          `${body}\n\n${extra}`.replaceAll('\n', nl);
+        expect(check(append(memo()))).toMatchObject({ ok: false });
+        expect(verifyEvidenceCommentBody(append(proof))).toEqual(invalidProof);
+      }
+      expect(check(memo().replaceAll('\n', nl))).toEqual(ok);
+    },
+  );
+
+  it.each(['#77', 'owner/site#77', 'GH-77'])(
+    'rejects an unverified issue reference in evidence (%s)',
+    (ref) => {
+      expect(check(memo(`pnpm test 成功 ${ref}`))).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+      });
+      const log = `pnpm test のログ \`${ref}\` が表示された`;
+      expect(check(memo(log))).toEqual(ok);
+      expect(check(memo(`${log} ${ref}`))).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+      });
+      expect(check(memo(`${log} [詳細](https://example.org)`))).toEqual({
+        ok: false,
+        reason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+      });
+      expect(check(`${memo()}\n\n## 参考\n\n${ref}`)).toEqual(ok);
+    },
+  );
+
+  it.each([
     ['<![CDATA[', ']]>'],
     ['<?example', '?>'],
     ['<!DOCTYPE', '>'],
@@ -101,6 +210,8 @@ describe('visible release records', () => {
   );
 
   it.each([
+    `[CI](<${run}>) [PASS]`,
+    `[PASS] [CI](<${run}>)`,
     `[CI]( ${run} )`,
     `[CI]( <${run}> )`,
     `[CI](${run}/job/456#step:1:2)`,
@@ -460,9 +571,10 @@ describe('visible release records', () => {
     expect(verifyEvidenceCommentBody(intro + proof)).toEqual(ok);
   });
 
-  it('refuses a competing decision in a multiline HTML cell', () => {
-    const row =
-      '\n\n<table><tr><td>\n公開前判定\n</td><td>公開保留</td></tr></table>';
+  it.each([
+    '\n\n<table><tr><td>\n公開前判定\n</td><td>公開保留</td></tr></table>',
+    '\n\n<table><tr><td>公開前判定<td>公開保留</tr></table>',
+  ])('refuses a competing decision in an HTML cell (%#)', (row) => {
     expect(check(memo() + row)).toEqual({
       ok: false,
       reason: 'DUPLICATE_MEMO_ROW',

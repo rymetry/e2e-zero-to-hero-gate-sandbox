@@ -14,7 +14,7 @@ on:
           - seed-baseline
           - reconcile
       target_sha:
-        description: '対象 SHA（40 桁。catch-up/early-deploy 空欄時は main HEAD、rollback/seed-baseline は必須）'
+        description: '対象 SHA（40 桁。例外復旧は現在稼働 SHA。catch-up/early-deploy 空欄時は main HEAD、rollback/seed-baseline は必須）'
         type: string
         required: false
         default: ''
@@ -24,17 +24,17 @@ on:
         required: false
         default: ''
       cf_deployed_at:
-        description: 'seed-baseline 時の Cloudflare 実配信時刻（ISO 8601 UTC）'
+        description: 'seed-baseline・例外復旧時の Cloudflare 実配信時刻（ISO 8601 UTC）'
         type: string
         required: false
         default: ''
       cf_version_id:
-        description: 'seed-baseline 時の Cloudflare Worker Version ID'
+        description: 'seed-baseline・例外復旧時の Cloudflare Worker Version ID'
         type: string
         required: false
         default: ''
       cf_deployment_id:
-        description: 'seed-baseline 時の Cloudflare Deployment ID'
+        description: 'seed-baseline・例外復旧時の Cloudflare Deployment ID'
         type: string
         required: false
         default: ''
@@ -53,6 +53,16 @@ on:
         type: boolean
         required: false
         default: false
+      recovery_kind:
+        description: 'reconcile の復旧方法。通常は standard。例外は保留中に対象 ID、理由、稼働 SHA と Cloudflare 各値を指定'
+        type: choice
+        required: false
+        default: standard
+        options:
+          - standard
+          - exclude-failed
+          - missing-run
+          - duplicate
       target_deployment_id:
         description: 'reconcile で未成立の基準登録または未配信を解消する単一 GitHub Deployment ID'
         type: string
@@ -252,6 +262,7 @@ jobs:
           LEGACY_BASELINE_BUILD_ID: ${{ inputs.legacy_baseline_build_id }}
           DEPLOY_REASON: ${{ inputs.reason }}
           CONFIRM_NOT_DEPLOYED_ON_CLOUDFLARE: ${{ inputs.confirm_not_deployed_on_cloudflare }}
+          RECOVERY_KIND: ${{ inputs.recovery_kind }}
           TARGET_DEPLOYMENT_ID: ${{ inputs.target_deployment_id }}
           BUNDLE_DIR: deploy-bundle
           SITE_URL: ${{ vars.SITE_URL }}
