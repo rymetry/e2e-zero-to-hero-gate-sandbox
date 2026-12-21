@@ -1508,13 +1508,6 @@ export function createDeployProductionCli(overrides = {}) {
         `${prefix}INVALID_DEPLOYMENT_ID: GitHub Deployment ID が不正です`,
       );
     }
-    if (
-      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
-      payload.deployMode === 'baseline' &&
-      env.DEPLOY_REASON === 'sandbox-stop-seed'
-    ) {
-      throw new Error('隔離環境で指定された位置の意図的な中断 (seed)');
-    }
     return created.id;
   }
 
