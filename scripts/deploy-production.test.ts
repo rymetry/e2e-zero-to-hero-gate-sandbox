@@ -1943,7 +1943,7 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
       },
     });
     await expect(cli.cmdRollback()).rejects.toThrow(
-      /停止確認.*sandbox-release-22eae19/,
+      /停止確認.*sandbox-audit-15/,
     );
     expect(effects).toEqual([]);
   });
@@ -3869,11 +3869,11 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
         log: () => {},
       });
       await expect(cli.cmdReconcile()).rejects.toThrow(
-        /sandbox-release-22eae19.*配信記録が不正/,
+        /sandbox-audit-15.*配信記録が不正/,
       );
       expect(outputs).toEqual({ outcome: 'indeterminate' });
       await expect(cli.cmdReadonlyReconcile()).rejects.toThrow(
-        /sandbox-release-22eae19.*配信記録が不正/,
+        /sandbox-audit-15.*配信記録が不正/,
       );
       expect(summary.join('\n')).toContain('未確定 Deployment 件数: 取得不可');
       expect(sent).toEqual([]);
@@ -3914,7 +3914,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
         log: () => {},
       });
       await expect(cli.cmdReadonlyReconcile()).rejects.toThrow(
-        /sandbox-release-22eae19.*配信記録が不正/,
+        /sandbox-audit-15.*配信記録が不正/,
       );
       expect(summary.join('\n')).toContain('不正な確定済みレコード');
       expect(summary.join('\n')).toContain(
@@ -3922,7 +3922,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
       );
       summary.length = 0;
       await expect(cli.cmdReconcile()).rejects.toThrow(
-        /sandbox-release-22eae19.*配信記録が不正/,
+        /sandbox-audit-15.*配信記録が不正/,
       );
       expect(outputs).toEqual({ outcome: 'indeterminate' });
       expect(summary.join('\n')).toContain('不正な確定済みレコード');
@@ -3987,7 +3987,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
       appendSummary: (lines) => summary.push(...lines),
     });
     await expect(cli.cmdReconcile()).rejects.toThrow(
-      /sandbox-release-22eae19.*配信記録が不正/,
+      /sandbox-audit-15.*配信記録が不正/,
     );
     expect(sent).toEqual([
       [
