@@ -115,7 +115,7 @@ Cloudflare の配信時刻はミリ秒より細かい桁も含めて比較しま
 - `dependabot-auto-merge.yml` の対象判定、保留中の自動マージ、緊急停止と予約解除・再開、`strict: true` での base・第一親と head・マージ結果の tree 照合
 - `dependabot-skill-sync.yml` の権限分離、実 PR への同期、同期後の最新 head での必須 CI、手動確認の維持
 
-隔離先の Actions ポリシーで `issues`・`workflow_run`・`deployment_status` の対象を確認し、`pr-verification.yml` の起動と案内の更新をイベント別に記録します。通知が来ないときにも定期照合で補えるかを確認します。
+隔離先の Actions ポリシーで `issues`・`workflow_run` の対象を確認し、`pr-verification.yml` の起動と案内の更新をイベント別に記録します。配信記録は [`GITHUB_TOKEN` で書き込む](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)ため、`deployment_status` は起動条件に含めません。配信ワークフローの完了時に再評価し、通知が来ない場合に定期照合で補えるかを確認します。
 
 `wrangler deploy --tag --message` と `wrangler rollback --message` の注釈が Cloudflare 実配信 API に保存され、要求 ID、対象 Version ID、実配信時刻が復旧条件に従って照合できることを確認します。モック・モデル検証、ローカル検証、`--dry-run`、実際の隔離リポジトリのワークフロー実行は各区分で区別して記録します。導入前の独立レビュー時点では、上記の実ワークフロー 5 本の実行と、Cloudflare 実配信における注釈の保持は未検証です。各実行結果を得るまでは未検証とします。
 
@@ -199,7 +199,6 @@ policy_id=$(gh api -X POST repos/rymetry/e2e-zero-to-hero/actions/policies --jq 
           "issue_comment",
           "issues",
           "workflow_run",
-          "deployment_status",
           "push",
           "schedule",
           "workflow_dispatch"

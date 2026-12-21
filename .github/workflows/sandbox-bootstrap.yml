@@ -1,0 +1,56 @@
+name: Sandbox initial asset
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  deployments: read
+
+jobs:
+  bootstrap:
+    if: github.repository == 'rymetry/e2e-zero-to-hero-gate-sandbox' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: production-deploy
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26
+      - run: pnpm --dir .github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: 隔離先だけに初期ページを用意する
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/issues/7" --jq .state)" = open
+          test "$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=sandbox-release-3207501" --jq length)" = 0
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          jq -e '.name == "e2e-zero-to-hero-gate-sandbox" and .workers_dev == true and .assets.directory == "./dist" and (keys - ["$schema","name","compatibility_date","assets","workers_dev","preview_urls","previews","observability"] == [])' wrangler.jsonc
+          node scripts/write-build-info.mjs
+          echo '<!doctype html><meta name="robots" content="noindex"><title>Release test</title>Sandbox baseline' > dist/index.html
+          .github/wrangler/node_modules/.bin/wrangler deploy --dry-run --config wrangler.jsonc --assets dist
+      - name: 未配信の専用 Worker だけに初回配信する
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          base="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/e2e-zero-to-hero-gate-sandbox"
+          for resource in deployments versions; do
+            printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" | curl --silent --show-error --fail --config - "$base/$resource" |
+              jq -e '.success and ((.result.deployments // .result.items // .result) == [])'
+          done
+          req="seed-$GITHUB_RUN_ID"
+          .github/wrangler/node_modules/.bin/wrangler deploy --config wrangler.jsonc --assets dist --tag "$req" --message "deployRequestId=$req mode=forward targetSha=$GITHUB_SHA"
