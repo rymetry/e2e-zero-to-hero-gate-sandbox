@@ -24,7 +24,7 @@
     "pagefind": "^1.6.0",
     "typescript": "^6.0.3",
     "vitest": "^5",
-    "wrangler": "^4.171.0",
+    "wrangler": "^4.176.0",
     "zod": "^4.6.7"
   },
   "pnpm": {
