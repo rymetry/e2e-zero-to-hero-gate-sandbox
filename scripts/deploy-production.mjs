@@ -2010,6 +2010,14 @@ export function createDeployProductionCli(overrides = {}) {
       description: `v1 phase=${PHASE_PRE_FENCE}`,
     });
 
+    if (
+      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
+      deployMode === 'early-deploy' &&
+      env.DEPLOY_REASON === 'sandbox-stop-before'
+    ) {
+      throw new Error('隔離環境で指定された位置の意図的な中断 (before)');
+    }
+
     // Dekker フェンス: queued 永続化後に保留管理 Issue をライブ再読込する
     const fenceHold = fetchHoldState(repo);
     const fenceGate = evaluateDeployHoldGate({
@@ -2053,6 +2061,14 @@ export function createDeployProductionCli(overrides = {}) {
       '--message',
       `deployRequestId=${deployRequestId} mode=${deployMode} targetSha=${targetSha}`,
     ]);
+
+    if (
+      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
+      deployMode === 'early-deploy' &&
+      env.DEPLOY_REASON === 'sandbox-stop-after'
+    ) {
+      throw new Error('隔離環境で指定された位置の意図的な中断 (after)');
+    }
 
     // 7. Cloudflare REST API から実配信を一意照合して success 記録
     const { cfDeployments, cfVersions } = await fetchCloudflareState({
