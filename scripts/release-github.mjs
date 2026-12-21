@@ -174,12 +174,15 @@ export function checkRequiredCiPassed(repo, headSha, gh) {
   );
   let latest;
   for (const run of checks) {
+    // check_name と SHA を指定した照会。識別できない行を無視すると古い成功が残る。
     if (
       run.name !== REQUIRED_CHECK_NAME ||
-      run.app?.id !== GITHUB_ACTIONS_APP_ID ||
-      run.head_sha !== headSha
+      run.head_sha !== headSha ||
+      !Number.isSafeInteger(run.app?.id) ||
+      run.app.id < 1
     )
-      continue;
+      return false;
+    if (run.app.id !== GITHUB_ACTIONS_APP_ID) continue;
     if (!latest || run.id > latest.id) latest = run;
   }
   return latest?.status === 'completed' && latest.conclusion === 'success';

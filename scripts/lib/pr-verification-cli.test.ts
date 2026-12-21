@@ -152,7 +152,7 @@ case "$2" in
         printf '%s\\n' '{"data":{"repository":{"pullRequest":${JSON.stringify(audit)}}}}' ;;
       *) echo '{"data":{"repository":{"deployments":{"pageInfo":{"hasNextPage":false},"nodes":${JSON.stringify([...otherDeployments, history])}}}}}' ;;
     esac ;;
-  */check-runs*) echo '{"check_runs":[{"id":1,"name":"check","head_sha":"${prs[0].head.sha}","app":{"id":15368},"status":"completed","conclusion":"success"}]}' ;;
+  */check-runs*) echo '{"total_count":1,"check_runs":[{"id":1,"name":"check","head_sha":"${prs[0].head.sha}","app":{"id":15368},"status":"completed","conclusion":"success"}]}' ;;
   *page=2) echo '[]' ;;
   */pulls\\?state=open*) printf '%s\\n' '${JSON.stringify(targets)}' ;;
   ${targets.map((pr) => `*/pulls/${pr.number}) printf '%s\\n' '${JSON.stringify(pr)}' ;;`).join('\n  ')}

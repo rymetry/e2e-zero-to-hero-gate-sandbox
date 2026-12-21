@@ -1508,13 +1508,6 @@ export function createDeployProductionCli(overrides = {}) {
         `${prefix}INVALID_DEPLOYMENT_ID: GitHub Deployment ID が不正です`,
       );
     }
-    if (
-      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
-      payload.deployMode === 'baseline' &&
-      env.DEPLOY_REASON === 'sandbox-stop-seed'
-    ) {
-      throw new Error('隔離環境で指定された位置の意図的な中断 (seed)');
-    }
     return created.id;
   }
 
@@ -1529,13 +1522,6 @@ export function createDeployProductionCli(overrides = {}) {
   // queued と保留の再確認が済んだ後だけ呼ぶ。送信前に中断復旧の境界を永続化する。
   async function dispatchAndVerify(repo, deployment, auth, args) {
     const { databaseId, deployRequestId, deployMode, targetSha } = deployment;
-    if (
-      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
-      deployMode === 'early-deploy' &&
-      env.DEPLOY_REASON === 'sandbox-stop-before'
-    ) {
-      throw new Error('隔離環境で指定された位置の意図的な中断 (before)');
-    }
     const phase = `v1 phase=${PHASE_CF_DISPATCH_STARTED}`;
     postStatus(repo, databaseId, 'in_progress', phase);
     execWrangler([
@@ -1544,13 +1530,6 @@ export function createDeployProductionCli(overrides = {}) {
       `deployRequestId=${deployRequestId} mode=${deployMode} targetSha=${targetSha}`,
     ]);
 
-    if (
-      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
-      deployMode === 'early-deploy' &&
-      env.DEPLOY_REASON === 'sandbox-stop-after'
-    ) {
-      throw new Error('隔離環境で指定された位置の意図的な中断 (after)');
-    }
     const observed = await fetchCloudflareState({
       ...auth,
       workerName: EXPECTED_WORKER_NAME,

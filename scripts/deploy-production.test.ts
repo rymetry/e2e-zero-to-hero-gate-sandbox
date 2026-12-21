@@ -3762,7 +3762,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
           return { tree: { sha: 'a'.repeat(40) } };
         }
         if (query.includes('/check-runs')) {
-          return { check_runs: [] };
+          return { total_count: 0, check_runs: [] };
         }
         throw new Error(`Unexpected ghJson: ${query}`);
       },
@@ -9005,6 +9005,7 @@ describe('Forward release', () => {
           return { tree: { sha: firstTree } };
         if (query.includes(`/commits/${firstHead}/check-runs?`))
           return {
+            total_count: 1,
             check_runs: [
               {
                 id: 497,
@@ -9020,6 +9021,7 @@ describe('Forward release', () => {
           return { tree: { sha: treeSha } };
         if (query.includes(`/commits/${SHA_OTHER}/check-runs?`))
           return {
+            total_count: 1,
             check_runs: [
               {
                 id: 498,
@@ -9327,7 +9329,8 @@ it.each([true, false])(
           ];
         if (q.includes('/git/commits/'))
           return { tree: { sha: equal ? SHA_PREV : SHA_OTHER } };
-        if (q.includes('/check-runs?')) return { check_runs: [] };
+        if (q.includes('/check-runs?'))
+          return { total_count: 0, check_runs: [] };
         throw new Error(q);
       },
       git(args) {
