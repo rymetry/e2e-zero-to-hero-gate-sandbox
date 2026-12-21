@@ -2337,8 +2337,9 @@ export function createDeployProductionCli(overrides = {}) {
    * @param {ReturnType<typeof fetchReleaseDeployments>} records
    * @param {string} kind
    * @param {number|null} id
+   * @param {boolean} confirm
    */
-  async function reconcileRecord(repo, records, kind, id) {
+  async function reconcileRecord(repo, records, kind, id, confirm) {
     const plan = planDeploymentRecovery(records, id, kind);
     if (!plan) {
       writeGithubOutputs({ outcome: 'noop' });
@@ -2347,11 +2348,6 @@ export function createDeployProductionCli(overrides = {}) {
       ]);
       return;
     }
-    const confirm = env.CONFIRM_NOT_DEPLOYED_ON_CLOUDFLARE === 'true';
-    if (confirm && (kind === 'exclude-failed' || !plan.live))
-      throw new Error(
-        'RECOVERY_CONFIRM: 失敗記録の除外と基準登録の復旧では confirm_not_deployed_on_cloudflare を false にしてください',
-      );
     const { target, peer } = plan;
     const self = Number(env.GITHUB_RUN_ID);
     const reason = env.DEPLOY_REASON?.trim();
@@ -2456,18 +2452,27 @@ export function createDeployProductionCli(overrides = {}) {
 
     const rawDeps = fetchReleaseDeployments(repo);
     const kind = env.RECOVERY_KIND?.trim() || 'standard';
+    // 基準登録は配信を行わない。Cloudflare での未配信確認は通常配信・切り戻しだけに使う。
+    const baseline = rawDeps.some(
+      (dep) =>
+        (dep.payload?.deployMode === 'baseline' ||
+          dep.payload?.deployRequestId?.startsWith?.('baseline-')) &&
+        (dep.databaseId === targetDeploymentId ||
+          !['SUCCESS', 'FAILURE'].includes(dep.latestState)),
+    );
+    if (confirmNotDeployed && (kind === 'exclude-failed' || baseline))
+      throw new Error(
+        'RECOVERY_CONFIRM: 失敗記録の除外と基準登録の復旧では confirm_not_deployed_on_cloudflare を false にしてください',
+      );
     if (kind !== 'standard')
-      return reconcileRecord(repo, rawDeps, kind, targetDeploymentId);
-    // 基準登録は配信を行わない。通常配信の「Cloudflare 一致 0 件」は未成立の証明にならない。
-    if (
-      rawDeps.some(
-        (dep) =>
-          (dep.payload?.deployMode === 'baseline' ||
-            dep.payload?.deployRequestId?.startsWith?.('baseline-')) &&
-          (dep.databaseId === targetDeploymentId ||
-            !['SUCCESS', 'FAILURE'].includes(dep.latestState)),
-      )
-    ) {
+      return reconcileRecord(
+        repo,
+        rawDeps,
+        kind,
+        targetDeploymentId,
+        confirmNotDeployed,
+      );
+    if (baseline) {
       const pending = checkBaselineHistory(repo, rawDeps);
       if (
         !pending ||
