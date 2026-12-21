@@ -383,7 +383,7 @@ function resolveTargetMetadataAnomaly(target) {
 }
 
 /**
- * GitHub Deployments（`sandbox-audit-15`・`deploy-record-v2`）から、
+ * GitHub Deployments（`sandbox-539ca95`・`deploy-record-v2`）から、
  * 観点 18 リマインドの対象となる実配信成功イベント一覧を決定論的に構築する。
  * 成功以外の状態（in_progress / queued / pending / failure / error 等）、
  * `deployMode === 'baseline'`、`notifyPostDeploy === false`、

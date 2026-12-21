@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// GitHub Deployments（environment: sandbox-audit-15 / schema: deploy-record-v2）の実配信成功履歴を基準に、
+// GitHub Deployments（environment: sandbox-539ca95 / schema: deploy-record-v2）の実配信成功履歴を基準に、
 // 配信後の公開環境確認（第 12 節・観点 18）リマインドを単一追跡 Issue へ 1 件ずつ収束させる。
 
 import { execFileSync } from 'node:child_process';

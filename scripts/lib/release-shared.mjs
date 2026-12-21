@@ -1,7 +1,7 @@
 // 公開判定・配信履歴の共通ドメイン定義（deploy-gate / pr-verification / post-deploy-reminder の単一正本）。
 // 外部 I/O を持たず、PR 案内・本番配信ゲート・配信後リマインドで同一の解釈を保証する。
 
-export const DEPLOY_RECORD_ENVIRONMENT = 'sandbox-audit-15';
+export const DEPLOY_RECORD_ENVIRONMENT = 'sandbox-539ca95';
 export const DEPLOY_RECORD_SCHEMA = 'deploy-record-v2';
 
 const SHA40_PATTERN = /^[0-9a-f]{40}$/;
@@ -472,7 +472,7 @@ export function evaluateHoldIssue(
 }
 
 /**
- * `sandbox-audit-15` Deployment から Cloudflare 実配信時刻（`cfDeployedAt`）と識別子だけを抽出する。
+ * `sandbox-539ca95` Deployment から Cloudflare 実配信時刻（`cfDeployedAt`）と識別子だけを抽出する。
  * GitHub 側の登録時刻（`createdAt` / `latestStatusCreatedAt`）へは一切代替しない。
  * `baseline` の `payload.cfDeployedAt` フォールバックは `latestDescription` が空または欠損のときだけ許可し、
  * 非空の `latestDescription` が不正な場合はフェイルクローズ（全項目 `null`）とする。
