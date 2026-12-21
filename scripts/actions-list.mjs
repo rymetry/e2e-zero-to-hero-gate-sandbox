@@ -17,7 +17,7 @@ export function fetchCompleteActionsList(fetchPage, key, label) {
         `${label}応答が配列ではありません (page=${page})`,
       );
     }
-    if (Object.hasOwn(response, 'total_count')) {
+    if (key === 'check_runs' || Object.hasOwn(response, 'total_count')) {
       const count = response.total_count;
       if (
         !Number.isSafeInteger(count) ||

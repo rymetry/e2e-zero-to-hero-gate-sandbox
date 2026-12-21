@@ -3123,15 +3123,20 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       conclusion: 'success',
     };
     expect(
-      checkCurrentHead(HEAD_1, repoFullName, () => ({ check_runs: [check] })),
+      checkCurrentHead(HEAD_1, repoFullName, () => ({
+        total_count: 1,
+        check_runs: [check],
+      })),
     ).toBe(true);
     expect(
       checkCurrentHead(HEAD_1, repoFullName, () => ({
+        total_count: 2,
         check_runs: [check, { ...check, id: 4, conclusion: 'failure' }],
       })),
     ).toBe(false);
     expect(
       checkCurrentHead(HEAD_1, repoFullName, () => ({
+        total_count: 1,
         check_runs: [{ ...check, head_sha: HEAD_2 }],
       })),
     ).toBe(false);
@@ -3146,6 +3151,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     };
     const passed = (id: number | undefined) =>
       checkCurrentHead(HEAD_1, 'owner/site', () => ({
+        total_count: 2,
         check_runs: [
           { ...check, id, conclusion: 'failure' },
           { ...check, id: 2, conclusion: 'success' },
@@ -3156,6 +3162,40 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     expect(passed(0)).toBe(false);
     expect(passed(2)).toBe(false);
   });
+
+  it.each(['name', 'app', 'head_sha', 'total_count'] as const)(
+    'never falls back to an older success when the check response lacks %s',
+    (field) => {
+      const check = {
+        name: 'check',
+        head_sha: HEAD_1,
+        app: { id: 15368 },
+        status: 'completed',
+        id: 1,
+        conclusion: 'success',
+      };
+      const failed: Record<string, unknown> = {
+        ...check,
+        id: 2,
+        conclusion: 'failure',
+      };
+      const response: Record<string, unknown> = {
+        total_count: 2,
+        check_runs: [check, failed],
+      };
+      const passed = () =>
+        checkCurrentHead(HEAD_1, 'owner/site', () => response);
+      failed.app = { id: 23456 };
+      expect(passed()).toBe(true);
+      if (field === 'total_count') {
+        delete response.total_count;
+      } else {
+        failed.app = check.app;
+        delete failed[field];
+      }
+      expect(passed()).toBe(false);
+    },
+  );
 
   it('rejects a later failed check and truncated pages when auditing the current head', () => {
     const check = {

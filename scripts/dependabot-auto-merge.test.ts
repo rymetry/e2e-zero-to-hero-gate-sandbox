@@ -775,6 +775,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
               };
             if (path.includes('/check-runs'))
               return {
+                total_count: 1,
                 check_runs: [
                   {
                     id: 9001,
@@ -1640,6 +1641,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
         }
         if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
           return {
+            total_count: 1,
             check_runs: [
               {
                 id: 9001,
@@ -1716,6 +1718,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           }
           if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
             return {
+              total_count: 1,
               check_runs: [
                 {
                   id,
@@ -1809,7 +1812,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           }
           if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
             checkRunsCalled = true;
-            return { check_runs: [] };
+            return { total_count: 0, check_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -1900,6 +1903,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
             checkRunsCalled = true;
             return {
+              total_count: 1,
               check_runs: [
                 {
                   id: 9011,
