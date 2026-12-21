@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  assertRecoveryObservation,
+  assertRecoveryStatuses,
   DEPLOY_MUTATING_JOB_NAMES,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
@@ -28,9 +30,12 @@ import {
   parseDeploymentPayload,
   parseStrictIsoMs,
   parseStructuredKeyValues,
+  planDeploymentRecovery,
   REQUIRED_CHECK_NAME,
+  recoveryReceipt,
   resolveExplicitDecisionTimestamp,
   selectHighestEligibleCommit,
+  selectPendingBaseline,
   stripVisibleMarkdownIgnoredRegions,
   TEMPLATE_PLACEHOLDER_PATTERN,
   validateCanonicalMemoContent,
@@ -8612,5 +8617,384 @@ describe('Manual operation input guards', () => {
       allowed: false,
       reason,
     });
+  });
+});
+
+describe('recovery of an interrupted first rollout', () => {
+  const deployedAt = '2026-12-19T00:00:00.123456Z';
+  const baseline = {
+    databaseId: 1,
+    environment: DEPLOY_RECORD_ENVIRONMENT,
+    sha: SHA_A,
+    latestState: 'SUCCESS',
+    latestDescription: `v1 at=${deployedAt} ver=v1 dep=d1`,
+    payload: {
+      schema: DEPLOY_RECORD_SCHEMA,
+      deployMode: 'baseline',
+      targetSha: SHA_A,
+      deployRequestId: `baseline-${SHA_A.slice(0, 12)}`,
+      sourceRunId: 3,
+      claimedAt: deployedAt,
+      cfDeploymentId: 'd1',
+      cfVersionId: 'v1',
+      cfDeployedAt: '2026-12-19T09:00:00.1234560+09:00',
+      baseDeployedSha: null,
+      preReleaseDecision: '未確認',
+      notifyPostDeploy: false,
+      baselineShaVerification: 'legacy-build-record',
+      legacyBuildInfoEvidence: 'http-404',
+      legacyBaselineBuildId: 'build_42',
+      reason: 'Workers Builds で照合済み',
+    },
+  };
+  const target = {
+    databaseId: 2,
+    environment: DEPLOY_RECORD_ENVIRONMENT,
+    sha: SHA_B,
+    latestState: null,
+    latestDescription: null,
+    payload: {
+      schema: DEPLOY_RECORD_SCHEMA,
+      deployMode: 'forward',
+      deployRequestId: 'req-2',
+      targetSha: SHA_B,
+      sourceRunId: 1,
+      sourceJobId: 1,
+      claimedAt: '2026-12-19T00:00:00.123457Z',
+      baseDeployedSha: SHA_A,
+    },
+  };
+  const observed = {
+    current: { id: 'd1', createdOn: deployedAt },
+    version: { versionId: 'v1' },
+    publicBuild: { sha: null, legacy: 'http-404' },
+    cfVersions: [{ id: 'v1' }],
+    cfDeployments: [{ id: 'd1', message: null }],
+  };
+  const input = {
+    sha: SHA_A,
+    deploymentId: 'd1',
+    versionId: 'v1',
+    deployedAt,
+    confirm: true,
+    legacyBuildId: 'build_42',
+  };
+
+  function recovery(record = baseline) {
+    const plan = planDeploymentRecovery([target, record], 2, 'missing-run');
+    if (!plan) throw new Error('復旧対象がありません');
+    return plan;
+  }
+
+  it('accepts the same instant at a different offset, up to one microsecond before the request', () => {
+    expect(
+      assertRecoveryObservation(recovery(), observed, input),
+    ).toBeUndefined();
+    const seed = { ...baseline, latestState: null, latestDescription: null };
+    expect(selectPendingBaseline([seed])).toEqual(seed);
+    expect(() =>
+      selectPendingBaseline([
+        {
+          ...seed,
+          payload: {
+            ...seed.payload,
+            claimedAt: '2026-12-19T00:00:00.123455Z',
+          },
+        },
+      ]),
+    ).toThrow('BASELINE_ALREADY_REGISTERED');
+  });
+
+  it.each([
+    { baselineShaVerification: 'public-build-info' },
+    { legacyBuildInfoEvidence: 'root-html' },
+    { legacyBaselineBuildId: 'build_43' },
+    { cfDeploymentId: 'd2' },
+    { cfVersionId: 'v2' },
+    { cfDeployedAt: '2026-12-19T00:00:00.123455Z' },
+  ])(
+    'checks baseline evidence even when the success status matches (%j)',
+    (patch) => {
+      const plan = recovery({
+        ...baseline,
+        payload: { ...baseline.payload, ...patch },
+      });
+      expect(() => assertRecoveryObservation(plan, observed, input)).toThrow(
+        'RECOVERY_LIVE_MISMATCH',
+      );
+    },
+  );
+
+  it.each([
+    `v1 at=${deployedAt} ver=v2 dep=d1`,
+    `v1 at=${deployedAt} ver=v1 dep=d2`,
+    'v1 at=2026-12-19T00:00:00.123455Z ver=v1 dep=d1',
+  ])(
+    'checks the success status independently of the baseline payload (%s)',
+    (latestDescription) => {
+      const plan = recovery({ ...baseline, latestDescription });
+      expect(() => assertRecoveryObservation(plan, observed, input)).toThrow(
+        'RECOVERY_LIVE_MISMATCH',
+      );
+    },
+  );
+
+  it.each(['.id', 'id.'])(
+    'rejects an invalid legacy build ID before registration (%s)',
+    (legacyBuildId) => {
+      const seed = { ...baseline, latestState: null, latestDescription: null };
+      const plan = planDeploymentRecovery([seed], 1, 'missing-run');
+      if (!plan) throw new Error('基準登録の復旧対象がありません');
+      expect(() =>
+        assertRecoveryObservation(plan, observed, { ...input, legacyBuildId }),
+      ).toThrow('RECOVERY_LIVE_MISMATCH');
+    },
+  );
+
+  it('rejects an ambiguous version, another live SHA, or any trace of the request', () => {
+    const plan = recovery();
+    const cfVersions = [{ id: 'v1' }, { id: 'v1' }];
+    expect(() =>
+      assertRecoveryObservation(plan, { ...observed, cfVersions }, input),
+    ).toThrow('RECOVERY_LIVE_MISMATCH');
+    expect(() =>
+      assertRecoveryObservation(plan, observed, { ...input, sha: SHA_C }),
+    ).toThrow('RECOVERY_LIVE_MISMATCH');
+    const cfDeployments = [
+      ...observed.cfDeployments,
+      { message: 'deployRequestId=req-2' },
+    ];
+    expect(() =>
+      assertRecoveryObservation(plan, { ...observed, cfDeployments }, input),
+    ).toThrow('RECOVERY_CF_CONFLICT');
+  });
+
+  it.each([{ baseDeployedSha: SHA_C }, { claimedAt: deployedAt }])(
+    'requires the same live base strictly before the request (%j)',
+    (patch) => {
+      const claim = { ...target, payload: { ...target.payload, ...patch } };
+      const plan = planDeploymentRecovery([claim, baseline], 2, 'missing-run');
+      if (!plan) throw new Error('復旧対象がありません');
+      expect(() => assertRecoveryObservation(plan, observed, input)).toThrow(
+        'RECOVERY_CF_CONFLICT',
+      );
+    },
+  );
+
+  it('allows only the pending twin to survive duplicate recovery', () => {
+    const peer = { ...target, databaseId: 3 };
+    const records = [target, peer, baseline];
+    expect(planDeploymentRecovery(records, 2, 'duplicate')?.peer).toEqual(peer);
+    const unrelated = {
+      ...target,
+      databaseId: 4,
+      payload: { ...target.payload, deployRequestId: 'other' },
+    };
+    expect(() =>
+      planDeploymentRecovery([...records, unrelated], 2, 'duplicate'),
+    ).toThrow('RECOVERY_CONFLICT');
+  });
+
+  it.each([
+    { sourceRunId: 0 },
+    { sourceJobId: 0 },
+    { claimedAt: 'invalid' },
+    { deployRequestId: ' invalid' },
+    { deployRequestId: 'invalid ' },
+    { deployRequestId: 12 },
+    { deployMode: 'unknown' },
+  ])('requires a complete pending request (%j)', (patch) => {
+    const invalid = { ...target, payload: { ...target.payload, ...patch } };
+    expect(() =>
+      planDeploymentRecovery([invalid, baseline], 2, 'missing-run'),
+    ).toThrow('RECOVERY_CONFLICT');
+  });
+
+  it.each([
+    { sourceJobId: 2 },
+    { deployMode: 'catch-up' },
+    { claimedAt: deployedAt },
+    { rollbackToVersionId: 'v0' },
+    { baseDeployedSha: SHA_C },
+  ])('requires the same request on the remaining duplicate (%j)', (patch) => {
+    const peer = {
+      ...target,
+      databaseId: 3,
+      payload: { ...target.payload, ...patch },
+    };
+    expect(() =>
+      planDeploymentRecovery([target, peer, baseline], 2, 'duplicate'),
+    ).toThrow('RECOVERY_CONFLICT');
+  });
+
+  it.each(['INACTIVE', 'ERROR', 'FAILURE'])(
+    'excludes only malformed terminal records (%s)',
+    (latestState) => {
+      const failed = { ...target, latestState };
+      const invalid = {
+        ...failed,
+        payload: { ...failed.payload, schema: 'old' },
+      };
+      const plan = planDeploymentRecovery(
+        [invalid, baseline],
+        2,
+        'exclude-failed',
+      );
+      if (!plan) throw new Error('復旧対象がありません');
+      expect(assertRecoveryObservation(plan, observed, input)).toBeUndefined();
+      expect(() =>
+        planDeploymentRecovery([failed, baseline], 2, 'exclude-failed'),
+      ).toThrow('RECOVERY_CONFLICT');
+      expect(() =>
+        planDeploymentRecovery(
+          [invalid, target, baseline],
+          2,
+          'exclude-failed',
+        ),
+      ).toThrow('RECOVERY_TARGET');
+      expect(() =>
+        planDeploymentRecovery([invalid], 2, 'exclude-failed'),
+      ).toThrow('RECOVERY_CONFLICT');
+      const pending = { ...target, databaseId: 3 };
+      expect(() =>
+        planDeploymentRecovery(
+          [invalid, pending, baseline],
+          2,
+          'exclude-failed',
+        ),
+      ).toThrow('RECOVERY_CONFLICT');
+    },
+  );
+
+  it('does not combine incomplete deployment metadata with the baseline payload', () => {
+    const { payload } = baseline;
+    for (const [deployMode, latestDescription] of [
+      ['forward', ''],
+      ['baseline', 'v1 probe=match'],
+    ]) {
+      expect(
+        extractRealCfDeploymentMeta({ deployMode, latestDescription, payload }),
+      ).toEqual({
+        cfDeployedAt: null,
+        cfDeployedMs: null,
+        cfVersionId: null,
+        cfDeploymentId: null,
+        liveProbeStatus: latestDescription ? 'match' : null,
+      });
+    }
+  });
+});
+
+describe('audited deployment history', () => {
+  const record = {
+    databaseId: 37,
+    environment: DEPLOY_RECORD_ENVIRONMENT,
+    sha: SHA_A,
+    payload: { deployMode: 'forward' },
+    latestState: 'FAILURE',
+    latestDescription:
+      'v1 recovery=missing-run target=37 run=81 reason=調査済み',
+  };
+  const receipt = {
+    state: 'failure',
+    description: record.latestDescription,
+    creator: { login: 'github-actions[bot]' },
+    log_url: `https://github.com/${REPO}/actions/runs/81`,
+  };
+  const queued = { state: 'queued', description: 'v1 phase=pre-fence' };
+  const started = {
+    state: 'in_progress',
+    description: 'v1 phase=cf-dispatch-started',
+  };
+
+  it('requires a failure with exactly one bounded receipt', () => {
+    const full = {
+      ...record,
+      latestDescription: record.latestDescription.padEnd(140, 'x'),
+    };
+    expect(recoveryReceipt(full)).toEqual({ kind: 'missing-run', run: '81' });
+    expect(recoveryReceipt({ ...record, latestState: 'SUCCESS' })).toBeNull();
+    for (const latestDescription of [
+      `${full.latestDescription}x`,
+      `prefix ${record.latestDescription}`,
+      record.latestDescription.replace('missing-run', 'unknown'),
+      record.latestDescription.replace('target=37', 'target=73'),
+      record.latestDescription.replace('run=81', 'run=9007199254740992'),
+      `${record.latestDescription}\nmore`,
+    ]) {
+      expect(recoveryReceipt({ ...record, latestDescription })).toBeNull();
+    }
+  });
+
+  it('allows exactly one leading inactive status before terminal failures', () => {
+    const inactive = { state: 'inactive', description: 'inactive' };
+    const failed = { state: 'error', description: 'error' };
+    const older = {
+      ...record,
+      latestState: 'INACTIVE',
+      latestDescription: 'inactive',
+    };
+    expect(
+      assertRecoveryStatuses(older, [inactive, failed], 'exclude-failed', REPO),
+    ).toBeUndefined();
+    for (const prior of [
+      [],
+      [inactive, failed],
+      [receipt],
+      [{ state: 'success' }],
+    ]) {
+      expect(() =>
+        assertRecoveryStatuses(
+          older,
+          [inactive, ...prior],
+          'exclude-failed',
+          REPO,
+        ),
+      ).toThrow('RECOVERY_STATUS');
+    }
+  });
+
+  it('rejects mismatched receipt evidence and out-of-order or repeated dispatch phases', () => {
+    const verify = (statuses: unknown[]) =>
+      assertRecoveryStatuses(record, statuses, 'missing-run', REPO);
+    expect(verify([receipt, started, queued])).toBeUndefined();
+    expect(() => verify([{ ...receipt, description: 'other' }])).toThrow(
+      'RECOVERY_STATUS',
+    );
+    expect(() =>
+      verify([
+        { ...receipt, log_url: `https://github.com/${REPO}/actions/runs/82` },
+      ]),
+    ).toThrow('RECOVERY_STATUS');
+    for (const prior of [
+      [null],
+      [started, null],
+      [queued, started],
+      [started, started],
+      [queued, queued],
+      [{ ...queued, state: 'pending' }],
+      [{ ...started, state: 'pending' }],
+      [{ ...started, description: queued.description }],
+      [{ ...queued, description: started.description }],
+    ])
+      expect(() => verify([receipt, ...prior])).toThrow('RECOVERY_STATUS');
+  });
+
+  it('requires an empty history before a missing baseline run is cleared', () => {
+    const seed = { ...record, payload: { deployMode: 'baseline' } };
+    expect(
+      assertRecoveryStatuses(seed, [receipt], 'missing-run', REPO),
+    ).toBeUndefined();
+    expect(() =>
+      assertRecoveryStatuses(seed, [receipt, queued], 'missing-run', REPO),
+    ).toThrow('RECOVERY_STATUS');
+    expect(() =>
+      assertRecoveryStatuses(
+        { ...seed, latestState: null, latestDescription: null },
+        [],
+        'duplicate',
+        REPO,
+      ),
+    ).toThrow('RECOVERY_STATUS');
   });
 });

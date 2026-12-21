@@ -16,7 +16,10 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { fetchCompleteActionsList } from './actions-list.mjs';
 import { fetchLiveDependabotPrContext as defaultFetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
-import { verifyRecoveryReceipt } from './deployment-history.mjs';
+import {
+  deploymentNodes,
+  verifyRecoveryReceipt,
+} from './deployment-history.mjs';
 import { evaluateDependabotPolicy } from './lib/dependabot-policy.mjs';
 import {
   assertDeploymentRecords,
@@ -34,7 +37,6 @@ import {
   evaluateStopConfirmation,
   extractRealCfDeploymentMeta,
   formatSuccessStatusDescription,
-  GITHUB_ACTIONS_APP_ID,
   isSha40,
   PHASE_CF_DISPATCH_STARTED,
   PHASE_PRE_FENCE,
@@ -45,7 +47,6 @@ import {
   parseStrictIsoMs,
   parseStructuredKeyValues,
   planDeploymentRecovery,
-  REQUIRED_CHECK_NAME,
   selectHighestEligibleCommit,
   selectPendingBaseline,
   validateRollbackTarget,
@@ -55,15 +56,22 @@ import {
 import {
   evaluateDeployHoldGate,
   evaluateGraphqlHoldIssue,
-  HOLD_ISSUE_QUERY,
-  parseHoldIssueGraphqlResponse,
 } from './lib/release-hold.mjs';
 import {
   apiFailure,
   compareStrictIso,
   isGhHttpStatus,
-  resolveNextGraphqlCursor,
 } from './lib/release-shared.mjs';
+import {
+  checkRequiredCiPassed,
+  contentHistory,
+  ghJson as defaultGhJson,
+  fetchCommentHistory,
+  fetchEvidenceReference,
+  fetchHoldIssueGraphql,
+  fetchPrHistory,
+  resolveReleaseOwners,
+} from './release-github.mjs';
 
 const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const WRANGLER_BIN = '.gate/.github/wrangler/node_modules/.bin/wrangler';
@@ -132,20 +140,6 @@ function commentsDigest({ commentsById }) {
 
 /**
  * @param {string[]} args
- * @param {string} [input]
- */
-function defaultGhJson(args, input) {
-  const out = execFileSync('gh', args, {
-    encoding: 'utf8',
-    input,
-    maxBuffer: MAX_BUFFER_BYTES,
-    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-  });
-  return JSON.parse(out);
-}
-
-/**
- * @param {string[]} args
  * @param {string} [cwd]
  */
 function defaultGit(args, cwd) {
@@ -186,6 +180,7 @@ const GATE_DIFF_WATCHED_PATHS = Object.freeze([
   'scripts/deploy-production.mjs',
   'scripts/actions-list.mjs',
   'scripts/deployment-history.mjs',
+  'scripts/release-github.mjs',
   'scripts/lib/deploy-gate.mjs',
   'scripts/lib/release-hold.mjs',
   'scripts/lib/release-shared.mjs',
@@ -507,46 +502,21 @@ export function createDeployProductionCli(overrides = {}) {
     });
 
   /** @param {string} repo */
-  function resolveOwners(repo) {
-    const raw = env.RELEASE_OWNERS ?? '';
-    const list = raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    return list.length > 0 ? list : [repo.split('/')[0]];
-  }
-
-  /** @param {string} repo */
   function fetchHoldState(repo) {
-    const owners = resolveOwners(repo);
+    const [owner, name] = repo.split('/');
     const rawNum = (env.RELEASE_HOLD_ISSUE_NUMBER ?? '').trim();
     const issueNum = /^\d+$/.test(rawNum) ? Number(rawNum) : NaN;
     const options = {
       expectedRepo: repo,
       expectedIssueNumber: issueNum,
-      owners,
+      owners: resolveReleaseOwners(owner, env.RELEASE_OWNERS),
     };
     if (!Number.isSafeInteger(issueNum) || issueNum < 1) {
       return evaluateGraphqlHoldIssue(null, options);
     }
-    const [owner, name] = repo.split('/');
     try {
-      const response = ghJson([
-        'api',
-        'graphql',
-        '-f',
-        `owner=${owner}`,
-        '-f',
-        `name=${name}`,
-        '-F',
-        `number=${issueNum}`,
-        '-f',
-        `query=${HOLD_ISSUE_QUERY}`,
-      ]);
-      return evaluateGraphqlHoldIssue(
-        parseHoldIssueGraphqlResponse(response),
-        options,
-      );
+      const issue = fetchHoldIssueGraphql(owner, name, issueNum, ghJson);
+      return evaluateGraphqlHoldIssue(issue, options);
     } catch (error) {
       errorLog(
         `保留管理 Issue #${issueNum} の取得失敗（${apiFailure(error)}）`,
@@ -555,75 +525,21 @@ export function createDeployProductionCli(overrides = {}) {
     }
   }
 
-  /**
-   * GraphQL ページネーションで sandbox-legacy-10 の全 GitHub Deployments を 100 件単位で取得する。
-   * @param {string} repo
-   */
+  /** @param {string} repo */
   function fetchReleaseDeployments(repo) {
     const [owner, name] = repo.split('/');
     const all = [];
-    let cursor = null;
-    /** @type {Set<string>} */
-    const seenCursors = new Set();
-    for (;;) {
-      const args = [
-        'api',
-        'graphql',
-        '-f',
-        `owner=${owner}`,
-        '-f',
-        `name=${name}`,
-        '-f',
-        `env=${DEPLOY_RECORD_ENVIRONMENT}`,
-        '-f',
-        `query=
-          query($owner: String!, $name: String!, $env: String!, $cursor: String) {
-            repository(owner: $owner, name: $name) {
-              deployments(
-                environments: [$env]
-                first: 100
-                after: $cursor
-                orderBy: { field: CREATED_AT, direction: DESC }
-              ) {
-                pageInfo { hasNextPage endCursor }
-                nodes {
-                  databaseId
-                  environment
-                  createdAt
-                  payload
-                  commit { oid }
-                  latestStatus { state description createdAt }
-                }
-              }
-            }
-          }
-        `,
-      ];
-      if (cursor) args.push('-f', `cursor=${cursor}`);
-      const res = ghJson(args);
-      const conn = res?.data?.repository?.deployments;
-      if (res?.errors?.length || !conn || !Array.isArray(conn.nodes)) {
-        throw new Error('GitHub Deployments の GraphQL 取得に失敗しました');
-      }
-      for (const node of conn.nodes) {
-        const payload = parseDeploymentPayload(node.payload);
-        all.push({
-          databaseId: node.databaseId,
-          environment: node.environment,
-          sha: node.commit?.oid ?? '',
-          createdAt: node.createdAt ?? null,
-          payload,
-          latestState: parseDeploymentState(node.latestStatus),
-          latestDescription: node.latestStatus?.description ?? null,
-        });
-      }
-      const nextCursor = resolveNextGraphqlCursor(
-        conn.pageInfo,
-        seenCursors,
-        'GitHub Deployments',
-      );
-      if (nextCursor === null) break;
-      cursor = nextCursor;
+    for (const node of deploymentNodes(owner, name, ghJson, 'commit { oid }')) {
+      if (!node) throw new Error('GitHub Deployments に欠落があります');
+      all.push({
+        databaseId: node.databaseId,
+        environment: node.environment,
+        sha: node.commit?.oid ?? '',
+        createdAt: node.createdAt ?? null,
+        payload: parseDeploymentPayload(node.payload),
+        latestState: parseDeploymentState(node.latestStatus),
+        latestDescription: node.latestStatus?.description ?? null,
+      });
     }
     for (const record of all) verifyRecoveryReceipt(repo, record, ghJson);
     return all;
@@ -637,8 +553,6 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /**
-   * 指定 Actions run の全ジョブをページネーションで取得する。
-   * 非配列応答を空配列へフォールバックせず失敗させる。
    * @param {string} repo
    * @param {number} runId
    */
@@ -673,7 +587,6 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /**
-   * 通常・手動の両デプロイワークフローから実行中ジョブ一覧を全ページ取得する。
    * @param {string} repo
    */
   function fetchActiveDeployJobs(repo) {
@@ -730,29 +643,6 @@ export function createDeployProductionCli(overrides = {}) {
     return matches[0].id;
   }
 
-  /**
-   * 指定 headSha 上で必須 CI check（app_id=15368）が成功しているか確認する。
-   * @param {string} repo
-   * @param {string} headSha
-   */
-  function checkRequiredCiPassed(repo, headSha) {
-    const res = ghJson([
-      'api',
-      `repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(REQUIRED_CHECK_NAME)}&per_page=100`,
-    ]);
-    const runs = Array.isArray(res?.check_runs) ? res.check_runs : [];
-    const matching = runs
-      .filter(
-        (r) =>
-          r?.name === REQUIRED_CHECK_NAME &&
-          r?.app?.id === GITHUB_ACTIONS_APP_ID &&
-          r?.head_sha === headSha,
-      )
-      .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0));
-    const latest = matching[0];
-    return latest?.status === 'completed' && latest?.conclusion === 'success';
-  }
-
   /** @param {string} sha @param {string} cwd */
   function readMergeCommit(sha, cwd) {
     try {
@@ -783,7 +673,6 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /**
-   * PR 本文の参照証跡（コメント・Actions run）をライブ取得する。
    * @param {string} repo
    * @param {ReturnType<typeof parseCanonicalPrMemo>} parsedMemo
    */
@@ -792,145 +681,57 @@ export function createDeployProductionCli(overrides = {}) {
     const runsById = new Map();
     if (!parsedMemo.ok) return { commentsById, runsById };
 
-    const [owner, name] = repo.split('/');
     for (const ref of parsedMemo.memo.evidenceRefs) {
-      if (ref.kind === 'comment') {
-        try {
-          const rest = ghJson([
-            'api',
-            `repos/${repo}/issues/comments/${ref.commentId}`,
-          ]);
-          const nodeId = rest?.node_id;
-          if (!nodeId) {
-            commentsById.set(ref.commentId, { exists: false, body: null });
-            continue;
-          }
-          const gql = ghJson([
-            'api',
-            'graphql',
-            '-f',
-            `id=${nodeId}`,
-            '-f',
-            `query=
-              query($id: ID!) {
-                node(id: $id) {
-                  ... on IssueComment {
-                    body
-                    createdAt
-                    lastEditedAt
-                    author { login }
-                    editor { login }
-                    userContentEdits(last: 100) {
-                      totalCount
-                      nodes { createdAt deletedAt editor { login } }
-                    }
-                  }
-                }
-              }
-            `,
-          ]);
-          const node = gql?.data?.node;
-          if (!node) {
-            commentsById.set(ref.commentId, { exists: false, body: null });
-            continue;
-          }
-          commentsById.set(ref.commentId, {
-            exists: true,
-            issue_url: rest.issue_url,
-            body: node.body ?? null,
-            createdAt: node.createdAt ?? null,
-            lastEditedAt: node.lastEditedAt ?? null,
-            author: node.author?.login ?? null,
-            editor: node.editor?.login ?? null,
-            editsTotalCount: Array.isArray(node.userContentEdits?.nodes)
-              ? node.userContentEdits.totalCount
-              : null,
-            edits: (node.userContentEdits?.nodes ?? []).map((e) => ({
-              createdAt: e.createdAt ?? null,
-              deletedAt: e.deletedAt ?? null,
-              editor: e.editor?.login ?? null,
-            })),
-          });
-        } catch (error) {
+      try {
+        const rest = fetchEvidenceReference(repo, ref, ghJson);
+        if (ref.kind === 'run') {
+          runsById.set(ref.runId, { ...rest, exists: true });
+          continue;
+        }
+        const node = rest?.node_id
+          ? fetchCommentHistory(rest.node_id, ghJson)
+          : null;
+        if (!node) {
+          commentsById.set(ref.commentId, { exists: false, body: null });
+          continue;
+        }
+        commentsById.set(ref.commentId, {
+          exists: true,
+          issue_url: rest.issue_url,
+          body: node.body ?? null,
+          createdAt: node.createdAt ?? null,
+          ...contentHistory(node),
+        });
+      } catch (error) {
+        const unavailable = !isGhHttpStatus(error, 404);
+        if (ref.kind === 'comment') {
           errorLog(
             `参照コメント #${ref.commentId} の取得失敗（${apiFailure(error)}）`,
           );
           commentsById.set(ref.commentId, {
             exists: false,
             body: null,
-            unavailable: !isGhHttpStatus(error, 404),
+            unavailable,
           });
+        } else {
+          errorLog(
+            `参照 Actions run #${ref.runId} の取得失敗（${apiFailure(error)}）`,
+          );
+          runsById.set(ref.runId, { exists: false, unavailable });
         }
-        continue;
-      }
-
-      try {
-        const run = ghJson([
-          'api',
-          `repos/${owner}/${name}/actions/runs/${ref.runId}`,
-        ]);
-        runsById.set(ref.runId, { ...run, exists: true });
-      } catch (error) {
-        errorLog(
-          `参照 Actions run #${ref.runId} の取得失敗（${apiFailure(error)}）`,
-        );
-        runsById.set(ref.runId, {
-          exists: false,
-          unavailable: !isGhHttpStatus(error, 404),
-        });
       }
     }
     return { commentsById, runsById };
   }
 
   /**
-   * GraphQL で通常 PR の本文・全編集履歴・マージ情報を取得する。
    * @param {string} repo
    * @param {number} prNumber
    * @param {string} mergeCommitSha
    * @param {string} [gitCwd]
    */
   function fetchNormalPrContext(repo, prNumber, mergeCommitSha, gitCwd) {
-    const [owner, name] = repo.split('/');
-    const gql = ghJson([
-      'api',
-      'graphql',
-      '-f',
-      `owner=${owner}`,
-      '-f',
-      `name=${name}`,
-      '-F',
-      `pr=${prNumber}`,
-      '-f',
-      `query=
-        query($owner: String!, $name: String!, $pr: Int!) {
-          repository(owner: $owner, name: $name) {
-            pullRequest(number: $pr) {
-              number
-              body
-              createdAt
-              lastEditedAt
-              mergedAt
-              mergedBy { login }
-              baseRefOid
-              headRefOid
-              mergeCommit { oid }
-              author { login }
-              editor { login }
-              userContentEdits(last: 100) {
-                totalCount
-                nodes {
-                  createdAt
-                  deletedAt
-                  editor { login }
-                  diff
-                }
-              }
-            }
-          }
-        }
-      `,
-    ]);
+    const gql = fetchPrHistory(repo, prNumber, ghJson, { merged: true });
     const prNode = gql?.data?.repository?.pullRequest;
     if (
       !prNode ||
@@ -945,7 +746,11 @@ export function createDeployProductionCli(overrides = {}) {
     );
 
     const headTreeSha = fetchGitCommitTreeSha(repo, prNode.headRefOid);
-    const requiredCheckPassed = checkRequiredCiPassed(repo, prNode.headRefOid);
+    const requiredCheckPassed = checkRequiredCiPassed(
+      repo,
+      prNode.headRefOid,
+      ghJson,
+    );
     const parsedMemo = parseCanonicalPrMemo(
       prNode.body ?? '',
       repo,
@@ -958,7 +763,6 @@ export function createDeployProductionCli(overrides = {}) {
         number: prNode.number,
         body: prNode.body ?? '',
         createdAt: prNode.createdAt ?? '',
-        lastEditedAt: prNode.lastEditedAt ?? null,
         mergedAt: prNode.mergedAt ?? '',
         mergedBy: prNode.mergedBy?.login ?? null,
         mergeCommitSha: prNode.mergeCommit?.oid ?? '',
@@ -967,17 +771,7 @@ export function createDeployProductionCli(overrides = {}) {
         headSha: prNode.headRefOid ?? '',
         mergeTreeSha,
         headTreeSha,
-        author: prNode.author?.login ?? null,
-        editor: prNode.editor?.login ?? null,
-        editsTotalCount: Array.isArray(prNode.userContentEdits?.nodes)
-          ? prNode.userContentEdits.totalCount
-          : null,
-        edits: (prNode.userContentEdits?.nodes ?? []).map((e) => ({
-          createdAt: e.createdAt ?? null,
-          deletedAt: e.deletedAt ?? null,
-          editor: e.editor?.login ?? null,
-          diff: e.diff ?? null,
-        })),
+        ...contentHistory(prNode),
         requiredCheckPassed,
       },
       evidenceContext,
@@ -985,7 +779,6 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /**
-   * 候補コミット列の各コミットについて通常 PR / Dependabot PR のコンテキストを構築する。
    * @param {string} repo
    * @param {string[]} commitsNewestFirst
    * @param {string} [gitCwd]
@@ -1020,7 +813,11 @@ export function createDeployProductionCli(overrides = {}) {
           map.set(sha, { kind: 'other' });
           continue;
         }
-        const requiredCheckPassed = checkRequiredCiPassed(repo, pr.head.sha);
+        const requiredCheckPassed = checkRequiredCiPassed(
+          repo,
+          pr.head.sha,
+          ghJson,
+        );
         const depCtx = fetchLiveDependabotPrContext(
           repo,
           pr.number,
@@ -1092,146 +889,73 @@ export function createDeployProductionCli(overrides = {}) {
    * @param {string} endpointUrl
    * @param {'deployments' | 'items'} fieldName
    * @param {Record<string, string>} headers
-   * @param {number} [maxPages]
    */
-  async function fetchCloudflarePaginatedList(
-    endpointUrl,
-    fieldName,
-    headers,
-    maxPages = CLOUDFLARE_MAX_PAGES,
-  ) {
-    /** @type {any[]} */
-    const collected = [];
-    /** @type {Set<string>} */
-    const seenIds = new Set();
-    /** @type {Set<string>} */
-    const seenCursors = new Set();
-    let currentPage = 1;
-    /** @type {string | null} */
-    let currentCursor = null;
-    let usedCursor = false;
+  async function fetchCloudflarePaginatedList(endpointUrl, fieldName, headers) {
+    const byId = new Map();
+    let missingId = false;
+    const cursors = new Set();
+    let cursor = null;
+    let totalPages = null;
+    let totalCount = null;
     let hadResultInfo = false;
-    /** @type {number | null} */
-    let expectedTotalPages = null;
-    /** @type {number | null} */
-    let expectedTotalCount = null;
 
-    for (;;) {
-      let requestHref = endpointUrl;
-      if (currentCursor !== null || currentPage > 1) {
-        const requestUrl = new URL(endpointUrl);
-        if (currentCursor !== null) {
-          usedCursor = true;
-          requestUrl.searchParams.delete('page');
-          requestUrl.searchParams.set('cursor', currentCursor);
-        } else {
-          requestUrl.searchParams.delete('cursor');
-          requestUrl.searchParams.set('page', String(currentPage));
-        }
-        requestHref = requestUrl.toString();
-      }
-
-      const resp = await fetchImpl(requestHref, { headers });
-      if (!resp.ok) {
-        throw new Error(
-          `CLOUDFLARE_PAGINATION_INCOMPLETE: Cloudflare API ${fieldName} page=${currentPage} 取得失敗 (HTTP ${resp.status})`,
+    for (let page = 1; ; page++) {
+      const url = new URL(endpointUrl);
+      if (cursor) url.searchParams.set('cursor', cursor);
+      else if (page > 1) url.searchParams.set('page', String(page));
+      const fail = (reason) =>
+        new Error(
+          `CLOUDFLARE_PAGINATION_INCOMPLETE: ${fieldName} (${reason}, page=${page}, fetched=${byId.size})`,
         );
-      }
-
-      let json;
-      try {
-        json = await resp.json();
-      } catch (error) {
-        throw new Error(
-          `CLOUDFLARE_PAGINATION_INCOMPLETE: Cloudflare API ${fieldName} page=${currentPage} JSON 解析失敗 (${error instanceof Error ? error.message : String(error)})`,
-        );
-      }
-
+      const resp = await fetchImpl(url.href, { headers });
+      if (!resp.ok) throw fail(`HTTP ${resp.status}`);
       let parsed;
       try {
-        parsed = parseCloudflareApiPage(json, fieldName);
+        parsed = parseCloudflareApiPage(await resp.json(), fieldName);
       } catch (error) {
-        throw new Error(
-          `CLOUDFLARE_PAGINATION_INCOMPLETE: ${error instanceof Error ? error.message : String(error)} (page=${currentPage})`,
-        );
+        throw fail(error instanceof Error ? error.message : String(error));
       }
 
-      for (const item of parsed.items) {
-        const rawId =
-          item && typeof item === 'object' && typeof item.id === 'string'
-            ? item.id.trim()
-            : '';
-        if (rawId.length > 0) {
-          if (seenIds.has(rawId)) continue;
-          seenIds.add(rawId);
+      const { items, resultInfo } = parsed;
+      for (const item of items) {
+        const id = typeof item?.id === 'string' ? item.id.trim() : '';
+        if (!id) {
+          missingId = true;
+          continue;
         }
-        collected.push(item);
+        // 境界の重複だけを許容し、同じ ID に矛盾する配信証跡があれば停止する。
+        if (byId.has(id) && !isDeepStrictEqual(byId.get(id), item))
+          throw fail('CONFLICTING_ID');
+        byId.set(id, item);
       }
 
       const decision = decideNextCloudflarePage({
-        resultInfo: parsed.resultInfo,
-        pageItemCount: parsed.items.length,
-        currentPage,
-        fetchedCount: seenIds.size,
-        maxPages,
-        usedCursor,
+        resultInfo,
+        pageItemCount: items.length,
+        currentPage: page,
+        fetchedCount: byId.size,
+        maxPages: CLOUDFLARE_MAX_PAGES,
+        usedCursor: cursor !== null,
         hadResultInfo,
-        expectedTotalPages,
-        expectedTotalCount,
+        expectedTotalPages: totalPages,
+        expectedTotalCount: totalCount,
       });
-
-      if (decision.incompleteReason) {
-        throw new Error(
-          `CLOUDFLARE_PAGINATION_INCOMPLETE: ${fieldName} (${decision.incompleteReason}, page=${currentPage}, fetched=${seenIds.size})`,
-        );
-      }
-
-      if (parsed.resultInfo !== null) {
-        hadResultInfo = true;
-        if (parsed.resultInfo.totalPages !== null) {
-          expectedTotalPages =
-            expectedTotalPages === null
-              ? parsed.resultInfo.totalPages
-              : Math.max(expectedTotalPages, parsed.resultInfo.totalPages);
-        }
-        if (parsed.resultInfo.totalCount !== null) {
-          expectedTotalCount =
-            expectedTotalCount === null
-              ? parsed.resultInfo.totalCount
-              : Math.max(expectedTotalCount, parsed.resultInfo.totalCount);
-        }
-      }
-
+      if (decision.incompleteReason) throw fail(decision.incompleteReason);
       if (!decision.hasMore) {
-        break;
+        if (missingId) throw fail('TOTAL_COUNT_MISMATCH: missing ID');
+        return [...byId.values()];
       }
-
-      if (parsed.items.length === 0) {
-        throw new Error(
-          `CLOUDFLARE_PAGINATION_INCOMPLETE: ${fieldName} page=${currentPage} returned 0 items while hasMore=true`,
-        );
-      }
-
-      if (typeof decision.nextCursor === 'string') {
-        if (seenCursors.has(decision.nextCursor)) {
-          throw new Error(
-            `CLOUDFLARE_PAGINATION_INCOMPLETE: ${fieldName} cursor repeated (${decision.nextCursor})`,
-          );
-        }
-        seenCursors.add(decision.nextCursor);
-        currentCursor = decision.nextCursor;
-        currentPage = decision.nextPage ?? currentPage + 1;
-      } else if (typeof decision.nextPage === 'number') {
-        currentCursor = null;
-        currentPage = decision.nextPage;
-      } else {
-        throw new Error(
-          `CLOUDFLARE_PAGINATION_INCOMPLETE: ${fieldName} page=${currentPage} missing next page or cursor`,
-        );
+      if (!items.length) throw fail('returned 0 items while hasMore=true');
+      // 縮小は判定側で拒否済み。次ページで省略された総数は引き継ぐ。
+      hadResultInfo ||= resultInfo !== null;
+      totalPages = resultInfo?.totalPages ?? totalPages;
+      totalCount = resultInfo?.totalCount ?? totalCount;
+      cursor = decision.nextCursor ?? null;
+      if (cursor) {
+        if (cursors.has(cursor)) throw fail('cursor repeated');
+        cursors.add(cursor);
       }
     }
-
-    return collected;
   }
 
   /**
@@ -1552,7 +1276,7 @@ export function createDeployProductionCli(overrides = {}) {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const mode = (env.DEPLOY_MODE ?? 'auto').trim();
     const gitCwd = env.GIT_CWD || '.';
-    const owners = resolveOwners(repo);
+    const owners = resolveReleaseOwners(repo.split('/')[0], env.RELEASE_OWNERS);
 
     const holdState = fetchHoldState(repo);
     const rawDeps = fetchGateDeployments(repo);
@@ -1765,9 +1489,121 @@ export function createDeployProductionCli(overrides = {}) {
     log(`deploy-manifest: ${files.length} files, sha256=${manifestSha256}`);
   }
 
+  function createDeployment(repo, payload) {
+    const created = ghSend('POST', `repos/${repo}/deployments`, {
+      ref: payload.targetSha,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      auto_merge: false,
+      production_environment: true,
+      required_contexts: [],
+      payload,
+    });
+    if (created?.sha !== payload.targetSha) {
+      throw new Error(
+        `GitHub Deployment 登録 SHA 不一致: expected=${payload.targetSha}, actual=${created?.sha}`,
+      );
+    }
+    if (!Number.isSafeInteger(created.id) || created.id <= 0) {
+      const prefix = payload.deployMode === 'baseline' ? 'BASELINE_' : '';
+      throw new Error(
+        `${prefix}INVALID_DEPLOYMENT_ID: GitHub Deployment ID が不正です`,
+      );
+    }
+    if (
+      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
+      payload.deployMode === 'baseline' &&
+      env.DEPLOY_REASON === 'sandbox-stop-seed'
+    ) {
+      throw new Error('隔離環境で指定された位置の意図的な中断 (seed)');
+    }
+    return created.id;
+  }
+
+  function postStatus(repo, id, state, description) {
+    ghSend('POST', `repos/${repo}/deployments/${id}/statuses`, {
+      state,
+      auto_inactive: false,
+      description,
+    });
+  }
+
+  // queued と保留の再確認が済んだ後だけ呼ぶ。送信前に中断復旧の境界を永続化する。
+  async function dispatchAndVerify(repo, deployment, auth, args) {
+    const { databaseId, deployRequestId, deployMode, targetSha } = deployment;
+    if (
+      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
+      deployMode === 'early-deploy' &&
+      env.DEPLOY_REASON === 'sandbox-stop-before'
+    ) {
+      throw new Error('隔離環境で指定された位置の意図的な中断 (before)');
+    }
+    const phase = `v1 phase=${PHASE_CF_DISPATCH_STARTED}`;
+    postStatus(repo, databaseId, 'in_progress', phase);
+    execWrangler([
+      ...args,
+      '--message',
+      `deployRequestId=${deployRequestId} mode=${deployMode} targetSha=${targetSha}`,
+    ]);
+
+    if (
+      repo === 'rymetry/e2e-zero-to-hero-gate-sandbox' &&
+      deployMode === 'early-deploy' &&
+      env.DEPLOY_REASON === 'sandbox-stop-after'
+    ) {
+      throw new Error('隔離環境で指定された位置の意図的な中断 (after)');
+    }
+    const observed = await fetchCloudflareState({
+      ...auth,
+      workerName: EXPECTED_WORKER_NAME,
+      targetDeployRequestIds: [deployRequestId],
+    });
+    const recovery = evaluateCloudflareRecovery({
+      deployment,
+      statusHistory: [{ state: 'in_progress', description: phase }],
+      sourceRunStatus: 'in_progress',
+      ...observed,
+    });
+    if (recovery.action !== 'BACKFILL_SUCCESS') {
+      throw new Error(
+        `wrangler ${args[0]} 後に Cloudflare 実配信を一意特定できません (${recovery.reason})。reconcile で確認してください`,
+      );
+    }
+    return recovery;
+  }
+
+  function completeDelivery(repo, depId, recovery, liveSha, liveStatus) {
+    postStatus(
+      repo,
+      depId,
+      'success',
+      formatSuccessStatusDescriptionWithProbe({
+        ...recovery,
+        liveProbeStatus: liveStatus,
+        warn: errorLog,
+      }),
+    );
+    const outputs = {
+      github_deployment_id: String(depId),
+      cf_version_id: recovery.cfVersionId,
+      cf_deployment_id: recovery.cfDeploymentId,
+      cf_deployed_at: recovery.cfDeployedAt,
+    };
+    if (!liveStatus) {
+      writeGithubOutputs({ ...outputs, outcome: 'success' });
+      return;
+    }
+    writeGithubOutputs({
+      ...outputs,
+      outcome: liveStatus === 'match' ? 'success' : 'success_live_unverified',
+      live_sha: liveSha ?? '',
+      live_sha_matches_target:
+        liveStatus === 'unknown' ? 'unknown' : String(liveStatus === 'match'),
+    });
+  }
+
   async function cmdDeploy() {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
-    const owners = resolveOwners(repo);
+    const owners = resolveReleaseOwners(repo.split('/')[0], env.RELEASE_OWNERS);
     const targetSha = (env.TARGET_SHA ?? '').trim();
     const deployMode = (env.DEPLOY_MODE ?? '').trim();
     const deployRequestId = (env.DEPLOY_REQUEST_ID ?? '').trim();
@@ -1976,39 +1812,22 @@ export function createDeployProductionCli(overrides = {}) {
     // 4. Phase 1: 明示 Deployment 作成 + queued (phase=pre-fence) → Dekker フェンス
     const selfJobId = resolveSelfJobId(repo, selfRunId, selfJobName);
     const claimedAt = now();
-    const createdDep = ghSend('POST', `repos/${repo}/deployments`, {
-      ref: targetSha,
-      environment: DEPLOY_RECORD_ENVIRONMENT,
-      auto_merge: false,
-      production_environment: true,
-      required_contexts: [],
-      payload: {
-        schema: DEPLOY_RECORD_SCHEMA,
-        deployMode,
-        deployRequestId,
-        targetSha,
-        baseDeployedSha: liveState.lastDeployed.sha,
-        candidateBaseDeployedSha: baseDeployedSha || liveState.lastDeployed.sha,
-        prNumber: Number.isInteger(prNumber) && prNumber > 0 ? prNumber : null,
-        preReleaseDecision,
-        notifyPostDeploy: true,
-        claimedAt,
-        sourceRunId: selfRunId,
-        sourceJobId: selfJobId,
-        artifactSha256: expectedManifestSha256,
-      },
+    const depId = createDeployment(repo, {
+      schema: DEPLOY_RECORD_SCHEMA,
+      deployMode,
+      deployRequestId,
+      targetSha,
+      baseDeployedSha: liveState.lastDeployed.sha,
+      candidateBaseDeployedSha: baseDeployedSha || liveState.lastDeployed.sha,
+      prNumber: Number.isInteger(prNumber) && prNumber > 0 ? prNumber : null,
+      preReleaseDecision,
+      notifyPostDeploy: true,
+      claimedAt,
+      sourceRunId: selfRunId,
+      sourceJobId: selfJobId,
+      artifactSha256: expectedManifestSha256,
     });
-    if (createdDep?.sha !== targetSha) {
-      throw new Error(
-        `GitHub Deployment 登録 SHA 不一致: expected=${targetSha}, actual=${createdDep?.sha}`,
-      );
-    }
-    const depId = createdDep.id;
-    ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-      state: 'queued',
-      auto_inactive: false,
-      description: `v1 phase=${PHASE_PRE_FENCE}`,
-    });
+    postStatus(repo, depId, 'queued', `v1 phase=${PHASE_PRE_FENCE}`);
 
     // Dekker フェンス: queued 永続化後に保留管理 Issue をライブ再読込する
     const fenceHold = fetchHoldState(repo);
@@ -2018,14 +1837,14 @@ export function createDeployProductionCli(overrides = {}) {
       expectedHoldEventId,
     });
     if (!fenceGate.ok) {
-      ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-        state: 'failure',
-        auto_inactive: false,
-        description:
-          deployMode === 'early-deploy'
-            ? 'ABORTED_BY_HOLD_STATE_CHANGE'
-            : 'ABORTED_BY_CONCURRENT_HOLD',
-      });
+      postStatus(
+        repo,
+        depId,
+        'failure',
+        deployMode === 'early-deploy'
+          ? 'ABORTED_BY_HOLD_STATE_CHANGE'
+          : 'ABORTED_BY_CONCURRENT_HOLD',
+      );
       writeGithubOutputs({ outcome: 'aborted' });
       appendSummary([
         `### Production Deploy: Dekker フェンスで中止 (Deployment #${depId})`,
@@ -2034,75 +1853,21 @@ export function createDeployProductionCli(overrides = {}) {
       return;
     }
 
-    // 5. Phase 2: Cloudflare 呼出直前に in_progress (phase=cf-dispatch-started) へ遷移
-    ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-      state: 'in_progress',
-      auto_inactive: false,
-      description: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
-    });
-
-    // 6. 隔離された .github/wrangler から静的アセットを配信
-    execWrangler([
-      'deploy',
-      '--config',
-      join(gateDir, 'wrangler.jsonc'),
-      '--assets',
-      bundleDistDir,
-      '--tag',
-      deployRequestId,
-      '--message',
-      `deployRequestId=${deployRequestId} mode=${deployMode} targetSha=${targetSha}`,
-    ]);
-
-    // 7. Cloudflare REST API から実配信を一意照合して success 記録
-    const { cfDeployments, cfVersions } = await fetchCloudflareState({
-      accountId,
-      apiToken,
-      workerName: EXPECTED_WORKER_NAME,
-      targetDeployRequestIds: [deployRequestId],
-    });
-    const recovery = evaluateCloudflareRecovery({
-      deployment: {
-        databaseId: depId,
-        deployMode: /** @type {any} */ (deployMode),
+    const recovery = await dispatchAndVerify(
+      repo,
+      { databaseId: depId, deployMode, deployRequestId, targetSha, claimedAt },
+      { accountId, apiToken },
+      [
+        'deploy',
+        '--config',
+        join(gateDir, 'wrangler.jsonc'),
+        '--assets',
+        bundleDistDir,
+        '--tag',
         deployRequestId,
-        targetSha,
-        claimedAt,
-      },
-      statusHistory: [
-        {
-          state: 'in_progress',
-          description: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
-        },
       ],
-      sourceRunStatus: 'in_progress',
-      cfDeployments,
-      cfVersions,
-    });
-
-    if (recovery.action !== 'BACKFILL_SUCCESS') {
-      throw new Error(
-        `wrangler deploy 後に Cloudflare 実配信を一意特定できません (${recovery.reason})。reconcile で確認してください`,
-      );
-    }
-
-    const description = formatSuccessStatusDescription({
-      cfDeployedAt: recovery.cfDeployedAt,
-      cfVersionId: recovery.cfVersionId,
-      cfDeploymentId: recovery.cfDeploymentId,
-    });
-    ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-      state: 'success',
-      auto_inactive: false,
-      description,
-    });
-    writeGithubOutputs({
-      outcome: 'success',
-      github_deployment_id: String(depId),
-      cf_version_id: recovery.cfVersionId,
-      cf_deployment_id: recovery.cfDeploymentId,
-      cf_deployed_at: recovery.cfDeployedAt,
-    });
+    );
+    completeDelivery(repo, depId, recovery);
   }
 
   /**
@@ -2212,39 +1977,22 @@ export function createDeployProductionCli(overrides = {}) {
     const deployRequestId = `rb-${selfRunId}-${runAttempt}-${targetSha.slice(0, 12)}`;
     const claimedAt = now();
 
-    const createdDep = ghSend('POST', `repos/${repo}/deployments`, {
-      ref: targetSha,
-      environment: DEPLOY_RECORD_ENVIRONMENT,
-      auto_merge: false,
-      production_environment: true,
-      required_contexts: [],
-      payload: {
-        schema: DEPLOY_RECORD_SCHEMA,
-        deployMode: 'rollback',
-        deployRequestId,
-        targetSha,
-        baseDeployedSha: fromSha,
-        rollbackFromSha: fromSha,
-        rollbackToVersionId: rollbackVersionId,
-        preReleaseDecision: '公開保留',
-        notifyPostDeploy: true,
-        claimedAt,
-        sourceRunId: selfRunId,
-        sourceJobId: selfJobId,
-        reason,
-      },
+    const depId = createDeployment(repo, {
+      schema: DEPLOY_RECORD_SCHEMA,
+      deployMode: 'rollback',
+      deployRequestId,
+      targetSha,
+      baseDeployedSha: fromSha,
+      rollbackFromSha: fromSha,
+      rollbackToVersionId: rollbackVersionId,
+      preReleaseDecision: '公開保留',
+      notifyPostDeploy: true,
+      claimedAt,
+      sourceRunId: selfRunId,
+      sourceJobId: selfJobId,
+      reason,
     });
-    if (createdDep?.sha !== targetSha) {
-      throw new Error(
-        `GitHub Deployment 登録 SHA 不一致: expected=${targetSha}, actual=${createdDep?.sha}`,
-      );
-    }
-    const depId = createdDep.id;
-    ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-      state: 'queued',
-      auto_inactive: false,
-      description: `v1 phase=${PHASE_PRE_FENCE}`,
-    });
+    postStatus(repo, depId, 'queued', `v1 phase=${PHASE_PRE_FENCE}`);
 
     const recheckHold = fetchHoldState(repo);
     const holdGate = evaluateDeployHoldGate({
@@ -2253,14 +2001,14 @@ export function createDeployProductionCli(overrides = {}) {
       expectedHoldEventId: holdState.holdEventId,
     });
     if (!holdGate.ok) {
-      ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-        state: 'failure',
-        auto_inactive: false,
-        description:
-          holdGate.reason === 'HOLD_EVENT_ID_MISMATCH'
-            ? 'HOLD_EVENT_ID_MISMATCH'
-            : 'ABORTED_HOLD_NOT_OPEN',
-      });
+      postStatus(
+        repo,
+        depId,
+        'failure',
+        holdGate.reason === 'HOLD_EVENT_ID_MISMATCH'
+          ? 'HOLD_EVENT_ID_MISMATCH'
+          : 'ABORTED_HOLD_NOT_OPEN',
+      );
       throw new Error(
         holdGate.reason === 'HOLD_EVENT_ID_MISMATCH'
           ? 'HOLD_EVENT_ID_MISMATCH: 切り戻し直前に保留期間が変わりました'
@@ -2268,86 +2016,36 @@ export function createDeployProductionCli(overrides = {}) {
       );
     }
 
-    ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-      state: 'in_progress',
-      auto_inactive: false,
-      description: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
-    });
-
-    execWrangler([
-      'rollback',
-      rollbackVersionId,
-      '--config',
-      join(gateDir, 'wrangler.jsonc'),
-      '--yes',
-      '--message',
-      `deployRequestId=${deployRequestId} mode=rollback targetSha=${targetSha}`,
-    ]);
-
-    const { cfDeployments, cfVersions } = await fetchCloudflareState({
-      accountId,
-      apiToken,
-      workerName: EXPECTED_WORKER_NAME,
-      targetDeployRequestIds: [deployRequestId],
-    });
-    const recovery = evaluateCloudflareRecovery({
-      deployment: {
+    const recovery = await dispatchAndVerify(
+      repo,
+      {
         databaseId: depId,
         deployMode: 'rollback',
         deployRequestId,
         targetSha,
-        rollbackToVersionId: rollbackVersionId,
         claimedAt,
+        rollbackToVersionId: rollbackVersionId,
       },
-      statusHistory: [
-        {
-          state: 'in_progress',
-          description: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
-        },
+      { accountId, apiToken },
+      [
+        'rollback',
+        rollbackVersionId,
+        '--config',
+        join(gateDir, 'wrangler.jsonc'),
+        '--yes',
       ],
-      sourceRunStatus: 'in_progress',
-      cfDeployments,
-      cfVersions,
-    });
-    if (recovery.action !== 'BACKFILL_SUCCESS') {
-      throw new Error(
-        `wrangler rollback 後に Cloudflare 実配信を一意特定できません (${recovery.reason})。reconcile で確認してください`,
-      );
-    }
-
+    );
     const liveSha = siteUrl ? await probePublicBuildSha(siteUrl) : null;
-    const liveShaMatchesTarget =
-      liveSha === null ? 'unknown' : liveSha === targetSha ? 'true' : 'false';
-    /** @type {'match' | 'mismatch' | 'unknown'} */
     const liveProbeStatus =
-      liveShaMatchesTarget === 'true'
-        ? 'match'
-        : liveShaMatchesTarget === 'false'
-          ? 'mismatch'
-          : 'unknown';
-    const isLiveUnverified = liveShaMatchesTarget !== 'true';
-
-    ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-      state: 'success',
-      auto_inactive: false,
-      description: formatSuccessStatusDescriptionWithProbe({
-        cfDeployedAt: recovery.cfDeployedAt,
-        cfVersionId: recovery.cfVersionId,
-        cfDeploymentId: recovery.cfDeploymentId,
-        liveProbeStatus,
-        warn: errorLog,
-      }),
-    });
-
-    writeGithubOutputs({
-      outcome: isLiveUnverified ? 'success_live_unverified' : 'success',
-      github_deployment_id: String(depId),
-      cf_version_id: recovery.cfVersionId,
-      cf_deployment_id: recovery.cfDeploymentId,
-      cf_deployed_at: recovery.cfDeployedAt,
-      live_sha: liveSha ?? '',
-      live_sha_matches_target: liveShaMatchesTarget,
-    });
+      liveSha === null
+        ? 'unknown'
+        : liveSha === targetSha
+          ? 'match'
+          : 'mismatch';
+    const isLiveUnverified = liveProbeStatus !== 'match';
+    const liveShaMatchesTarget =
+      liveSha === null ? 'unknown' : String(liveSha === targetSha);
+    completeDelivery(repo, depId, recovery, liveSha, liveProbeStatus);
 
     const summaryLines = [
       isLiveUnverified
@@ -2535,35 +2233,13 @@ export function createDeployProductionCli(overrides = {}) {
       }
       deploymentId = existing.databaseId;
     } else {
-      const created = ghSend('POST', `repos/${repo}/deployments`, {
-        ref: targetSha,
-        environment: DEPLOY_RECORD_ENVIRONMENT,
-        auto_merge: false,
-        production_environment: true,
-        required_contexts: [],
-        payload: {
-          ...baselineIdentity,
-          claimedAt: now(),
-          sourceRunId,
-        },
+      deploymentId = createDeployment(repo, {
+        ...baselineIdentity,
+        claimedAt: now(),
+        sourceRunId,
       });
-      if (created?.sha !== targetSha) {
-        throw new Error(
-          `GitHub Deployment 登録 SHA 不一致: expected=${targetSha}, actual=${created?.sha}`,
-        );
-      }
-      if (!Number.isSafeInteger(created.id) || created.id <= 0) {
-        throw new Error(
-          'BASELINE_INVALID_DEPLOYMENT_ID: GitHub Deployment ID が不正です',
-        );
-      }
-      deploymentId = created.id;
     }
-    ghSend('POST', `repos/${repo}/deployments/${deploymentId}/statuses`, {
-      state: 'success',
-      auto_inactive: false,
-      description,
-    });
+    postStatus(repo, deploymentId, 'success', description);
     writeGithubOutputs({ outcome: 'baseline_seeded' });
     appendSummary([
       `### Baseline Seed 完了 (Deployment #${deploymentId})`,
@@ -2840,14 +2516,11 @@ export function createDeployProductionCli(overrides = {}) {
         );
       }
       const { current, version, publicBuild } = await readLiveBaseline();
-      ghSend(
-        'POST',
-        `repos/${repo}/deployments/${pending.databaseId}/statuses`,
-        {
-          state: 'failure',
-          auto_inactive: false,
-          description: `v1 reconciled=baseline-not-registered run=${selfRunId}`,
-        },
+      postStatus(
+        repo,
+        pending.databaseId,
+        'failure',
+        `v1 reconciled=baseline-not-registered run=${selfRunId}`,
       );
       appendSummary([
         `- 基準登録 #${pending.databaseId} は実行元 run ${sourceRunId} が completed で、ステータス履歴が空のため未成立と確認しました。理由: ${overrideReason}`,
@@ -3043,15 +2716,16 @@ export function createDeployProductionCli(overrides = {}) {
           ]);
           continue;
         }
-        ghSend('POST', `repos/${repo}/deployments/${dep.databaseId}/statuses`, {
-          state: 'success',
-          auto_inactive: false,
-          description: formatSuccessStatusDescription({
+        postStatus(
+          repo,
+          dep.databaseId,
+          'success',
+          formatSuccessStatusDescription({
             cfDeployedAt: res.cfDeployedAt,
             cfVersionId: res.cfVersionId,
             cfDeploymentId: res.cfDeploymentId,
           }),
-        });
+        );
         backfilledAny = true;
         appendSummary([
           `- Deployment #${dep.databaseId} (\`${payload.deployRequestId}\`): Cloudflare 実配信 \`${res.cfDeploymentId}\` を一意特定し、再配信なしで \`success\` を補完しました (\`${res.cfDeployedAt}\`)`,
@@ -3060,11 +2734,12 @@ export function createDeployProductionCli(overrides = {}) {
       }
 
       if (res.action === 'CLEAR_NOT_STARTED_PRE_DISPATCH') {
-        ghSend('POST', `repos/${repo}/deployments/${dep.databaseId}/statuses`, {
-          state: 'failure',
-          auto_inactive: false,
-          description: `v1 reconciled=not-started-pre-dispatch run=${selfRunId}`,
-        });
+        postStatus(
+          repo,
+          dep.databaseId,
+          'failure',
+          `v1 reconciled=not-started-pre-dispatch run=${selfRunId}`,
+        );
         appendSummary([
           `- Deployment #${dep.databaseId} (\`${payload.deployRequestId}\`): 実行元終了＋\`phase=pre-fence\` のみ＋Cloudflare 一致 0 件を証明できたため、未配信として解消しました`,
         ]);
@@ -3096,11 +2771,12 @@ export function createDeployProductionCli(overrides = {}) {
         cfApiError,
       });
       if (override.allowed) {
-        ghSend('POST', `repos/${repo}/deployments/${dep.databaseId}/statuses`, {
-          state: 'failure',
-          auto_inactive: false,
-          description: `v1 reconciled=manual-not-deployed run=${selfRunId}`,
-        });
+        postStatus(
+          repo,
+          dep.databaseId,
+          'failure',
+          `v1 reconciled=manual-not-deployed run=${selfRunId}`,
+        );
         appendSummary([
           `- Deployment #${dep.databaseId}: 手動 Cloudflare 実確認に基づき未配信として解消しました (理由: ${overrideReason})`,
         ]);

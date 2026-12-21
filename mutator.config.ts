@@ -6,6 +6,9 @@ export default defineConfig({
     'scripts/lib/**/*.mjs',
     'scripts/deploy-production.mjs',
     'scripts/dependabot-auto-merge.mjs',
+    'scripts/dependabot-fetch.mjs',
+    'scripts/deployment-history.mjs',
+    'scripts/release-github.mjs',
   ],
   exclude: ['src/lib/chapters.ts', '**/*.test.ts'],
 });

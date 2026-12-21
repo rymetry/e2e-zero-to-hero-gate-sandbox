@@ -494,73 +494,24 @@ export function extractRealCfDeploymentMeta({
   latestDescription,
   payload,
 }) {
-  const rawDesc =
-    typeof latestDescription === 'string'
-      ? latestDescription
-      : latestDescription == null
-        ? ''
-        : String(latestDescription);
-  const hasNonEmptyDesc = rawDesc.trim().length > 0;
-  const parsedDesc = parseStructuredKeyValues(rawDesc);
-
-  if (hasNonEmptyDesc && !parsedDesc.ok) {
-    return {
-      cfDeployedAt: null,
-      cfDeployedMs: null,
-      cfVersionId: null,
-      cfDeploymentId: null,
-      liveProbeStatus: null,
-    };
-  }
-
-  const descHasAt = parsedDesc.ok && Object.hasOwn(parsedDesc.fields, 'at');
-  let cfDeployedAt = null;
-  if (descHasAt) {
-    const rawAt = parsedDesc.fields.at;
-    cfDeployedAt = parseStrictIsoMs(rawAt) !== null ? rawAt.trim() : null;
-  } else if (
-    !hasNonEmptyDesc &&
-    deployMode === 'baseline' &&
-    typeof payload?.cfDeployedAt === 'string'
-  ) {
-    cfDeployedAt =
-      parseStrictIsoMs(payload.cfDeployedAt) !== null
-        ? payload.cfDeployedAt.trim()
-        : null;
-  }
-
-  const cfDeployedMs =
-    cfDeployedAt !== null ? parseStrictIsoMs(cfDeployedAt) : null;
-  const cfVersionId =
-    (parsedDesc.ok ? cleanMetaToken(parsedDesc.fields.ver) : null) ??
-    (!hasNonEmptyDesc && deployMode === 'baseline'
-      ? cleanMetaToken(payload?.cfVersionId)
-      : null);
-  const cfDeploymentId =
-    (parsedDesc.ok ? cleanMetaToken(parsedDesc.fields.dep) : null) ??
-    (!hasNonEmptyDesc && deployMode === 'baseline'
-      ? cleanMetaToken(payload?.cfDeploymentId)
-      : null);
-
-  /** @type {'match' | 'mismatch' | 'unknown' | null} */
-  let liveProbeStatus = null;
-  if (parsedDesc.ok && typeof parsedDesc.fields.probe === 'string') {
-    const normalizedProbe = parsedDesc.fields.probe.trim();
-    if (
-      normalizedProbe === 'match' ||
-      normalizedProbe === 'mismatch' ||
-      normalizedProbe === 'unknown'
-    ) {
-      liveProbeStatus = normalizedProbe;
-    }
-  }
-
+  // 記録元はまとめて選び、不完全なステータスを基準登録の値で補わない。
+  const description = String(latestDescription ?? '').trim();
+  const parsed = parseStructuredKeyValues(description);
+  const fields = parsed.ok ? parsed.fields : null;
+  const baseline = !description && deployMode === 'baseline' ? payload : null;
+  const at =
+    fields && Object.hasOwn(fields, 'at') ? fields.at : baseline?.cfDeployedAt;
+  const cfDeployedMs = parseStrictIsoMs(at);
+  const probe = fields?.probe;
   return {
-    cfDeployedAt,
+    cfDeployedAt: cfDeployedMs === null ? null : at.trim(),
     cfDeployedMs,
-    cfVersionId,
-    cfDeploymentId,
-    liveProbeStatus,
+    cfVersionId: cleanMetaToken(fields?.ver ?? baseline?.cfVersionId),
+    cfDeploymentId: cleanMetaToken(fields?.dep ?? baseline?.cfDeploymentId),
+    liveProbeStatus:
+      probe === 'match' || probe === 'mismatch' || probe === 'unknown'
+        ? probe
+        : null,
   };
 }
 

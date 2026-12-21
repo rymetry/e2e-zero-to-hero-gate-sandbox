@@ -13,19 +13,20 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchCompleteActionsList } from './actions-list.mjs';
 import { fetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
-import { verifyRecoveryReceipt } from './deployment-history.mjs';
+import {
+  deploymentNodes,
+  deploymentSummary,
+  verifyRecoveryReceipt,
+} from './deployment-history.mjs';
 import { evaluateDependabotPolicy } from './lib/dependabot-policy.mjs';
 import {
   assertDeploymentRecords,
-  GITHUB_ACTIONS_APP_ID,
   parseDeploymentState,
-  REQUIRED_CHECK_NAME,
   resolveExplicitDecisionTimestamp,
 } from './lib/deploy-gate.mjs';
 import { collectPages } from './lib/pages.mjs';
 import {
   analyzeImpact,
-  DEPLOY_RECORD_ENVIRONMENT,
   deriveGuideDeploymentState,
   evaluateHoldIssueState,
   evaluateVerificationRecords,
@@ -36,69 +37,29 @@ import {
   validateReferencedEvidenceComment,
 } from './lib/pr-verification.mjs';
 import {
-  HOLD_ISSUE_QUERY,
-  parseHoldIssueGraphqlResponse,
-} from './lib/release-hold.mjs';
-import {
   apiFailure,
   extractGhHttpStatus,
   isGhHttpStatus,
   isSha40,
   matchesEvidenceRun,
   parseStrictIsoMs,
-  resolveNextGraphqlCursor,
   verifyEvidenceComment,
 } from './lib/release-shared.mjs';
+import {
+  checkRequiredCiPassed,
+  contentHistory,
+  fetchEvidenceReference,
+  fetchHoldIssueGraphql,
+  fetchPrHistory,
+  ghJson as gh,
+  resolveReleaseOwners,
+  resolveRepositoryNameWithOwner,
+} from './release-github.mjs';
 
 const CHAPTERS_DIR = new URL('../src/content/chapters/', import.meta.url);
 const PR_FILES_LIMIT = 3000;
 const COMPARE_FILES_LIMIT = 300;
 const MAX_CONSECUTIVE_LOOKUP_FAILURES = 3;
-
-const PRODUCTION_DEPLOYMENTS_QUERY = `
-query($owner: String!, $name: String!, $environment: String!, $cursor: String) {
-  repository(owner: $owner, name: $name) {
-    deployments(
-      environments: [$environment]
-      first: 100
-      after: $cursor
-      orderBy: { field: CREATED_AT, direction: DESC }
-    ) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        databaseId
-        commitOid
-        environment
-        payload
-        createdAt
-        latestStatus {
-          state
-          description
-          createdAt
-        }
-      }
-    }
-  }
-}
-`;
-
-/**
- * @param {string[]} args
- * @param {string} [input]
- */
-function gh(args, input) {
-  return JSON.parse(
-    execFileSync('gh', args, {
-      encoding: 'utf8',
-      input,
-      stdio: 'pipe',
-      maxBuffer: 64 * 1024 * 1024,
-    }),
-  );
-}
 
 /**
  * @param {'POST' | 'PATCH'} method
@@ -147,55 +108,12 @@ function formatError(error) {
 }
 
 function resolveRepositoryNameWithOwnerBestEffort() {
-  const fromEnv = (
-    process.env.GH_REPO ||
-    process.env.GITHUB_REPOSITORY ||
-    ''
-  ).trim();
-  if (fromEnv?.includes('/')) {
-    const [owner, name] = fromEnv.split('/', 2);
-    if (owner && name) return { owner, name };
-  }
   try {
-    const viewed = gh(['repo', 'view', '--json', 'nameWithOwner']);
-    const [owner, name] = String(viewed?.nameWithOwner ?? '').split('/', 2);
-    if (owner && name) return { owner, name };
+    return resolveRepositoryNameWithOwner();
   } catch (error) {
     console.warn(`リポジトリ名の取得失敗（${apiFailure(error)}）`);
+    return null;
   }
-  return null;
-}
-
-/** @param {string | null} repoOwner */
-function resolveReleaseOwners(repoOwner) {
-  const raw = (process.env.RELEASE_OWNERS ?? '')
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-  if (raw.length > 0) return raw;
-  return repoOwner ? [repoOwner] : [];
-}
-
-/**
- * @param {string} owner
- * @param {string} name
- * @param {number} holdIssueNumber
- * @param {(args: string[], input?: string) => any} [ghFn]
- */
-export function fetchHoldIssueGraphql(owner, name, holdIssueNumber, ghFn = gh) {
-  const response = ghFn([
-    'api',
-    'graphql',
-    '-f',
-    `query=${HOLD_ISSUE_QUERY}`,
-    '-f',
-    `owner=${owner}`,
-    '-f',
-    `name=${name}`,
-    '-F',
-    `number=${holdIssueNumber}`,
-  ]);
-  return parseHoldIssueGraphqlResponse(response);
 }
 
 /**
@@ -205,65 +123,12 @@ export function fetchHoldIssueGraphql(owner, name, holdIssueNumber, ghFn = gh) {
  */
 export function fetchProductionDeploymentsGraphql(owner, name, ghFn = gh) {
   const deployments = [];
-  /** @type {string | null} */
-  let cursor = null;
-  /** @type {Set<string>} */
-  const seenCursors = new Set();
-
-  while (true) {
-    const args = [
-      'api',
-      'graphql',
-      '-f',
-      `query=${PRODUCTION_DEPLOYMENTS_QUERY}`,
-      '-f',
-      `owner=${owner}`,
-      '-f',
-      `name=${name}`,
-      '-f',
-      `environment=${DEPLOY_RECORD_ENVIRONMENT}`,
-    ];
-    if (cursor !== null) {
-      args.push('-f', `cursor=${cursor}`);
-    }
-    const response = ghFn(args);
-    if (Array.isArray(response?.errors) && response.errors.length > 0) {
-      const messages = response.errors
-        .map((err) => err?.message ?? String(err))
-        .join('; ');
-      throw new Error(messages);
-    }
-    const connection = response?.data?.repository?.deployments;
-    if (!connection || !Array.isArray(connection.nodes)) {
-      throw new Error(
-        'GitHub GraphQL deployments 応答に deployments.nodes が含まれていません',
-      );
-    }
-    const nodes = connection.nodes;
-    for (const node of nodes) {
-      if (!node) throw new Error('GitHub Deployments に欠落があります');
-      deployments.push({
-        id: node.databaseId,
-        sha: node.commitOid,
-        environment: node.environment,
-        latestState: parseDeploymentState(node.latestStatus),
-        latestDescription: node.latestStatus?.description ?? null,
-        latestStatusCreatedAt: node.latestStatus?.createdAt ?? null,
-        payload: node.payload ?? null,
-        createdAt: node.createdAt ?? null,
-      });
-    }
-    const nextCursor = resolveNextGraphqlCursor(
-      connection?.pageInfo,
-      seenCursors,
-      'GitHub Deployments',
+  for (const node of deploymentNodes(owner, name, ghFn, 'commitOid')) {
+    if (!node) throw new Error('GitHub Deployments に欠落があります');
+    deployments.push(
+      deploymentSummary(node, parseDeploymentState(node.latestStatus)),
     );
-    if (nextCursor === null) {
-      break;
-    }
-    cursor = nextCursor;
   }
-
   const records = deployments.map(toGuideDeploymentRecord);
   assertDeploymentRecords(records);
   for (const record of records)
@@ -271,13 +136,12 @@ export function fetchProductionDeploymentsGraphql(owner, name, ghFn = gh) {
   return deployments;
 }
 
-/**
- * 公開保留管理 Issue と本番配信履歴をベストエフォートで取得する。
- * 変数未設定や API 失敗時は「未取得」へフォールバックし、PR ガイド更新自体は絶対に失敗させない。
- */
 function loadRepoReleaseStateBestEffort() {
   const repoInfo = resolveRepositoryNameWithOwnerBestEffort();
-  const releaseOwners = resolveReleaseOwners(repoInfo?.owner ?? null);
+  const releaseOwners = resolveReleaseOwners(
+    repoInfo?.owner ?? null,
+    process.env.RELEASE_OWNERS,
+  );
 
   /** @type {'公開保留中' | '公開可能' | '未取得'} */
   let holdState = '未取得';
@@ -631,9 +495,6 @@ export function fetchUndeployedCumulativeBestEffort(
 }
 
 /**
- * PR 本文の `### 差分検証メモ` が参照している同一リポジトリのコメントおよび Actions run を照合する。
- * 参照がない場合は `{ status: 'none', reasons: [] }` を返し、ローカル要約のみのメモをそのまま許可する。
- * 同一 PR のコメントは既に取得済みの `prComments` から優先参照し、追加 API 呼び出しを行わない。
  * @param {{
  *   headSha: string,
  *   prNumber: number,
@@ -703,36 +564,33 @@ export function verifyPrEvidenceReferences({
     }
 
     const apiRepo = /** @type {string} */ (repoFullName).trim();
-    if (ref.kind === 'comment') {
-      let comment = prCommentsById.get(ref.commentId);
-
-      if (!comment) {
-        try {
-          comment = ghFn([
-            'api',
-            `repos/${apiRepo}/issues/comments/${ref.commentId}`,
-          ]);
-        } catch (error) {
-          if (isGhHttpStatus(error, 404)) {
-            invalidReasons.push(
-              `参照コメント #issuecomment-${ref.commentId} が存在しないか削除済みです (EVIDENCE_COMMENT_MISSING)`,
-            );
-          } else {
-            unverifiedReasons.push(
-              `参照コメント #issuecomment-${ref.commentId} を照会できませんでした（${apiFailure(error)}）`,
-            );
-          }
+    if (ref.kind !== 'comment' && ref.kind !== 'run') continue;
+    let evidence =
+      ref.kind === 'comment' ? prCommentsById.get(ref.commentId) : undefined;
+    if (!evidence) {
+      try {
+        evidence = fetchEvidenceReference(apiRepo, ref, ghFn);
+      } catch (error) {
+        if (!isGhHttpStatus(error, 404)) {
+          unverifiedReasons.push(
+            ref.kind === 'comment'
+              ? `参照コメント #issuecomment-${ref.commentId} を照会できませんでした（${apiFailure(error)}）`
+              : `参照 Actions run #${ref.runId} を未照合（${apiFailure(error)}、マージ後の配信ゲートで確認されます）`,
+          );
           continue;
         }
       }
-
-      if (!comment || typeof comment !== 'object') {
-        invalidReasons.push(
-          `参照コメント #issuecomment-${ref.commentId} が存在しないか削除済みです (EVIDENCE_COMMENT_MISSING)`,
-        );
-        continue;
-      }
-
+    }
+    if (!evidence || typeof evidence !== 'object') {
+      invalidReasons.push(
+        ref.kind === 'comment'
+          ? `参照コメント #issuecomment-${ref.commentId} が存在しないか削除済みです (EVIDENCE_COMMENT_MISSING)`
+          : `参照 Actions run #${ref.runId} が存在しません (EVIDENCE_RUN_MISSING)`,
+      );
+      continue;
+    }
+    if (ref.kind === 'comment') {
+      const comment = evidence;
       const commentCheck = validateReferencedEvidenceComment({
         commentId: ref.commentId,
         authorLogin: comment.user?.login ?? '',
@@ -772,39 +630,15 @@ export function verifyPrEvidenceReferences({
       continue;
     }
 
-    if (ref.kind === 'run') {
-      let run;
-      try {
-        run = ghFn(['api', `repos/${apiRepo}/actions/runs/${ref.runId}`]);
-      } catch (error) {
-        if (isGhHttpStatus(error, 404)) {
-          invalidReasons.push(
-            `参照 Actions run #${ref.runId} が存在しません (EVIDENCE_RUN_MISSING)`,
-          );
-        } else {
-          unverifiedReasons.push(
-            `参照 Actions run #${ref.runId} を未照合（${apiFailure(error)}、マージ後の配信ゲートで確認されます）`,
-          );
-        }
-        continue;
-      }
-
-      if (!run || typeof run !== 'object') {
-        invalidReasons.push(
-          `参照 Actions run #${ref.runId} が存在しません (EVIDENCE_RUN_MISSING)`,
-        );
-        continue;
-      }
-
-      if (run.status !== 'completed' || run.conclusion !== 'success') {
-        invalidReasons.push(
-          `参照 Actions run #${ref.runId} が成功完了していません (${run.status ?? 'unknown'}/${run.conclusion ?? 'none'})`,
-        );
-      } else if (!matchesEvidenceRun(run, apiRepo, headSha)) {
-        invalidReasons.push(
-          `参照 Actions run #${ref.runId} の対象が一致しません (EVIDENCE_RUN_TARGET_MISMATCH)`,
-        );
-      }
+    const run = evidence;
+    if (run.status !== 'completed' || run.conclusion !== 'success') {
+      invalidReasons.push(
+        `参照 Actions run #${ref.runId} が成功完了していません (${run.status ?? 'unknown'}/${run.conclusion ?? 'none'})`,
+      );
+    } else if (!matchesEvidenceRun(run, apiRepo, headSha)) {
+      invalidReasons.push(
+        `参照 Actions run #${ref.runId} の対象が一致しません (EVIDENCE_RUN_TARGET_MISMATCH)`,
+      );
     }
   }
 
@@ -875,27 +709,8 @@ export function auditPrDecision(
   ) {
     return { ok: false, reason: 'AUDIT_UNAVAILABLE' };
   }
-  const [owner, name] = repoState.repoFullName.split('/');
   try {
-    const result = ghFn([
-      'api',
-      'graphql',
-      '-f',
-      `owner=${owner}`,
-      '-f',
-      `name=${name}`,
-      '-F',
-      `pr=${pr.number}`,
-      '-f',
-      `query=query($owner: String!, $name: String!, $pr: Int!) {
-        repository(owner: $owner, name: $name) {
-          pullRequest(number: $pr) {
-            body createdAt lastEditedAt baseRefOid headRefOid author { login } editor { login }
-            userContentEdits(last: 100) { totalCount nodes { createdAt deletedAt editor { login } diff } }
-          }
-        }
-      }`,
-    ]);
+    const result = fetchPrHistory(repoState.repoFullName, pr.number, ghFn);
     if (result?.errors?.length) {
       return {
         ok: false,
@@ -916,17 +731,8 @@ export function auditPrDecision(
       repoFullName: repoState.repoFullName,
       body: node.body,
       createdAt: node.createdAt,
-      lastEditedAt: node.lastEditedAt ?? null,
       mergedAt: observedAt,
-      author: node.author?.login ?? null,
-      editor: node.editor?.login ?? null,
-      editsTotalCount: node.userContentEdits.totalCount,
-      edits: node.userContentEdits.nodes.map((edit) => ({
-        createdAt: edit.createdAt ?? null,
-        deletedAt: edit.deletedAt ?? null,
-        editor: edit.editor?.login ?? null,
-        diff: edit.diff ?? null,
-      })),
+      ...contentHistory(node),
       owners: repoState.releaseOwners,
       expectedTuple: {
         holdEventId: repoState.holdEventId,
@@ -960,19 +766,7 @@ export function auditPrDecision(
  */
 export function checkCurrentHead(headSha, repo, ghFn = gh) {
   try {
-    const result = ghFn([
-      'api',
-      `repos/${repo}/commits/${headSha}/check-runs?check_name=${REQUIRED_CHECK_NAME}&per_page=100`,
-    ]);
-    const latest = (result?.check_runs ?? [])
-      .filter(
-        (run) =>
-          run.name === REQUIRED_CHECK_NAME &&
-          run.app?.id === GITHUB_ACTIONS_APP_ID &&
-          run.head_sha === headSha,
-      )
-      .sort((a, b) => Number(b.id) - Number(a.id))[0];
-    return latest?.status === 'completed' && latest.conclusion === 'success';
+    return checkRequiredCiPassed(repo, headSha, ghFn);
   } catch (error) {
     console.warn(
       `必須 CI の取得失敗（${repo}@${headSha}、${apiFailure(error)}）`,
