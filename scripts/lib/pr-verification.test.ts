@@ -2362,7 +2362,7 @@ describe('hold issue evaluation, deployment selection, closing keyword guard, an
     }
   });
 
-  it('selects latest sandbox-legacy-10 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
+  it('selects latest sandbox-release-22eae19 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
     const latestState = deriveGuideDeploymentState([
       // Newer createdAt, older cfDeployedAt -> loses to real cfDeployedAt
       {
@@ -4182,7 +4182,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 101,
         sha: 'a'.repeat(40),
-        environment: 'sandbox-legacy-10',
+        environment: 'sandbox-release-22eae19',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=2026-12-19T01:00:00Z ver=v1 dep=d1',
         latestStatusCreatedAt: '2026-12-19T01:00:01Z',
@@ -4197,7 +4197,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 102,
         sha: 'b'.repeat(40),
-        environment: 'sandbox-legacy-10',
+        environment: 'sandbox-release-22eae19',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=not-a-timestamp ver=v2 dep=d2',
         latestStatusCreatedAt: '2026-12-19T02:00:01Z',
