@@ -1,7 +1,7 @@
 // 公開判定・配信履歴の共通ドメイン定義（deploy-gate / pr-verification / post-deploy-reminder の単一正本）。
 // 外部 I/O を持たず、PR 案内・本番配信ゲート・配信後リマインドで同一の解釈を保証する。
 
-export const DEPLOY_RECORD_ENVIRONMENT = 'sandbox-check-16';
+export const DEPLOY_RECORD_ENVIRONMENT = 'sandbox-check-19';
 export const DEPLOY_RECORD_SCHEMA = 'deploy-record-v2';
 
 const SHA40_PATTERN = /^[0-9a-f]{40}$/;
@@ -28,7 +28,12 @@ const HTML_TAG_AT = new RegExp(HTML_TAG.source, 'iy');
 const INVISIBLE_ENTITY =
   /&(?:[a-z]*space|nbsp|ensp|emsp(?:13|14)?|thinsp|hairsp|numsp|puncsp|tab|newline|shy|zwn?j|lrm|rlm|nobreak|af|it|ic|applyfunction|invisibletimes|invisiblecomma);/gi;
 
-const COMMENT_FIELDS = new Set(['head SHA', '公開前必須結果', '公開前判定']);
+const COMMENT_VALUE_PATTERNS = new Map([
+  ['head SHA', /^[a-f0-9]{40}/i],
+  ['公開前必須結果', /^(?:不?合格|未検証)/],
+  ['公開前判定', /^公開(?:可能|保留)/],
+]);
+const COMMENT_FIELDS = new Set(COMMENT_VALUE_PATTERNS.keys());
 const NOTE_FIELDS = new Set([
   '影響範囲と選定理由',
   '確認結果・証跡リンク',
@@ -472,7 +477,7 @@ export function evaluateHoldIssue(
 }
 
 /**
- * `sandbox-check-16` Deployment から Cloudflare 実配信時刻（`cfDeployedAt`）と識別子だけを抽出する。
+ * `sandbox-check-19` Deployment から Cloudflare 実配信時刻（`cfDeployedAt`）と識別子だけを抽出する。
  * GitHub 側の登録時刻（`createdAt` / `latestStatusCreatedAt`）へは一切代替しない。
  * `baseline` の `payload.cfDeployedAt` フォールバックは `latestDescription` が空または欠損のときだけ許可し、
  * 非空の `latestDescription` が不正な場合はフェイルクローズ（全項目 `null`）とする。
@@ -515,6 +520,20 @@ export function extractRealCfDeploymentMeta({
   };
 }
 
+/** @param {string} line */
+function startsNewBlock(line) {
+  return (
+    /^[ \t]*$/.test(line) ||
+    BACKTICK_FENCE_OPEN_PATTERN.test(line) ||
+    TILDE_FENCE_OPEN_PATTERN.test(line) ||
+    /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) ||
+    HTML_COMMENT_LINE_START_PATTERN.test(line) ||
+    BLOCKQUOTE_LINE_PATTERN.test(line) ||
+    LIST_ITEM_LINE_PATTERN.test(line) ||
+    THEMATIC_BREAK_LINE_PATTERN.test(line)
+  );
+}
+
 /**
  * 現在位置から同一ブロック内でちょうど `tickCount` 個連続するバッククォート列の開始位置を探す。
  * 空行・テーブル行・引用・リスト・水平線・コードフェンス開始行・ATX 見出し行・行頭 HTML コメントを越えては探索しない。
@@ -539,17 +558,7 @@ function findClosingBacktickRun(text, fromIndex, tickCount) {
       const nextNl = text.indexOf('\n', nextLineStart);
       const nextLineEnd = nextNl === -1 ? len : nextNl;
       const nextLine = text.slice(nextLineStart, nextLineEnd);
-      if (
-        /^[ \t]*$/.test(nextLine) ||
-        BACKTICK_FENCE_OPEN_PATTERN.test(nextLine) ||
-        TILDE_FENCE_OPEN_PATTERN.test(nextLine) ||
-        ATX_HEADING_PATTERN.test(nextLine) ||
-        HTML_COMMENT_LINE_START_PATTERN.test(nextLine) ||
-        TABLE_ROW_LINE_PATTERN.test(nextLine) ||
-        BLOCKQUOTE_LINE_PATTERN.test(nextLine) ||
-        LIST_ITEM_LINE_PATTERN.test(nextLine) ||
-        THEMATIC_BREAK_LINE_PATTERN.test(nextLine)
-      ) {
+      if (startsNewBlock(nextLine) || TABLE_ROW_LINE_PATTERN.test(nextLine)) {
         return -1;
       }
       currentLineStart = nextLineStart;
@@ -932,17 +941,24 @@ function memoProblem(index, message, reason = 'INVALID_MEMO_TABLE') {
  * 表の外では説明文の部分一致を重複としない。装飾や不可視文字だけを挟んだ項目名は区別できない。
  * @param {string} label
  * @param {Set<string>} fields
+ * @param {string} [tableValue]
  */
-function competingLabel(label, fields) {
+function competingLabel(label, fields, tableValue) {
   const plain = decodeNumericReferences(label)
     .replace(HTML_TAG, '')
     .replace(INVISIBLE_ENTITY, '')
     .replace(/[\s\p{Default_Ignorable_Code_Point}*_~`]/gu, '');
-  return [...fields].some(
-    (field) =>
-      field.replaceAll(' ', '') === plain ||
-      (plain.includes('[') && containsLabel(plain, field)),
-  );
+  return [...fields].some((field) => {
+    const name = field.replaceAll(' ', '');
+    if (plain === name || (plain.includes('[') && containsLabel(plain, field)))
+      return true;
+    if (tableValue === undefined || !plain.includes(name)) return false;
+    // 同じ表の注記付き項目や判定値の再掲は、「head SHA の一致」などの確認項目と区別する。
+    return (
+      plain.split(/[\p{P}\p{S}]+/u).includes(name) ||
+      COMMENT_VALUE_PATTERNS.get(field)?.test(visibleCellText(tableValue))
+    );
+  });
 }
 
 /**
@@ -989,6 +1005,11 @@ function readReleaseRows(lines, source, memoStart) {
   )
     end++;
 
+  // GFM では行頭の縦棒を省いても表が続く。競合は表示範囲全体で調べ、判定値はひな形の行だけから取る。
+  let tableEnd = end;
+  while (tableEnd < lines.length && !startsNewBlock(source[tableEnd]))
+    tableEnd++;
+
   const text = lines.join('\n');
   // HTML 表では次のセルや行の前の終了タグが省略されることがある。
   for (const cell of text.matchAll(
@@ -1004,9 +1025,10 @@ function readReleaseRows(lines, source, memoStart) {
 
   for (const [index, line] of lines.entries()) {
     const raw = line.trim();
-    const inside = start <= index && index < end;
+    const inRecord = start <= index && index < end;
+    const inTable = start <= index && index < tableEnd;
     if (
-      !inside &&
+      !inRecord &&
       isMemo &&
       (raw.includes('公開保留') ||
         (raw.includes('|') && [...fields].some((field) => raw.includes(field))))
@@ -1033,13 +1055,13 @@ function readReleaseRows(lines, source, memoStart) {
         BLOCKQUOTE_LINE_PATTERN.test(raw) || LIST_ITEM_LINE_PATTERN.test(raw)
           ? (cells[0] ?? '')
           : label;
-      if (competingLabel(candidate, fields))
+      if (competingLabel(candidate, fields, inTable ? cells[0] : undefined))
         return memoProblem(
           index,
-          'の項目名は装飾や空白を加えず、ひな形どおりに記入してください',
+          'の項目名は装飾や空白を加えず、ひな形どおりに一度だけ記入してください',
           'DUPLICATE_MEMO_ROW',
         );
-      if (isMemo && inside)
+      if (isMemo && inTable)
         return memoProblem(
           index,
           'の余分な行を表の外に移し、ひな形の 9 項目だけを残してください',
@@ -1069,7 +1091,7 @@ function readReleaseRows(lines, source, memoStart) {
         'の行頭と行末を縦棒で囲み、項目と内容を分けてください',
         'DUPLICATE_MEMO_ROW',
       );
-    if (!inside && (isMemo || label !== '公開前判定')) {
+    if (!inRecord && (isMemo || label !== '公開前判定')) {
       if (index >= end && !lines[end]?.trim() && !rows.has(label))
         return memoProblem(
           end,

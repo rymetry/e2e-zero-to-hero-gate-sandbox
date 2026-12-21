@@ -1091,13 +1091,12 @@ export function evaluateDependabotPolicy({
 
   if (
     changedFiles.some(
-      (file) =>
-        file === '.github/wrangler' || file.startsWith('.github/wrangler/'),
+      (file) => file === 'tools/wrangler' || file.startsWith('tools/wrangler/'),
     )
   ) {
     return ineligible(
       'DEPLOY_WRANGLER_DIR_CHANGED',
-      '配信用 Wrangler (.github/wrangler/) の更新は手動確認対象です',
+      '配信用 Wrangler (tools/wrangler/) の更新は手動確認対象です',
       { ecosystem: 'npm' },
     );
   }

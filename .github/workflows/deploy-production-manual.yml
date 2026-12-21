@@ -235,7 +235,7 @@ jobs:
         if: inputs.mode == 'catch-up' || inputs.mode == 'early-deploy' || inputs.mode == 'rollback'
         run: |
           set -euo pipefail
-          pnpm --dir .gate/.github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+          pnpm --dir .gate/tools/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
 
       - name: Execute approved manual production operation
         id: execute

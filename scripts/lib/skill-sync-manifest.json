@@ -3,7 +3,7 @@
   "localSkills": [
     "pr-verification",
     "verify-e2e-zero-to-hero",
-    "writing-unit-tests"
+    "unit-integration-tests"
   ],
   "packages": [
     {

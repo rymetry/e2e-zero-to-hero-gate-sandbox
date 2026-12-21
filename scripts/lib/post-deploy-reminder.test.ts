@@ -42,7 +42,7 @@ function makePayload(overrides: Record<string, unknown> = {}) {
 
 describe('parseDeployRecordPayload & parseDeployStatusDescription', () => {
   it('exports stable contract constants for workflows and tracking issues', () => {
-    expect(DEPLOY_RECORD_ENVIRONMENT).toBe('sandbox-check-16');
+    expect(DEPLOY_RECORD_ENVIRONMENT).toBe('sandbox-check-19');
     expect(DEPLOY_RECORD_SCHEMA).toBe('deploy-record-v2');
     expect(POST_DEPLOY_BOT_LOGIN).toBe('github-actions[bot]');
     expect(POST_DEPLOY_LABEL).toBe('post-deploy-check');
@@ -235,14 +235,14 @@ describe('collectActualDeploymentTargets', () => {
     ).not.toContain('警告（公開 SHA 不一致）');
   });
 
-  it('returns empty list when no sandbox-check-16 deploy occurred', () => {
+  it('returns empty list when no sandbox-check-19 deploy occurred', () => {
     expect(collectActualDeploymentTargets({ githubDeployments: [] })).toEqual(
       [],
     );
     expect(collectActualDeploymentTargets()).toEqual([]);
   });
 
-  it('includes ONLY SUCCESS sandbox-check-16 deploy-record-v2 targets and excludes non-success states, baseline, notifyPostDeploy=false, wrong env/schema', () => {
+  it('includes ONLY SUCCESS sandbox-check-19 deploy-record-v2 targets and excludes non-success states, baseline, notifyPostDeploy=false, wrong env/schema', () => {
     const nonSuccessStates = [
       'in_progress',
       'IN_PROGRESS',
@@ -1834,7 +1834,7 @@ ${TRACKING_ISSUE_MARKER}
         {
           id: 201,
           sha: SHA_A,
-          environment: 'sandbox-check-16',
+          environment: 'sandbox-check-19',
           latestState: 'SUCCESS',
           latestDescription: 'v1 at=not-valid ver=v1 dep=d1',
           latestStatusCreatedAt: '2026-12-19T02:00:00Z',
@@ -1849,7 +1849,7 @@ ${TRACKING_ISSUE_MARKER}
         {
           id: 202,
           sha: SHA_B,
-          environment: 'sandbox-check-16',
+          environment: 'sandbox-check-19',
           latestState: 'SUCCESS',
           latestDescription: null,
           latestStatusCreatedAt: '2026-12-19T03:00:00Z',

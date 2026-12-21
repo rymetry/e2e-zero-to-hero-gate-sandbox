@@ -388,6 +388,7 @@ const STATIC_IMPACT_RULES = [
       path.startsWith('.github/workflows/') ||
       path.startsWith('.github/scripts/') ||
       path === '.github/dependabot.yml' ||
+      path.startsWith('tools/wrangler/') ||
       /^scripts\/[^/]+\.mjs$/.test(path),
     target: 'ワークフロー・運用スクリプト',
     checks: () => [
@@ -538,6 +539,8 @@ export function evaluateVerificationRecords({ pr, comments }) {
   if (result.lastRecordedBaseSha !== pr.baseSha.trim().toLowerCase())
     return { ...result, status: 'stale-base' };
   const content = validateCanonicalMemoContent(parsedMemo);
+  if (!content.ok && content.reason === 'EVIDENCE_REFERENCE_INVALID')
+    return { ...result, status: 'invalid-format' };
   const complete =
     (content.ok || content.reason === 'REQUIRED_RESULT_NOT_PASSED') &&
     ['合格', '不合格', '未検証'].includes(parsedMemo.memo.requiredResult) &&
@@ -1472,7 +1475,7 @@ export function evaluateAutoDeployReadiness({
     EVIDENCE_MISSING:
       '確認結果・証跡リンクに検証結果の要約または参照を記入してください',
     EVIDENCE_REFERENCE_INVALID:
-      '確認結果・証跡リンクには検証結果の要約、同じ PR の証跡コメント（`#issuecomment-<id>` または URL）、同一リポジトリの許可された Actions run の URL が使えます。リンク先は同じ欄に直接記入し、その他のリンクはメモ外の `## 参考` に移してください',
+      '確認結果・証跡リンクには検証結果の要約、同じ PR の証跡コメント（`#issuecomment-<id>` または URL）、同一リポジトリの許可された Actions run の URL が使えます。`#数字` は Issue 参照になるため、観点番号は「観点 3」のように書いてください。リンク先は同じ欄に直接記入し、その他のリンクはメモ外の `## 参考` に移してください',
     UNVERIFIED_FIELD_MISSING: '未検証の必須項目と理由が未記入',
     REQUIRED_RESULT_NOT_PASSED: '公開前必須結果が「合格」ではない',
   };
@@ -1714,7 +1717,7 @@ export function renderVerificationGuide({
     evaluation.status === 'current' && !isDependabot && pr.audit?.ok === false
       ? {
           AMBIGUOUS_DECISION_HISTORY:
-            '書式の訂正だけでは判定時刻を更新できません。正しい表で「公開保留」を保存し、解除後に再検証してから「公開可能」に更新してください。',
+            '過去の版で公開判定を特定できません。正しい表で「公開保留」を保存し、解除後に再検証してから「公開可能」に更新してください。',
           UNPROVABLE_EDIT_HISTORY:
             '本文と全編集履歴を再取得してください。履歴の欠損や取得上限で確認できない場合は、新しい PR で差分を再検証してください。',
         }[pr.audit.reason]

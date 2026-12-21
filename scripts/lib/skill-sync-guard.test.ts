@@ -178,7 +178,7 @@ describe('manifest-derived constants, targetPackages parser, and path/base64 pri
       '.agents/skills/mutation-test-loop',
       '.agents/skills/e2e',
       '.agents/skills/other-skill/SKILL.md',
-      '.agents/skills/writing-unit-tests/SKILL.md',
+      '.agents/skills/unit-integration-tests/SKILL.md',
       '.agents/other/mutator/SKILL.md',
       '.agents/hooks/self-test.sh',
       '.claude/skills/mutator/SKILL.md',
@@ -847,7 +847,7 @@ describe('validateSkillSyncBundle', () => {
     expect(
       validateSkillSyncBundle({
         bundle: makeBundle({
-          deletedPaths: ['.agents/skills/writing-unit-tests/SKILL.md'],
+          deletedPaths: ['.agents/skills/unit-integration-tests/SKILL.md'],
         }),
         livePr: makeLivePr(),
         repoFullName: REPO,

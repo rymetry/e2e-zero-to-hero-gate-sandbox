@@ -166,7 +166,7 @@ jobs:
       - name: Install isolated deploy-only Wrangler without lifecycle scripts
         run: |
           set -euo pipefail
-          pnpm --dir .gate/.github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+          pnpm --dir .gate/tools/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
 
       - name: Re-verify gate, Dekker fence, and deploy static assets
         id: deploy

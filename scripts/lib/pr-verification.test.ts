@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   auditPrDecision,
@@ -930,8 +931,13 @@ describe('analyzeImpact', () => {
       });
     }
 
+    const workflowPaths = [
+      '.github/dependabot.yml',
+      'tools/wrangler/package.json',
+      'tools/wrangler/pnpm-lock.yaml',
+    ];
     const dependabotRes = analyzeImpact({
-      prFiles: [{ status: 'M', path: '.github/dependabot.yml' }],
+      prFiles: workflowPaths.map((path) => ({ status: 'M', path })),
       diffStatus: 'ok',
       chapterOrder: CHAPTER_ORDER,
     });
@@ -943,7 +949,7 @@ describe('analyzeImpact', () => {
       target: 'ワークフロー・運用スクリプト',
       checks: ['権限最小化の確認', '起動条件の確認', '運用手順との整合確認'],
       reason: 'GitHub Actions ワークフロー・運用スクリプトの変更',
-      paths: ['.github/dependabot.yml'],
+      paths: workflowPaths,
       needsConfirmation: false,
     });
 
@@ -953,6 +959,7 @@ describe('analyzeImpact', () => {
       'tsconfig.json.bak',
       'tsconfig/a.json',
       'nested/scripts/check.mjs',
+      'tools/wrangler-other/package.json',
       'scripts/check.mjs.bak',
       'nested/src/content/chapters/01.mdx',
       'src/content/chapters/01.mdx.bak',
@@ -2362,7 +2369,7 @@ describe('hold issue evaluation, deployment selection, closing keyword guard, an
     }
   });
 
-  it('selects latest sandbox-check-16 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
+  it('selects latest sandbox-check-19 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
     const latestState = deriveGuideDeploymentState([
       // Newer createdAt, older cfDeployedAt -> loses to real cfDeployedAt
       {
@@ -2929,6 +2936,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       });
       expect(guide).toContain(reason);
       expect(guide).toContain(action);
+      expect(guide).not.toContain('書式の訂正だけでは');
       expect(guide).not.toContain(other);
       expect(guide).not.toContain('有効な記録を確認済み');
       expect(guide).toContain('| マージ後の自動配信見込み | マージのみ');
@@ -4182,7 +4190,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 101,
         sha: 'a'.repeat(40),
-        environment: 'sandbox-check-16',
+        environment: 'sandbox-check-19',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=2026-12-19T01:00:00Z ver=v1 dep=d1',
         latestStatusCreatedAt: '2026-12-19T01:00:01Z',
@@ -4197,7 +4205,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 102,
         sha: 'b'.repeat(40),
-        environment: 'sandbox-check-16',
+        environment: 'sandbox-check-19',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=not-a-timestamp ver=v2 dep=d2',
         latestStatusCreatedAt: '2026-12-19T02:00:01Z',
@@ -7796,6 +7804,19 @@ describe('canonical PR guide', () => {
     );
   });
 
+  it('does not warn about the instructions in a completed PR template', () => {
+    const template = readFileSync('.github/PULL_REQUEST_TEMPLATE.md', 'utf8');
+    const body = makeV3PrBody();
+    const guide = render(
+      template.replace(
+        /^### 差分検証メモ[\s\S]*?(?=^## )/m,
+        body.slice(body.indexOf('### 差分検証メモ')),
+      ),
+    );
+    expect(guide).toContain('| マージ後の自動配信見込み | 自動配信対象');
+    expect(guide).not.toContain('（表の外）');
+  });
+
   it('shows the line of a non-binding label outside the record', () => {
     const guide = render(
       makeV3PrBody({ extraBody: '| head SHA の一致 | 確認済み |' }),
@@ -7928,6 +7949,16 @@ describe('canonical PR guide', () => {
         }),
       ),
     ).toContain('| 記録状態 | 記録なし |');
+  });
+
+  it('distinguishes a shorthand issue reference from an ordinary numbered check', () => {
+    const bad = render(makeV3PrBody({ result: '観点 #3 を確認' }));
+    expect(bad).toContain('| 記録状態 | 書式の修正が必要 |');
+    expect(bad).toContain('#数字');
+    expect(bad).not.toContain('自動配信対象（');
+    const good = render(makeV3PrBody({ result: '観点 3 を確認' }));
+    expect(good).toContain('| 記録状態 | 有効な記録を確認済み |');
+    expect(good).toContain('| マージ後の自動配信見込み | 自動配信対象（');
   });
 
   it('names only verifiable targets when an evidence URL is invalid', () => {

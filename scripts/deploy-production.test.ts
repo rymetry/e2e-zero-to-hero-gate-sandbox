@@ -1413,6 +1413,7 @@ describe('early-deploy hold validation at all 3 checkpoints and BUNDLE_DIR', () 
             ]);
           if (query.includes('/jobs?'))
             return {
+              total_count: 1,
               jobs: [{ id: 7001, name: 'deploy', status: 'in_progress' }],
             };
           throw new Error(query);
@@ -1583,6 +1584,7 @@ describe('early-deploy hold validation at all 3 checkpoints and BUNDLE_DIR', () 
           args[1] === `repos/${REPO}/actions/runs/802/jobs?per_page=100&page=1`
         ) {
           return {
+            total_count: 1,
             jobs: [{ id: 8021, name: 'deploy', status: 'in_progress' }],
           };
         }
@@ -1672,6 +1674,7 @@ describe('early-deploy hold validation at all 3 checkpoints and BUNDLE_DIR', () 
           args[1] === `repos/${REPO}/actions/runs/803/jobs?per_page=100&page=1`
         ) {
           return {
+            total_count: 1,
             jobs: [{ id: 8031, name: 'deploy', status: 'in_progress' }],
           };
         }
@@ -1769,6 +1772,7 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
         `repos/${REPO}/actions/runs?status=in_progress&per_page=100&page=1`
       ) {
         return {
+          total_count: 1,
           workflow_runs: [
             {
               id: 850,
@@ -1781,6 +1785,7 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
         args[1] === `repos/${REPO}/actions/runs/850/jobs?per_page=100&page=1`
       ) {
         return {
+          total_count: 1,
           jobs: [{ id: 8501, name: 'rollback', status: 'in_progress' }],
         };
       }
@@ -1943,7 +1948,7 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
       },
     });
     await expect(cli.cmdRollback()).rejects.toThrow(
-      /停止確認.*sandbox-check-16/,
+      /停止確認.*sandbox-check-19/,
     );
     expect(effects).toEqual([]);
   });
@@ -2277,6 +2282,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
           return makeHoldIssueResponse('OPEN');
         if (query.includes('/actions/runs?'))
           return {
+            total_count: Number(active),
             workflow_runs: active
               ? [
                   {
@@ -2287,7 +2293,10 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
               : [],
           };
         if (query.includes('/jobs?'))
-          return { jobs: [{ id: 6, name: 'deploy', status: 'in_progress' }] };
+          return {
+            total_count: 1,
+            jobs: [{ id: 6, name: 'deploy', status: 'in_progress' }],
+          };
         if (query.includes('deployments(')) {
           const before = active
             ? []
@@ -2365,6 +2374,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
           }
           if (query.includes('/actions/runs?'))
             return {
+              total_count: 1,
               workflow_runs: [
                 {
                   id: 5,
@@ -2375,6 +2385,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
             };
           if (query.includes('/jobs?'))
             return {
+              total_count: 1,
               jobs: [{ id: 6, name: 'deploy', status: 'completed', ...job }],
             };
           throw new Error(query);
@@ -2402,6 +2413,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
         id: i + 1,
       }));
       const responses = [
+        [{ [key]: [] }],
         [{ total_count: 1, [key]: [] }],
         [{ total_count: 0, [key]: [item] }],
         [{ total_count: '0', [key]: [] }],
@@ -2438,7 +2450,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
                 ],
               };
             }
-            return pages[page - 1] ?? { [key]: [] };
+            return pages[page - 1];
           },
           ghSend: (_method, path, payload) => {
             expect(path).toBe(`repos/${REPO}/issues/99/comments`);
@@ -2521,7 +2533,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
     });
 
     const brokenRunsCli = createDeployProductionCli({
-      ghJson: () => ({ workflow_runs: null }),
+      ghJson: () => ({ total_count: 0, workflow_runs: null }),
     });
     expect(() => brokenRunsCli.fetchActiveDeployJobs(REPO)).toThrow(
       /配列ではありません/,
@@ -2532,12 +2544,13 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
         const url = args[1] ?? '';
         if (url.includes('/actions/runs?status=in_progress')) {
           return {
+            total_count: 1,
             workflow_runs: [
               { id: 2002, path: '.github/workflows/deploy-production.yml' },
             ],
           };
         }
-        return { jobs: 'invalid' };
+        return { total_count: 0, jobs: 'invalid' };
       },
     });
     expect(() => brokenJobsCli.fetchActiveDeployJobs(REPO)).toThrow(
@@ -2571,11 +2584,12 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
             ]);
           }
           if (mode === 'jobs_error') {
-            return { workflow_runs: 'not-an-array' };
+            return { total_count: 0, workflow_runs: 'not-an-array' };
           }
           const url = args[1] ?? '';
           if (url.endsWith('status=in_progress&per_page=100&page=1')) {
             return {
+              total_count: 101,
               workflow_runs: Array.from({ length: 100 }, (_, i) => ({
                 id: 1000 + i,
                 path: '.github/workflows/ci.yml',
@@ -2584,6 +2598,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
           }
           if (url.endsWith('status=in_progress&per_page=100&page=2')) {
             return {
+              total_count: 101,
               workflow_runs: [
                 {
                   id: 2100,
@@ -2596,6 +2611,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
             url === `repos/${REPO}/actions/runs/2100/jobs?per_page=100&page=1`
           ) {
             return {
+              total_count: 1,
               jobs: [{ id: 2101, name: 'rollback', status: 'in_progress' }],
             };
           }
@@ -2654,7 +2670,7 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
             ]);
           }
           if (query.includes('status=in_progress')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${query}`);
         },
@@ -3127,7 +3143,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
               : makeHoldIssueResponse(end);
           }
           if (query.includes('status=in_progress'))
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           if (query.includes('deployments(')) {
             readDeployments = true;
             return makeDeploymentsGraphqlResponse([]);
@@ -3187,7 +3203,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             ]);
           }
           if (query.includes('status=in_progress')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${query}`);
         },
@@ -3248,7 +3264,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
           ]);
         }
         if (query.includes('status=in_progress')) {
-          return { workflow_runs: [] };
+          return { total_count: 0, workflow_runs: [] };
         }
         throw new Error(`Unexpected ghJson: ${query}`);
       },
@@ -3308,6 +3324,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             }
             if (mode === 'cron_deploy_skipped') {
               return {
+                total_count: 3,
                 jobs: [
                   {
                     id: 1,
@@ -3332,6 +3349,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             }
             if (mode === 'cron_no_deploy_job') {
               return {
+                total_count: 1,
                 jobs: [
                   {
                     id: 1,
@@ -3344,6 +3362,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             }
             if (mode === 'rollback_skipped') {
               return {
+                total_count: 1,
                 jobs: [
                   {
                     id: 1,
@@ -3356,6 +3375,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             }
             if (mode === 'deploy_ran_success') {
               return {
+                total_count: 2,
                 jobs: [
                   {
                     id: 1,
@@ -3374,6 +3394,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             }
             if (mode === 'rollback_ran_page2') {
               return {
+                total_count: 101,
                 jobs: Array.from({ length: 100 }, (_, i) => ({
                   id: 100 + i,
                   name: `step-${i}`,
@@ -3389,6 +3410,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             mode === 'rollback_ran_page2'
           ) {
             return {
+              total_count: 101,
               jobs: [
                 {
                   id: 201,
@@ -3405,7 +3427,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             ]);
           }
           if (query.includes('status=in_progress')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${query}`);
         },
@@ -3481,7 +3503,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
             ]);
           }
           if (query.includes('status=in_progress')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${query}`);
         },
@@ -3569,7 +3591,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
       'scripts/yaml-safe.mjs',
       'scripts/lib/skill-sync-manifest.mjs',
       'scripts/lib/skill-sync-manifest.json',
-      '.github/wrangler',
+      'tools/wrangler',
     ]);
   });
 
@@ -3871,11 +3893,11 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
         log: () => {},
       });
       await expect(cli.cmdReconcile()).rejects.toThrow(
-        /sandbox-check-16.*配信記録が不正/,
+        /sandbox-check-19.*配信記録が不正/,
       );
       expect(outputs).toEqual({ outcome: 'indeterminate' });
       await expect(cli.cmdReadonlyReconcile()).rejects.toThrow(
-        /sandbox-check-16.*配信記録が不正/,
+        /sandbox-check-19.*配信記録が不正/,
       );
       expect(summary.join('\n')).toContain('未確定 Deployment 件数: 取得不可');
       expect(sent).toEqual([]);
@@ -3916,7 +3938,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
         log: () => {},
       });
       await expect(cli.cmdReadonlyReconcile()).rejects.toThrow(
-        /sandbox-check-16.*配信記録が不正/,
+        /sandbox-check-19.*配信記録が不正/,
       );
       expect(summary.join('\n')).toContain('不正な確定済みレコード');
       expect(summary.join('\n')).toContain(
@@ -3924,7 +3946,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
       );
       summary.length = 0;
       await expect(cli.cmdReconcile()).rejects.toThrow(
-        /sandbox-check-16.*配信記録が不正/,
+        /sandbox-check-19.*配信記録が不正/,
       );
       expect(outputs).toEqual({ outcome: 'indeterminate' });
       expect(summary.join('\n')).toContain('不正な確定済みレコード');
@@ -3989,7 +4011,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
       appendSummary: (lines) => summary.push(...lines),
     });
     await expect(cli.cmdReconcile()).rejects.toThrow(
-      /sandbox-check-16.*配信記録が不正/,
+      /sandbox-check-19.*配信記録が不正/,
     );
     expect(sent).toEqual([
       [
@@ -5381,6 +5403,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
           args[1] === `repos/${REPO}/actions/runs/1300/jobs?per_page=100&page=1`
         ) {
           return {
+            total_count: 1,
             jobs: [{ id: 13001, name: 'deploy', status: 'in_progress' }],
           };
         }
@@ -5962,6 +5985,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
           `repos/${REPO}/actions/runs?status=in_progress&per_page=100&page=1`
         ) {
           return {
+            total_count: 1,
             workflow_runs: [
               {
                 id: 860,
@@ -5974,6 +5998,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
           args[1] === `repos/${REPO}/actions/runs/860/jobs?per_page=100&page=1`
         ) {
           return {
+            total_count: 1,
             jobs: [{ id: 8601, name: 'rollback', status: 'in_progress' }],
           };
         }
@@ -6135,6 +6160,7 @@ describe('catch-up deployment after approval', () => {
           args[1] === `repos/${REPO}/actions/runs/1200/jobs?per_page=100&page=1`
         ) {
           return {
+            total_count: 1,
             jobs: [{ id: 12001, name: 'deploy', status: 'in_progress' }],
           };
         }
@@ -8426,6 +8452,7 @@ describe('Manual early deployment freshness', () => {
             ]);
           if (query.includes('/actions/runs/801/jobs?'))
             return {
+              total_count: 1,
               jobs: [{ id: 8011, name: 'deploy', status: 'in_progress' }],
             };
           throw new Error(`Unexpected ghJson: ${query}`);
@@ -8525,20 +8552,20 @@ describe('Periodic reconciliation alerts', () => {
             ]);
           }
           if (url.includes('/actions/runs?')) {
-            return {
-              workflow_runs:
-                probes >= 2 && phase === 'in-progress'
-                  ? [
-                      {
-                        id: 801,
-                        path: '.github/workflows/deploy-production.yml',
-                      },
-                    ]
-                  : [],
-            };
+            const runs =
+              probes >= 2 && phase === 'in-progress'
+                ? [
+                    {
+                      id: 801,
+                      path: '.github/workflows/deploy-production.yml',
+                    },
+                  ]
+                : [];
+            return { total_count: runs.length, workflow_runs: runs };
           }
           if (url.includes('/actions/runs/801/jobs?'))
             return {
+              total_count: 1,
               jobs: [{ id: 802, name: 'deploy', status: 'in_progress' }],
             };
           throw new Error(`Unexpected request: ${url}`);
@@ -8603,6 +8630,7 @@ describe('Periodic reconciliation alerts', () => {
           }
           if (url.includes('/actions/runs?'))
             return {
+              total_count: 1,
               workflow_runs: [
                 {
                   id: 801,
@@ -8615,6 +8643,7 @@ describe('Periodic reconciliation alerts', () => {
             };
           if (url.includes('/actions/runs/801/jobs?'))
             return {
+              total_count: 1,
               jobs: [
                 {
                   id: 802,
@@ -8664,7 +8693,8 @@ describe('Periodic reconciliation alerts', () => {
           SITE_URL: 'https://example.test',
         },
         ghJson: (args) => {
-          if (args[1].includes('/actions/runs?')) return { workflow_runs: [] };
+          if (args[1].includes('/actions/runs?'))
+            return { total_count: 0, workflow_runs: [] };
           return args.join(' ').includes('issue(number:')
             ? makeHoldIssueResponse('OPEN')
             : makeDeploymentsGraphqlResponse([
@@ -9040,6 +9070,7 @@ describe('Forward release', () => {
           };
         if (query.includes(`/actions/runs/${runId}/jobs?`))
           return {
+            total_count: 1,
             jobs: [{ id: 8011, name: 'deploy', status: 'in_progress' }],
           };
         throw new Error(`Unexpected ghJson: ${query}`);
@@ -9430,10 +9461,19 @@ describe('approved single-record recovery', () => {
     const options = {
       running: true,
       otherJob: false,
+      activeRunId: self.id,
+      activeWorkflow: self.path,
+      activeJobName: 'deploy',
+      sourceRunId: 500,
+      sourceJobId: 510,
+      sourceJobRunId: 500,
       sourceCode: kind === 'missing-run' ? 404 : 200,
       sourceStatus: 'completed',
       sourceVisible: false,
+      listedRun: self,
+      omitRunCount: false,
       missingPage: false,
+      missingActiveCount: '',
       jobRunning: false,
       restFailed: false,
       nullRun: false,
@@ -9441,6 +9481,7 @@ describe('approved single-record recovery', () => {
       changed: false,
       closed: false,
       fenceClosed: false,
+      fenceReopened: false,
       dropWrite: false,
       publicSha: SHA_LIVE,
       createdOn: deployedAt,
@@ -9499,6 +9540,7 @@ describe('approved single-record recovery', () => {
         const url = args[1];
         if (args.join(' ').includes('issue(number:')) {
           holdReads += 1;
+          if (options.fenceReopened && holdReads > 1) return makeReopenedHold();
           return makeHoldIssueResponse(
             options.closed || (options.fenceClosed && holdReads > 1)
               ? 'RELEASED'
@@ -9513,15 +9555,22 @@ describe('approved single-record recovery', () => {
               : records,
           );
         }
-        if (url.includes('/actions/runs?status='))
-          return {
-            total_count: Number(options.running),
-            workflow_runs: options.running ? [self] : [],
+        if (url.includes('/actions/runs?status=')) {
+          const activeRun = {
+            ...self,
+            id: options.activeRunId,
+            path: options.activeWorkflow,
           };
+          const runs = options.running ? [activeRun] : [];
+          if (options.missingActiveCount === 'workflow_runs')
+            return { workflow_runs: runs };
+          return { total_count: runs.length, workflow_runs: runs };
+        }
         if (url.includes('/actions/runs?per_page=')) {
           const all = options.sourceVisible
-            ? [self, { ...self, id: 500 }]
-            : [self];
+            ? [options.listedRun, { ...self, id: 500 }]
+            : [options.listedRun];
+          if (options.omitRunCount) return { workflow_runs: all };
           return {
             total_count: all.length + Number(options.missingPage),
             workflow_runs: all,
@@ -9531,18 +9580,25 @@ describe('approved single-record recovery', () => {
           if (options.nullRun) return null;
           if (options.sourceCode !== 200)
             throw new Error(`HTTP ${options.sourceCode}`);
-          return { id: 500, status: options.sourceStatus };
+          return { id: options.sourceRunId, status: options.sourceStatus };
         }
         if (url.endsWith('/actions/jobs/510')) {
           if (options.jobRunning)
             return { id: 510, run_id: 500, status: 'in_progress' };
           if (options.sourceCode === 404) throw new Error('HTTP 404');
-          return { id: 510, run_id: 500, status: 'completed' };
+          return {
+            id: options.sourceJobId,
+            run_id: options.sourceJobRunId,
+            status: 'completed',
+          };
         }
-        if (url.includes('/actions/runs/900/jobs?')) {
-          const jobs = [{ id: 910, name: 'deploy', status: 'in_progress' }];
+        if (url.includes(`/actions/runs/${options.activeRunId}/jobs?`)) {
+          const jobs = [
+            { id: 910, name: options.activeJobName, status: 'in_progress' },
+          ];
           if (options.otherJob)
             jobs.push({ ...jobs[0], id: 911, name: 'rollback' });
+          if (options.missingActiveCount === 'jobs') return { jobs };
           return { total_count: jobs.length, jobs };
         }
         const id = url.match(/deployments\/(\d+)\/statuses\?/);
@@ -9701,16 +9757,32 @@ describe('approved single-record recovery', () => {
     expect(sent).toEqual([]);
   });
 
-  it('requires a completed source run when recovering a duplicate deployment', async () => {
-    const { cli, options, sent } = scenario('duplicate', [
-      pending(),
-      { ...pending(), databaseId: 202 },
-      live(),
-    ]);
-    options.sourceStatus = 'in_progress';
-    await expect(cli.run('reconcile')).rejects.toThrow('RECOVERY_SOURCE_RUN');
-    expect(sent).toEqual([]);
-  });
+  it.each([
+    [{ sourceStatus: 'in_progress' }, 'RECOVERY_SOURCE_RUN'],
+    [{ sourceCode: 404 }, 'RECOVERY_SOURCE_RUN'],
+    [{ sourceRunId: 501 }, 'RECOVERY_SOURCE_RUN'],
+    [{ sourceJobId: 511 }, 'RECOVERY_SOURCE_JOB'],
+    [{ sourceJobRunId: 501 }, 'RECOVERY_SOURCE_JOB'],
+    [{ activeRunId: 901 }, 'RECOVERY_ACTIVE_JOB'],
+    [{ activeJobName: 'rollback' }, 'RECOVERY_ACTIVE_JOB'],
+    [
+      { activeWorkflow: '.github/workflows/deploy-production.yml' },
+      'RECOVERY_ACTIVE_JOB',
+    ],
+  ] as const)(
+    'requires the completed source and the active manual deploy for duplicate recovery %j',
+    async (patch, error) => {
+      const { cli, options, sent, wrangler } = scenario('duplicate', [
+        pending(),
+        { ...pending(), databaseId: 202 },
+        live(),
+      ]);
+      Object.assign(options, patch);
+      await expect(cli.run('reconcile')).rejects.toThrow(error);
+      expect(sent).toEqual([]);
+      expect(wrangler).toEqual([]);
+    },
+  );
 
   it('removes only the named duplicate and leaves its unfinished twin pending', async () => {
     const { cli, sent, comments, options } = scenario('duplicate', [
@@ -9764,8 +9836,13 @@ describe('approved single-record recovery', () => {
     [{ sourceCode: 403 }, 'SOURCE_RUN'],
     [{ sourceCode: 502 }, 'SOURCE_RUN'],
     [{ sourceCode: 200, sourceStatus: 'in_progress' }, 'SOURCE_RUN'],
+    [{ sourceCode: 200 }, 'RECOVERY_SOURCE_RUN'],
     [{ sourceVisible: true }, 'SOURCE_RUN'],
+    [{ omitRunCount: true }, 'total_count が不正です'],
+    [{ fenceReopened: true }, 'RECOVERY_HOLD: HOLD_EVENT_ID_MISMATCH'],
     [{ missingPage: true }, 'total_count'],
+    [{ missingActiveCount: 'workflow_runs' }, 'total_count'],
+    [{ missingActiveCount: 'jobs' }, 'total_count'],
     [{ otherJob: true }, 'ACTIVE_JOB'],
     [{ jobRunning: true }, 'SOURCE_JOB'],
     [{ closed: true }, 'HOLD'],
@@ -9778,6 +9855,98 @@ describe('approved single-record recovery', () => {
     const { cli, options, sent } = scenario();
     Object.assign(options, patch);
     await expect(cli.cmdReconcile()).rejects.toThrow(error);
+    expect(sent).toEqual([]);
+  });
+
+  it.each([
+    { id: 901 },
+    { status: 'completed' },
+    { path: '.github/workflows/deploy-production.yml' },
+  ])(
+    'requires the active manual run in the unfiltered list %j',
+    async (patch) => {
+      const { cli, options, sent } = scenario();
+      options.listedRun = { ...options.listedRun, ...patch };
+      await expect(cli.cmdReconcile()).rejects.toThrow('RECOVERY_SOURCE_RUN');
+      expect(sent).toEqual([]);
+    },
+  );
+
+  const auditPrefix = 'v1 recovery=missing-run target=201 run=900 reason=';
+  const longestReason = 'x'.repeat(140 - auditPrefix.length);
+  it.each([
+    { GITHUB_RUN_ID: '0' },
+    { GITHUB_RUN_ID: '1.5' },
+    { DEPLOY_REASON: '   ' },
+    { DEPLOY_REASON: 'first\nsecond' },
+    { DEPLOY_REASON: 'first\rsecond' },
+    { DEPLOY_REASON: 'first\u2028second' },
+    { DEPLOY_REASON: 'first\u2029second' },
+    { DEPLOY_REASON: `${longestReason}x` },
+  ])('refuses invalid audit input before writing %j', async (patch) => {
+    const { cli, sent, env } = scenario();
+    Object.assign(env, patch);
+    await expect(cli.cmdReconcile()).rejects.toThrow('RECOVERY_INPUT');
+    expect(sent).toEqual([]);
+  });
+
+  it('accepts a single-line audit entry of exactly 140 characters', async () => {
+    const { cli, sent, env, outputs } = scenario();
+    env.DEPLOY_REASON = longestReason;
+    await cli.cmdReconcile();
+    expect(outputs).toEqual({ outcome: 'cleared' });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      payload: { description: auditPrefix + longestReason },
+    });
+  });
+
+  it('points to the invalid record outside the approved recovery target', async () => {
+    const { cli, sent } = scenario('exclude-failed', [
+      legacy(),
+      { ...legacy(), databaseId: 202 },
+      live(),
+    ]);
+    await expect(cli.cmdReconcile()).rejects.toThrow(
+      '配信記録が不正です（GitHub Deployment #202）',
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it('identifies the recovery target and recorded success when the live SHA drifts', async () => {
+    const { cli, options, sent } = scenario('exclude-failed', [
+      legacy(),
+      live(),
+    ]);
+    options.publicSha = SHA_OTHER;
+    await expect(cli.cmdReconcile()).rejects.toThrow(
+      /RECOVERY_LIVE_MISMATCH: .*（復旧対象 #201、GitHub の最新成功記録 #101）/,
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it('names only the recovery target when no successful deployment exists', async () => {
+    const { cli, options, sent, env } = scenario('missing-run', [
+      interruptedSeed(),
+    ]);
+    env.CONFIRM_NOT_DEPLOYED_ON_CLOUDFLARE = 'false';
+    options.publicSha = SHA_OTHER;
+    await expect(cli.cmdReconcile()).rejects.toThrow(
+      /RECOVERY_LIVE_MISMATCH: .*（復旧対象 #201）$/,
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it('identifies the invalid record blocking rollback', async () => {
+    const { cli, sent, wrangler, env } = scenario('exclude-failed', [
+      legacy(),
+      live(),
+    ]);
+    env.TARGET_SHA = SHA_PREV;
+    await expect(cli.cmdRollback()).rejects.toThrow(
+      '配信記録が不正です（GitHub Deployment #201）',
+    );
+    expect(wrangler).toEqual([]);
     expect(sent).toEqual([]);
   });
 
@@ -10101,6 +10270,7 @@ describe('deployment command refuses unsafe state before dispatch', () => {
             `repos/${REPO}/actions/runs/1210/jobs?per_page=100&page=1`
           )
             return {
+              total_count: 1,
               jobs: [
                 {
                   id: 12101,

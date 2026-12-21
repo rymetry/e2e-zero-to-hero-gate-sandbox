@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -329,6 +329,18 @@ describe('SKILL_SYNC_MANIFEST and derived selectors', () => {
     );
     expect(SYNCED_PACKAGE_NAMES).toEqual(['@mizchi/mutator', 'e2e']);
     expect(Object.isFrozen(SYNCED_PACKAGE_NAMES)).toBe(true);
+  });
+
+  it('keeps all local skills reserved when the repository renames a skill', () => {
+    const synced = new Set(allowedSkillsForPackages(undefined));
+    const local = readdirSync(resolve(HERE, '../../.agents/skills'), {
+      withFileTypes: true,
+    })
+      .filter((entry) => entry.isDirectory() && !synced.has(entry.name))
+      .map((entry) => entry.name)
+      .sort();
+    expect(local.length).toBeGreaterThan(0);
+    expect([...SKILL_SYNC_MANIFEST.localSkills].sort()).toEqual(local);
   });
 
   it('returns allowed skills and symlinks for all packages or a requested subset in manifest order', () => {

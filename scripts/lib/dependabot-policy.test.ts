@@ -567,13 +567,13 @@ describe('npm updates and peer resolution', () => {
     }
   });
 
-  it('rejects .github/wrangler/ updates as manual review while distinguishing sibling directories', () => {
+  it('rejects tools/wrangler/ updates as manual review while distinguishing sibling directories', () => {
     const fixture = makeAstroPatchFixture();
 
     for (const changedFiles of [
-      ['.github/wrangler/package.json', '.github/wrangler/pnpm-lock.yaml'],
-      ['.github/wrangler'],
-      ['package.json', '.github/wrangler/package.json'],
+      ['tools/wrangler/package.json', 'tools/wrangler/pnpm-lock.yaml'],
+      ['tools/wrangler'],
+      ['package.json', 'tools/wrangler/package.json'],
     ]) {
       const policy = evaluateDependabotPolicy({
         pr: makePr(),
@@ -585,7 +585,7 @@ describe('npm updates and peer resolution', () => {
       expect(policy).toEqual({
         eligible: false,
         reasonCode: 'DEPLOY_WRANGLER_DIR_CHANGED',
-        message: '配信用 Wrangler (.github/wrangler/) の更新は手動確認対象です',
+        message: '配信用 Wrangler (tools/wrangler/) の更新は手動確認対象です',
         ecosystem: 'npm',
         updatedPackages: [],
         syncedPackages: [],
@@ -596,7 +596,7 @@ describe('npm updates and peer resolution', () => {
     const sibling = evaluateDependabotPolicy({
       pr: makePr(),
       commits: [makeCommit()],
-      changedFiles: ['.github/wrangler-other/package.json'],
+      changedFiles: ['tools/wrangler-other/package.json'],
       repoFullName: REPO,
       ecosystemData: fixture,
     });
@@ -2373,7 +2373,7 @@ describe('evaluateDependabotPolicy security gates', () => {
         {
           pr: makePr({ state: 'closed', merged: true }),
           commits: [makeCommit()],
-          changedFiles: ['.github/wrangler/package.json'],
+          changedFiles: ['tools/wrangler/package.json'],
           repoFullName: REPO,
           ecosystemData: fixture,
           allowMerged: true,

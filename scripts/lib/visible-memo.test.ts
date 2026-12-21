@@ -75,6 +75,41 @@ describe('visible release records', () => {
     );
   });
 
+  it.each([
+    '公開前判定（訂正） | 公開保留',
+    '\\| 公開前判定 | 公開保留 |',
+    '| 公開前必須結果（訂正） | 不合格 |',
+    '追記\n訂正した公開前必須結果 | 不合格',
+    '##　追記\n公開前判定の訂正 | 公開保留',
+    '| --- | --- |\n| head SHA（訂正） | 旧版 |',
+    `| head SHA の訂正 | ${'d'.repeat(40)} |`,
+  ])('rejects conflicting rows in the same rendered table (%s)', (row) => {
+    expect(check(`${memo()}\n${row}`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+    expect(verifyEvidenceCommentBody(`${proof}\n${row}`)).toEqual(invalidProof);
+  });
+
+  it.each(['', '## 参考', '> 引用', '- 補足', '---'])(
+    'keeps a separate block outside the release table after %j',
+    (separator) => {
+      const extra = `\n${separator}\n公開前判定の説明 | 文書`;
+      expect(check(memo() + extra)).toEqual(ok);
+      expect(verifyEvidenceCommentBody(proof + extra)).toEqual(ok);
+    },
+  );
+
+  it.each([
+    '| 公開前必須の全観点（結果の集計） | X-01 | 合格 |',
+    '| head SHA の一致 | 合格 |',
+    '| 公開前判定と配信後確認 | 本文を参照 |',
+    '| 公開前必須結果の確認方法 | 本文を参照 |',
+    '| PR 本文の `公開前判定` 欄 | - | 確認 |',
+  ])('accepts supporting rows within the evidence table (%s)', (detail) => {
+    expect(verifyEvidenceCommentBody(`${proof}\n${detail}`)).toEqual(ok);
+  });
+
   it.each(['文書のみ', 'pnpm test 成功', 'なし'])(
     'keeps an inline comment opener within its note cell (%s)',
     (value) => {
