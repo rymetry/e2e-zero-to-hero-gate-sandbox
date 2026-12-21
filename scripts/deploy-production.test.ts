@@ -9670,6 +9670,7 @@ describe('approved single-record recovery', () => {
   it.each([
     ['exclude-failed', () => [legacy(), live()]],
     ['missing-run', () => [interruptedSeed()]],
+    ['standard', () => [interruptedSeed()]],
   ] as const)(
     'rejects a non-deployment confirmation for %s without a pending dispatch',
     async (kind, records) => {
