@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY/issues/7" --jq .state)" = open
-          test "$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=sandbox-final-539ca95" --jq length)" = 0
+          test "$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=sandbox-539ca95" --jq length)" = 0
           test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
           jq -e '.name == "e2e-zero-to-hero-gate-sandbox" and .workers_dev == true and .assets.directory == "./dist" and (keys - ["$schema","name","compatibility_date","assets","workers_dev","preview_urls","previews","observability"] == [])' wrangler.jsonc
       - name: 実験開始時点の隔離専用ページへ戻す

@@ -26,7 +26,7 @@ const prs = [firstBase, firstBase, secondBase].map((sha, index) => ({
 const deployment = {
   databaseId: 123,
   commitOid: live,
-  environment: 'sandbox-final-539ca95',
+  environment: 'sandbox-539ca95',
   payload: {
     schema: 'deploy-record-v2',
     deployMode: 'forward',
@@ -237,7 +237,7 @@ describe('PR guide CLI', () => {
     latestStatus: { state: 'FAILURE' },
   };
   const invalidRecord =
-    '配信と停止確認に必要な sandbox-final-539ca95 の配信記録が不正です';
+    '配信と停止確認に必要な sandbox-539ca95 の配信記録が不正です';
   it.each([
     [
       'unknown schema',
@@ -249,7 +249,7 @@ describe('PR guide CLI', () => {
     [
       'duplicate ID',
       { databaseId: deployment.databaseId },
-      'sandbox-final-539ca95 の配信記録が不正です（ID の重複または欠損）',
+      'sandbox-539ca95 の配信記録が不正です（ID の重複または欠損）',
     ],
     [
       'missing status state',
