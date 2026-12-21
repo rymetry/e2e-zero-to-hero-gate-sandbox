@@ -1,18 +1,23 @@
 #!/usr/bin/env node
-// GitHub Deployments（environment: production-release / schema: deploy-record-v2）の実配信成功履歴を基準に、
+// GitHub Deployments（environment: sandbox-release-3207501 / schema: deploy-record-v2）の実配信成功履歴を基準に、
 // 配信後の公開環境確認（第 12 節・観点 18）リマインドを単一追跡 Issue へ 1 件ずつ収束させる。
 
 import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { collectPages } from './lib/pages.mjs';
 import {
   collectActualDeploymentTargets,
   collectAlreadyNotifiedKeys,
   DEPLOY_RECORD_ENVIRONMENT,
   findTrackingIssueCandidates,
+  invalidTrackingIssue,
+  isAllowedTrackingIssue,
   POST_DEPLOY_BOT_LOGIN,
   POST_DEPLOY_LABEL,
   planPostDeployReminders,
 } from './lib/post-deploy-reminder.mjs';
+import { apiFailure, resolveNextGraphqlCursor } from './lib/release-shared.mjs';
 
 const INCLUDED_PR_LOOKUP_LIMIT = 50;
 
@@ -101,10 +106,17 @@ function resolveAllowedTrackingAuthors(botLogin, repoOwner) {
   return [...new Set([botLogin, ...owners])];
 }
 
-function fetchProductionReleaseDeployments(owner, name) {
+/**
+ * @param {string} owner
+ * @param {string} name
+ * @param {(args: string[], input?: string) => any} [ghFn]
+ */
+export function fetchProductionReleaseDeployments(owner, name, ghFn = gh) {
   const deployments = [];
   /** @type {string | null} */
   let cursor = null;
+  /** @type {Set<string>} */
+  const seenCursors = new Set();
 
   while (true) {
     const args = [
@@ -123,7 +135,7 @@ function fetchProductionReleaseDeployments(owner, name) {
       args.push('-f', `cursor=${cursor}`);
     }
 
-    const response = gh(args);
+    const response = ghFn(args);
     if (Array.isArray(response?.errors) && response.errors.length > 0) {
       const messages = response.errors
         .map((err) => err?.message ?? String(err))
@@ -134,7 +146,12 @@ function fetchProductionReleaseDeployments(owner, name) {
     }
 
     const connection = response?.data?.repository?.deployments;
-    const nodes = Array.isArray(connection?.nodes) ? connection.nodes : [];
+    if (!connection || !Array.isArray(connection.nodes)) {
+      throw new Error(
+        'GitHub GraphQL deployments 応答に deployments.nodes が含まれていません',
+      );
+    }
+    const nodes = connection.nodes;
     for (const node of nodes) {
       if (!node) continue;
       deployments.push({
@@ -149,10 +166,15 @@ function fetchProductionReleaseDeployments(owner, name) {
       });
     }
 
-    if (!connection?.pageInfo?.hasNextPage || !connection.pageInfo.endCursor) {
+    const nextCursor = resolveNextGraphqlCursor(
+      connection?.pageInfo,
+      seenCursors,
+      'GitHub Deployments',
+    );
+    if (nextCursor === null) {
       break;
     }
-    cursor = connection.pageInfo.endCursor;
+    cursor = nextCursor;
   }
 
   return deployments;
@@ -222,7 +244,10 @@ function collectIncludedPrs(baseDeployedSha, targetSha) {
           authorLogin: pr.user?.login ?? 'unknown',
         });
       }
-    } catch {
+    } catch (error) {
+      console.warn(
+        `[warn] ${sha} の PR 照会に失敗しました（${apiFailure(error)}）`,
+      );
       lookupFailedCount += 1;
     }
   }
@@ -241,12 +266,74 @@ async function fetchLiveRunningSha(siteUrl) {
       `${siteUrl.replace(/\/$/, '')}/build-info.json`,
       { headers: { 'cache-control': 'no-cache' } },
     );
-    if (!response.ok) return null;
+    if (!response.ok) {
+      console.warn(
+        `[warn] 公開 SHA の取得に失敗しました（HTTP ${response.status}）`,
+      );
+      return null;
+    }
     const data = await response.json();
-    return typeof data?.sha === 'string' ? data.sha : null;
-  } catch {
-    return null;
+    if (typeof data?.sha === 'string') return data.sha;
+    console.warn('[warn] build-info.json に公開 SHA がありません');
+  } catch (error) {
+    console.warn(
+      `[warn] 公開 SHA の取得に失敗しました（${apiFailure(error)}）`,
+    );
   }
+  return null;
+}
+
+/**
+ * @template {{ deployEventId: string, targetSha: string }} T
+ * @param {{ allowedAuthors: readonly string[], botLogin?: string, targets: readonly T[] }} input
+ * @param {(args: string[], input?: string) => any} [ghFn]
+ */
+export function fetchTrackingHistory(
+  { allowedAuthors, botLogin = POST_DEPLOY_BOT_LOGIN, targets },
+  ghFn = gh,
+) {
+  const issues = collectPages((page) =>
+    ghFn([
+      'api',
+      `repos/{owner}/{repo}/issues?state=all&per_page=100&page=${page}`,
+    ]),
+  );
+  const trackingIssues = findTrackingIssueCandidates(issues, allowedAuthors);
+  const openTrackingIssues = trackingIssues.filter(
+    (issue) => issue.state === 'open',
+  );
+  const readComments = (issue) =>
+    collectPages((page) =>
+      ghFn([
+        'api',
+        `repos/{owner}/{repo}/issues/${issue.number}/comments?per_page=100&page=${page}`,
+      ]),
+    );
+  const allTrackingIssueComments =
+    openTrackingIssues.length > 1 ? [] : trackingIssues.flatMap(readComments);
+  const alreadyNotified = collectAlreadyNotifiedKeys(
+    allTrackingIssueComments,
+    botLogin,
+  );
+  const unnotifiedTargets = targets.filter(
+    (target) =>
+      !alreadyNotified.has(`${target.deployEventId}:${target.targetSha}`),
+  );
+
+  // 編集で候補から外れた Issue の履歴は、投稿が必要なときだけ照合する。
+  if (unnotifiedTargets.length && openTrackingIssues.length <= 1) {
+    for (const issue of issues) {
+      if (
+        issue.comments === 0 ||
+        trackingIssues.includes(issue) ||
+        !isAllowedTrackingIssue(issue, allowedAuthors)
+      )
+        continue;
+      if (collectAlreadyNotifiedKeys(readComments(issue), botLogin).size)
+        throw invalidTrackingIssue(issue.number);
+    }
+  }
+  return { openTrackingIssues, allTrackingIssueComments, unnotifiedTargets };
 }
 
 async function main(argv) {
@@ -261,48 +348,34 @@ async function main(argv) {
   const githubDeployments = fetchProductionReleaseDeployments(owner, name);
   const targets = collectActualDeploymentTargets({ githubDeployments });
 
+  for (const target of targets) {
+    if (target.metadataWarning) {
+      console.warn(
+        `[warn] ${target.deployEventId} (${target.targetSha.slice(0, 7)}): ${target.metadataWarning}`,
+      );
+    }
+    if (
+      target.initialLiveProbeStatus === 'mismatch' ||
+      target.initialLiveProbeStatus === 'unknown'
+    ) {
+      console.warn(
+        `[warn] ${target.deployEventId} (${target.targetSha.slice(0, 7)}): 配信直後の公開 SHA 確認結果が ${target.initialLiveProbeStatus} です`,
+      );
+    }
+  }
+
   console.log(`実配信対象イベント: ${targets.length} 件`);
   if (targets.length === 0) {
     console.log('投稿すべき配信後確認リマインドはありません');
     return;
   }
 
-  const allLabelIssues = collectPages((page) =>
-    gh([
-      'api',
-      `repos/{owner}/{repo}/issues?state=all&labels=${POST_DEPLOY_LABEL}&per_page=100&page=${page}`,
-    ]),
-  );
-  const allTrackingIssues = findTrackingIssueCandidates(
-    allLabelIssues,
-    allowedTrackingAuthors,
-  );
-  const openTrackingIssues = allTrackingIssues.filter(
-    (issue) => issue.state === 'open',
-  );
-
-  /** @type {Array<{ body: string | null, user: { login: string } | null }>} */
-  const allTrackingIssueComments = [];
-  if (openTrackingIssues.length <= 1) {
-    for (const issue of allTrackingIssues) {
-      const comments = collectPages((page) =>
-        gh([
-          'api',
-          `repos/{owner}/{repo}/issues/${issue.number}/comments?per_page=100&page=${page}`,
-        ]),
-      );
-      allTrackingIssueComments.push(...comments);
-    }
-  }
-
-  const alreadyNotified = collectAlreadyNotifiedKeys(
-    allTrackingIssueComments,
-    botLogin,
-  );
-  const unnotifiedTargets = targets.filter(
-    (target) =>
-      !alreadyNotified.has(`${target.deployEventId}:${target.targetSha}`),
-  );
+  const { openTrackingIssues, allTrackingIssueComments, unnotifiedTargets } =
+    fetchTrackingHistory({
+      allowedAuthors: allowedTrackingAuthors,
+      botLogin,
+      targets,
+    });
 
   /** @type {Record<string, ReturnType<typeof collectIncludedPrs>>} */
   const includedPrsByEventId = {};
@@ -396,7 +469,13 @@ async function main(argv) {
   }
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error(formatError(error));
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isDirectExecution) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(formatError(error));
+    process.exit(1);
+  });
+}

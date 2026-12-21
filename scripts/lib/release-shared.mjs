@@ -1,31 +1,71 @@
 // 公開判定・配信履歴の共通ドメイン定義（deploy-gate / pr-verification / post-deploy-reminder の単一正本）。
 // 外部 I/O を持たず、PR 案内・本番配信ゲート・配信後リマインドで同一の解釈を保証する。
 
-export const DEPLOY_RECORD_ENVIRONMENT = 'production-release';
+export const DEPLOY_RECORD_ENVIRONMENT = 'sandbox-release-3207501';
 export const DEPLOY_RECORD_SCHEMA = 'deploy-record-v2';
 
 const SHA40_PATTERN = /^[0-9a-f]{40}$/;
 const ISO_UTC_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-const MEMO_HEADING_PATTERN = /^###\s+差分検証メモ\s*$/gm;
-const NEXT_HEADING_PATTERN = /^#{1,3}\s+/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+const MEMO_HEADING_PATTERN =
+  /^ {0,3}###[ \t]+差分検証メモ(?:[ \t]+#+)?[ \t]*\r?$/;
+const MEMO_TITLES = new Set(['差分検証メモ']);
+const MEMO_HEADER = /^ {0,3}\|[ \t]*項目[ \t]*\|[ \t]*内容[ \t]*\|[ \t]*$/;
+const EVIDENCE_HEADER =
+  /^ {0,3}\|[ \t]*項目[ \t]*\|[ \t]*記入内容[ \t]*\|[ \t]*$/;
+const TABLE_DIVIDER = /^ {0,3}\|(?:[ \t]*:?-+:?[ \t]*\|){2}[ \t]*$/;
 
-const UNVERIFIED_ALLOWED_NONE_PATTERN =
-  /^(?:なし|該当なし|未検証なし|未検証項目なし|none|n\/a|-)$/i;
-const VIEWPOINT18_SUBJECT_PATTERN = /(?:観点\s*18|X-14|公開時必須)/i;
-const NON_POST_DEPLOY_REQUIRED_PATTERN =
-  /(?:\bX-(?:0[1-9]|1[0-3])\b|観点\s*(?:[1-9]|1[0-7]|19|2[0-3])(?!\d)|変異テスト|pnpm\s+(?:check|test|build|mutate)|型検査|リンク検査|画面確認|キーボード|アクセシビリティ|スキル同期|ローカル動作|公式仕様|初回全件|不合格|失敗|失効|期限切れ|TODO|WIP|TBD|確認中)/i;
-const HARD_FAILURE_OR_INVALID_PATTERN =
-  /(?:不合格|TODO|WIP|失効|期限切れ|確認中)/i;
-const EVIDENCE_FAILURE_OR_INVALID_PATTERN =
-  /(?:不合格|未検証|TODO|WIP|失効|期限切れ|確認中)/i;
-const PLACEHOLDER_PATTERN = /(?:<!--|<40桁|例:|\(未記入\)|TBD)/i;
+const EMPTY_VALUE_PATTERN = /^[\s+|:：\-=_~*`\u2014\u2013・/／、。.,]*$/;
+const NONE_VALUE_PATTERN =
+  /^(?:なし|特になし|該当なし|未検証なし|未検証項目なし|未記入|（未記入）|\(未記入\)|none|n\/a)$/i;
+export const TEMPLATE_PLACEHOLDER_PATTERN =
+  /^(?:<[^<>\n]*\p{Script=Han}[^<>\n]*>|TBD|未記入|（未記入）|\(未記入\)|<!--.*-->)$|<EV-xxxx>/u;
+const BR_TAG_PATTERN = /<br\s*\/?>/gi;
+const HTML_TAG = /<(\/?)([a-z][\w-]*)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
+const HTML_VOID_ELEMENT =
+  /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
+const HTML_TAG_AT = new RegExp(HTML_TAG.source, 'iy');
+const INVISIBLE_ENTITY =
+  /&(?:[a-z]*space|nbsp|ensp|emsp(?:13|14)?|thinsp|hairsp|numsp|puncsp|tab|newline|shy|zwn?j|lrm|rlm|nobreak|af|it|ic|applyfunction|invisibletimes|invisiblecomma);/gi;
 
-const GITHUB_COMMENT_URL_PATTERN =
-  /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+)#issuecomment-(\d+)/g;
-const SHORT_COMMENT_REF_PATTERN = /(?<![A-Za-z0-9_/-])#issuecomment-(\d+)\b/g;
-const GITHUB_RUN_URL_PATTERN =
-  /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d+)/g;
+const COMMENT_FIELDS = new Set(['head SHA', '公開前必須結果', '公開前判定']);
+const NOTE_FIELDS = new Set([
+  '影響範囲と選定理由',
+  '確認結果・証跡リンク',
+  '未検証の必須項目と理由',
+]);
+const MEMO_FIELDS = new Set([
+  ...COMMENT_FIELDS,
+  ...NOTE_FIELDS,
+  '前回配信 SHA',
+  'base SHA',
+  '保留解除基準',
+]);
+
+const GITHUB_REPO_URL_PATTERN =
+  /^(?:(?:https?:)?\/\/(?:www\.)?|www\.)github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(.*)$/i;
+const COMMENT_PATH_PATTERN =
+  /^(?:issues|pull)\/([1-9]\d*)\/?(?:\?[^#]*)?#issuecomment-([1-9]\d*)$/i;
+const RUN_PATH_PATTERN =
+  /^actions\/runs\/([1-9]\d*)(?:\/(?:jobs?|attempts)\/[1-9]\d*)?\/?(?:[?#].*)?$/i;
+const SHORT_COMMENT_REF_PATTERN = /#issuecomment-([1-9]\d*\b)?/g;
+const ANY_HTTP_URL_PATTERN =
+  /(?:https?:\/\/|(?<![A-Za-z0-9_.:/-])(?:\/\/|www\.))(?:[^\s<>()"'`,[\]\u0080-\uffff]|\([^\s<>()"'[\]\u0080-\uffff]*\))+/gi;
+
+const BACKTICK_FENCE_OPEN_PATTERN = /^ {0,3}(`{3,})[^`]*$/;
+const TILDE_FENCE_OPEN_PATTERN = /^ {0,3}(~{3,}).*$/;
+const BACKTICK_FENCE_CLOSE_PATTERN = /^ {0,3}(`{3,})[ \t]*$/;
+const TILDE_FENCE_CLOSE_PATTERN = /^ {0,3}(~{3,})[ \t]*$/;
+const ATX_HEADING_PATTERN = /^ {0,3}#{1,6}(?:\s|$)/;
+const HTML_COMMENT_LINE_START_PATTERN = /^ {0,3}<!--/;
+const TABLE_ROW_LINE_PATTERN = /^ {0,3}\|/;
+const BLOCKQUOTE_LINE_PATTERN = /^ {0,3}>/;
+const QUOTE_MARKER = /^ {0,3}>[ \t]?/;
+const LIST_ITEM_LINE_PATTERN = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/;
+const THEMATIC_BREAK_LINE_PATTERN =
+  /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const THREE_DIGIT_STATUS_PATTERN = /^\d{3}$/;
+const TRAILING_GH_HTTP_STATUS_PATTERN = /\(HTTP\s+(\d{3})\)\s*$/i;
 
 /**
  * @param {unknown} value
@@ -34,9 +74,175 @@ const GITHUB_RUN_URL_PATTERN =
 export function parseStrictIsoMs(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  if (!ISO_UTC_PATTERN.test(trimmed)) return null;
+  const match = ISO_UTC_PATTERN.exec(trimmed);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+
+  if (match[7] !== undefined) {
+    const offH = Number(match[8]);
+    const offM = Number(match[9]);
+    if (offH > 23 || offM > 59) return null;
+  }
+
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utcDate.getUTCFullYear() !== year ||
+    utcDate.getUTCMonth() !== month - 1 ||
+    utcDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
   const ms = Date.parse(trimmed);
   return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * @param {unknown} left
+ * @param {unknown} right
+ * @returns {number | null}
+ */
+export function compareStrictIso(left, right) {
+  const a = parseStrictIsoMs(left);
+  const b = parseStrictIsoMs(right);
+  if (a === null || b === null) return null;
+  if (a !== b) return a < b ? -1 : 1;
+  /** @param {string} value */
+  const fraction = (value) => /\.(\d+)/.exec(value.trim())?.[1].slice(3) ?? '';
+  const af = fraction(/** @type {string} */ (left));
+  const bf = fraction(/** @type {string} */ (right));
+  const length = Math.max(af.length, bf.length);
+  const ap = af.padEnd(length, '0');
+  const bp = bf.padEnd(length, '0');
+  return ap < bp ? -1 : ap > bp ? 1 : 0;
+}
+
+/** @param {string} raw */
+function decodeNumericReferences(raw) {
+  return raw.replace(
+    /&#(?:x([\da-f]{1,6})|(\d{1,7}));/gi,
+    (match, hex, decimal) => {
+      const point = hex ? Number.parseInt(hex, 16) : Number(decimal);
+      return point <= 0x10ffff ? String.fromCodePoint(point) : match;
+    },
+  );
+}
+
+/** @param {string} value */
+function visibleCellText(value) {
+  // コード内の記号は外側の取り消し線を閉じない。装飾を取り除いた後で文字に戻す。
+  const text = value
+    .replace(/`+[^`]*`+/g, (code) =>
+      code.replaceAll('~', '&#126;').replaceAll('<', '&#60;'),
+    )
+    .replace(
+      /<(del|s|strike)\b[^>]*>.*?<\/\1\s*>|(?<!~)(~~?)(?![~\s]).*?(?<![~\s])\2(?!~)/gi,
+      '',
+    )
+    .replace(HTML_TAG, '');
+  return stripMarkdownInlineFormatting(
+    decodeNumericReferences(text)
+      .replace(INVISIBLE_ENTITY, '')
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, ''),
+  );
+}
+
+/**
+ * Markdown インライン装飾（`**...**`・`__...__`・`` `...` ``・`_..._`・`~~...~~`）を反復除去する。
+ * @param {string} text
+ * @returns {string}
+ */
+function stripMarkdownInlineFormatting(text) {
+  let current = text.replace(BR_TAG_PATTERN, '\n').trim();
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = current
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/~~([^~]+)~~/g, '$1')
+      .replace(/(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_])/g, '$1')
+      .trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * 値が空・空白のみ・「なし / 特になし / 未記入 / none / n/a」・ダッシュや区切り記号のみかを判定する。
+ * Markdown インライン装飾（`**...**`・`` `...` ``・`_..._`・`~~...~~`）を除いて評価する。
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isNoneOrEmptyValue(value) {
+  if (typeof value !== 'string') return true;
+  const plain = visibleCellText(value);
+  return EMPTY_VALUE_PATTERN.test(plain) || NONE_VALUE_PATTERN.test(plain);
+}
+
+/**
+ * 技術記述の山括弧や例文を未記入扱いしないよう、テンプレート値だけを照合する。
+ * @param {unknown} value
+ */
+export function isPlaceholderText(value) {
+  if (typeof value !== 'string') return false;
+  const text = stripMarkdownInlineFormatting(value);
+  return (
+    TEMPLATE_PLACEHOLDER_PATTERN.test(text) ||
+    (/^例[:：]/.test(text) && isNoneOrEmptyValue(text.slice(2)))
+  );
+}
+
+/**
+ * GraphQL ページネーションの `pageInfo` を厳密検証し、次カーソル（正常終了なら `null`）を返す。
+ * `pageInfo` 欠落・`hasNextPage` 非真偽値・`hasNextPage: true` での `endCursor` 欠落や重複は
+ * 静かに打ち切らず例外を送出する。
+ * @param {unknown} pageInfo
+ * @param {Set<string>} seenCursors
+ * @param {string} contextLabel
+ * @returns {string | null}
+ */
+export function resolveNextGraphqlCursor(pageInfo, seenCursors, contextLabel) {
+  if (!pageInfo || typeof pageInfo !== 'object') {
+    throw new Error(`${contextLabel} の GraphQL pageInfo が欠落しています`);
+  }
+  const info = /** @type {{ hasNextPage?: unknown, endCursor?: unknown }} */ (
+    pageInfo
+  );
+  if (typeof info.hasNextPage !== 'boolean') {
+    throw new Error(
+      `${contextLabel} の GraphQL pageInfo.hasNextPage が不正です`,
+    );
+  }
+  if (info.hasNextPage === false) {
+    return null;
+  }
+  if (
+    typeof info.endCursor !== 'string' ||
+    info.endCursor.trim().length === 0
+  ) {
+    throw new Error(
+      `${contextLabel} の GraphQL 継続ページ用 endCursor が欠落しています`,
+    );
+  }
+  const nextCursor = info.endCursor;
+  if (seenCursors.has(nextCursor)) {
+    throw new Error(
+      `${contextLabel} の GraphQL endCursor が重複しました (${nextCursor})`,
+    );
+  }
+  seenCursors.add(nextCursor);
+  return nextCursor;
 }
 
 /**
@@ -45,6 +251,26 @@ export function parseStrictIsoMs(value) {
  */
 export function isSha40(value) {
   return typeof value === 'string' && SHA40_PATTERN.test(value);
+}
+
+/**
+ * 指定のアクターが許可オーナー一覧に大文字・小文字を区別せず（前後空白除去後）一致するか判定する。
+ * @param {unknown} actor
+ * @param {unknown} owners
+ * @returns {boolean}
+ */
+export function isTrustedOwner(actor, owners) {
+  if (typeof actor !== 'string' || !Array.isArray(owners)) return false;
+  const normalizedActor = actor.trim().toLowerCase();
+  if (normalizedActor.length === 0) return false;
+  for (const owner of owners) {
+    if (typeof owner !== 'string') continue;
+    const normalizedOwner = owner.trim().toLowerCase();
+    if (normalizedOwner.length > 0 && normalizedOwner === normalizedActor) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -119,8 +345,137 @@ function cleanMetaToken(raw) {
 }
 
 /**
- * `production-release` Deployment から Cloudflare 実配信時刻（`cfDeployedAt`）と識別子だけを抽出する。
+ * 固定の保留管理 Issue（vars.RELEASE_HOLD_ISSUE_NUMBER）から公開状態を判定する。
+ * ClosedEvent.id は同一性照合（===）のみに使用し、大小比較には使わない。
+ * @param {{
+ *   fetchError?: boolean,
+ *   isPullRequest?: boolean,
+ *   repo?: string | null,
+ *   number?: number | null,
+ *   author?: string | null,
+ *   state?: string | null,
+ *   stateReason?: string | null,
+ *   latestClosedEvent?: {
+ *     id?: string | null,
+ *     createdAt?: string | null,
+ *     actor?: string | null,
+ *     closer?: unknown,
+ *   } | null,
+ * } | null | undefined} holdIssue
+ * @param {{
+ *   expectedRepo: string,
+ *   expectedIssueNumber: number,
+ *   owners: readonly string[],
+ * }} options
+ * @returns {{
+ *   kind: 'INVALID_OR_UNAVAILABLE' | 'OPEN' | 'RELEASED' | 'CLOSED_UNTRUSTED',
+ *   blocksDeploy: boolean,
+ *   reason:
+ *     | 'HOLD_ISSUE_UNAVAILABLE'
+ *     | 'HOLD_ISSUE_INVALID'
+ *     | 'HOLD_OPEN'
+ *     | 'HOLD_RELEASED'
+ *     | 'HOLD_CLOSED_UNTRUSTED',
+ *   holdEventId: string | null,
+ *   holdReleasedAt: string | null,
+ *   holdReleasedMs: number | null,
+ * }}
+ */
+export function evaluateHoldIssue(
+  holdIssue,
+  { expectedRepo, expectedIssueNumber, owners },
+) {
+  if (!holdIssue || holdIssue.fetchError === true) {
+    return {
+      kind: 'INVALID_OR_UNAVAILABLE',
+      blocksDeploy: true,
+      reason: 'HOLD_ISSUE_UNAVAILABLE',
+      holdEventId: null,
+      holdReleasedAt: null,
+      holdReleasedMs: null,
+    };
+  }
+
+  const normalizedExpectedRepo =
+    typeof expectedRepo === 'string' ? expectedRepo.trim().toLowerCase() : '';
+  const normalizedIssueRepo =
+    typeof holdIssue.repo === 'string'
+      ? holdIssue.repo.trim().toLowerCase()
+      : '';
+
+  if (
+    normalizedExpectedRepo.length === 0 ||
+    !Number.isInteger(expectedIssueNumber) ||
+    expectedIssueNumber <= 0 ||
+    holdIssue.isPullRequest === true ||
+    normalizedIssueRepo !== normalizedExpectedRepo ||
+    holdIssue.number !== expectedIssueNumber ||
+    !isTrustedOwner(holdIssue.author, owners)
+  ) {
+    return {
+      kind: 'INVALID_OR_UNAVAILABLE',
+      blocksDeploy: true,
+      reason: 'HOLD_ISSUE_INVALID',
+      holdEventId: null,
+      holdReleasedAt: null,
+      holdReleasedMs: null,
+    };
+  }
+
+  const normalizedState = String(holdIssue.state ?? '')
+    .trim()
+    .toUpperCase();
+  if (normalizedState === 'OPEN') {
+    return {
+      kind: 'OPEN',
+      blocksDeploy: true,
+      reason: 'HOLD_OPEN',
+      holdEventId: null,
+      holdReleasedAt: null,
+      holdReleasedMs: null,
+    };
+  }
+
+  const ev = holdIssue.latestClosedEvent;
+  const releasedMs = parseStrictIsoMs(ev?.createdAt);
+  if (
+    normalizedState === 'CLOSED' &&
+    String(holdIssue.stateReason ?? '')
+      .trim()
+      .toUpperCase() === 'COMPLETED' &&
+    ev &&
+    typeof ev.id === 'string' &&
+    ev.id.trim().length > 0 &&
+    isTrustedOwner(ev.actor, owners) &&
+    ev.closer === null &&
+    releasedMs !== null &&
+    typeof ev.createdAt === 'string'
+  ) {
+    return {
+      kind: 'RELEASED',
+      blocksDeploy: false,
+      reason: 'HOLD_RELEASED',
+      holdEventId: ev.id.trim(),
+      holdReleasedAt: ev.createdAt.trim(),
+      holdReleasedMs: releasedMs,
+    };
+  }
+
+  return {
+    kind: 'CLOSED_UNTRUSTED',
+    blocksDeploy: true,
+    reason: 'HOLD_CLOSED_UNTRUSTED',
+    holdEventId: null,
+    holdReleasedAt: null,
+    holdReleasedMs: null,
+  };
+}
+
+/**
+ * `sandbox-release-3207501` Deployment から Cloudflare 実配信時刻（`cfDeployedAt`）と識別子だけを抽出する。
  * GitHub 側の登録時刻（`createdAt` / `latestStatusCreatedAt`）へは一切代替しない。
+ * `baseline` の `payload.cfDeployedAt` フォールバックは `latestDescription` が空または欠損のときだけ許可し、
+ * 非空の `latestDescription` が不正な場合はフェイルクローズ（全項目 `null`）とする。
  * @param {{
  *   deployMode?: string | null,
  *   latestDescription?: string | null,
@@ -131,6 +486,7 @@ function cleanMetaToken(raw) {
  *   cfDeployedMs: number | null,
  *   cfVersionId: string | null,
  *   cfDeploymentId: string | null,
+ *   liveProbeStatus: 'match' | 'mismatch' | 'unknown' | null,
  * }}
  */
 export function extractRealCfDeploymentMeta({
@@ -138,13 +494,32 @@ export function extractRealCfDeploymentMeta({
   latestDescription,
   payload,
 }) {
-  const parsedDesc = parseStructuredKeyValues(latestDescription ?? '');
+  const rawDesc =
+    typeof latestDescription === 'string'
+      ? latestDescription
+      : latestDescription == null
+        ? ''
+        : String(latestDescription);
+  const hasNonEmptyDesc = rawDesc.trim().length > 0;
+  const parsedDesc = parseStructuredKeyValues(rawDesc);
+
+  if (hasNonEmptyDesc && !parsedDesc.ok) {
+    return {
+      cfDeployedAt: null,
+      cfDeployedMs: null,
+      cfVersionId: null,
+      cfDeploymentId: null,
+      liveProbeStatus: null,
+    };
+  }
+
   const descHasAt = parsedDesc.ok && Object.hasOwn(parsedDesc.fields, 'at');
   let cfDeployedAt = null;
   if (descHasAt) {
     const rawAt = parsedDesc.fields.at;
     cfDeployedAt = parseStrictIsoMs(rawAt) !== null ? rawAt.trim() : null;
   } else if (
+    !hasNonEmptyDesc &&
     deployMode === 'baseline' &&
     typeof payload?.cfDeployedAt === 'string'
   ) {
@@ -158,456 +533,1191 @@ export function extractRealCfDeploymentMeta({
     cfDeployedAt !== null ? parseStrictIsoMs(cfDeployedAt) : null;
   const cfVersionId =
     (parsedDesc.ok ? cleanMetaToken(parsedDesc.fields.ver) : null) ??
-    (deployMode === 'baseline' ? cleanMetaToken(payload?.cfVersionId) : null);
+    (!hasNonEmptyDesc && deployMode === 'baseline'
+      ? cleanMetaToken(payload?.cfVersionId)
+      : null);
   const cfDeploymentId =
     (parsedDesc.ok ? cleanMetaToken(parsedDesc.fields.dep) : null) ??
-    (deployMode === 'baseline'
+    (!hasNonEmptyDesc && deployMode === 'baseline'
       ? cleanMetaToken(payload?.cfDeploymentId)
       : null);
+
+  /** @type {'match' | 'mismatch' | 'unknown' | null} */
+  let liveProbeStatus = null;
+  if (parsedDesc.ok && typeof parsedDesc.fields.probe === 'string') {
+    const normalizedProbe = parsedDesc.fields.probe.trim();
+    if (
+      normalizedProbe === 'match' ||
+      normalizedProbe === 'mismatch' ||
+      normalizedProbe === 'unknown'
+    ) {
+      liveProbeStatus = normalizedProbe;
+    }
+  }
 
   return {
     cfDeployedAt,
     cfDeployedMs,
     cfVersionId,
     cfDeploymentId,
+    liveProbeStatus,
   };
 }
 
 /**
- * Markdown 本文からコードフェンス（``` / ~~~）と HTML コメント（<!-- ... -->、未閉鎖含む）を除いた可視本文を返す。
- * 例示ブロックやコメントアウト内の表を正本セクションとして誤認しないための前処理。
- * @param {string} markdown
- * @returns {string}
+ * 現在位置から同一ブロック内でちょうど `tickCount` 個連続するバッククォート列の開始位置を探す。
+ * 空行・テーブル行・引用・リスト・水平線・コードフェンス開始行・ATX 見出し行・行頭 HTML コメントを越えては探索しない。
+ * @param {string} text
+ * @param {number} fromIndex
+ * @param {number} tickCount
+ * @returns {number}
  */
-export function stripVisibleMarkdownIgnoredRegions(markdown) {
-  const lines = markdown.split(/\r?\n/);
-  /** @type {string[]} */
-  const withoutFences = [];
-  /** @type {string | null} */
-  let fenceChar = null;
-  let fenceLen = 0;
+function findClosingBacktickRun(text, fromIndex, tickCount) {
+  const len = text.length;
+  const prevNl = fromIndex > 0 ? text.lastIndexOf('\n', fromIndex - 1) : -1;
+  let currentLineStart = prevNl === -1 ? 0 : prevNl + 1;
+  let j = fromIndex;
+  while (j < len) {
+    if (text[j] === '\n') {
+      const currentLine = text.slice(currentLineStart, j);
+      if (TABLE_ROW_LINE_PATTERN.test(currentLine)) {
+        return -1;
+      }
+      const nextLineStart = j + 1;
+      if (nextLineStart >= len) return -1;
+      const nextNl = text.indexOf('\n', nextLineStart);
+      const nextLineEnd = nextNl === -1 ? len : nextNl;
+      const nextLine = text.slice(nextLineStart, nextLineEnd);
+      if (
+        /^[ \t]*$/.test(nextLine) ||
+        BACKTICK_FENCE_OPEN_PATTERN.test(nextLine) ||
+        TILDE_FENCE_OPEN_PATTERN.test(nextLine) ||
+        ATX_HEADING_PATTERN.test(nextLine) ||
+        HTML_COMMENT_LINE_START_PATTERN.test(nextLine) ||
+        TABLE_ROW_LINE_PATTERN.test(nextLine) ||
+        BLOCKQUOTE_LINE_PATTERN.test(nextLine) ||
+        LIST_ITEM_LINE_PATTERN.test(nextLine) ||
+        THEMATIC_BREAK_LINE_PATTERN.test(nextLine)
+      ) {
+        return -1;
+      }
+      currentLineStart = nextLineStart;
+      j += 1;
+      continue;
+    }
+    if (text[j] === '`') {
+      let runEnd = j;
+      while (runEnd < len && text[runEnd] === '`') {
+        runEnd += 1;
+      }
+      if (runEnd - j === tickCount) {
+        return j;
+      }
+      j = runEnd;
+      continue;
+    }
+    j += 1;
+  }
+  return -1;
+}
 
-  for (const line of lines) {
-    if (fenceChar === null) {
-      const open = /^\s*(`{3,}|~{3,})/.exec(line);
-      if (open) {
-        fenceChar = open[1][0];
-        fenceLen = open[1].length;
-        withoutFences.push('');
+// HTML コンテナや属性の中の見出し・判定行は通常の Markdown 表とは限らない。
+/** @param {string} line */
+function isReleaseRecordLine(line) {
+  return (
+    MEMO_HEADING_PATTERN.test(line) ||
+    (TABLE_ROW_LINE_PATTERN.test(line) &&
+      COMMENT_FIELDS.has(splitMarkdownTableCells(line)[0]))
+  );
+}
+
+/**
+ * HTML コメントとコードフェンス内の例示は公開判定に使わない。
+ * インラインコード内の HTML コメント記法はそのまま残す。
+ * @param {string} markdown
+ * @param {Set<number>} [topLevelOffsets]
+ */
+function scanVisibleMarkdown(markdown, topLevelOffsets) {
+  const text = markdown.replace(/\r\n?/g, '\n');
+  const len = text.length;
+  /** @type {string[]} */
+  const out = [];
+  /** @type {'normal' | 'fence' | 'comment'} */
+  let state = 'normal';
+  let fenceChar = '';
+  let fenceLen = 0;
+  let listIndent = '';
+  let fenceIndent = '';
+  let quotedFence = false;
+  let indentedExample = false;
+  /** @type {{key:string,start:number}[]} */
+  const containers = [];
+  let openedAt = 0;
+  let htmlUntilBlank = -1;
+  let nestedAt = -1;
+  let i = 0;
+
+  while (i < len) {
+    if (state === 'fence') {
+      const nl = text.indexOf('\n', i);
+      const lineEnd = nl === -1 ? len : nl;
+      const raw = text.slice(i, lineEnd);
+      // リストや引用を出た行までコード例に取り込むと、後続の取消を見落とす。
+      const content = raw.slice(fenceIndent.length);
+      const quote = quotedFence ? QUOTE_MARKER.exec(content)?.[0] : '';
+      if ((raw.trim() && !raw.startsWith(fenceIndent)) || quote === undefined) {
+        state = 'normal';
         continue;
       }
-      withoutFences.push(line);
-    } else {
-      const close = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
-      if (close.test(line)) {
-        fenceChar = null;
+      const line = content.slice(quote.length);
+      const closeMatch =
+        fenceChar === '`'
+          ? BACKTICK_FENCE_CLOSE_PATTERN.exec(line)
+          : TILDE_FENCE_CLOSE_PATTERN.exec(line);
+      if (closeMatch && closeMatch[1].length >= fenceLen) {
+        state = 'normal';
+        fenceChar = '';
         fenceLen = 0;
       }
-      withoutFences.push('');
+      if (nl !== -1) out.push('\n');
+      i = nl === -1 ? len : nl + 1;
+      continue;
     }
+
+    if (state === 'comment') {
+      const closeIdx = text.indexOf('-->', i);
+      const prefix = text.slice(
+        text.lastIndexOf('\n', openedAt - 1) + 1,
+        openedAt,
+      );
+      const comment = text.slice(i, closeIdx < 0 ? len : closeIdx);
+      // 表のセル内で閉じないコメントは次の行を隠せない。
+      if (
+        TABLE_ROW_LINE_PATTERN.test(prefix) &&
+        (closeIdx < 0 || comment.includes('\n'))
+      ) {
+        out.push('<!--');
+        state = 'normal';
+        continue;
+      }
+      if (closeIdx < 0) break;
+      if (
+        prefix.trim() &&
+        comment.includes('\n') &&
+        comment.split('\n').some(isReleaseRecordLine)
+      )
+        nestedAt = openedAt;
+      out.push(comment.replace(/[^\n]/g, ''));
+      state = 'normal';
+      i = closeIdx + 3;
+      continue;
+    }
+
+    if (i === 0 || text[i - 1] === '\n') {
+      const nl = text.indexOf('\n', i);
+      const lineEnd = nl === -1 ? len : nl;
+      const line = text.slice(i, lineEnd);
+      const marker = LIST_ITEM_LINE_PATTERN.exec(line)?.[0];
+      if (marker) listIndent = ' '.repeat(marker.length);
+      else if (line.trim() && !line.startsWith(listIndent)) listIndent = '';
+      // 空行から始まる字下げ例だけを除き、表直後の取消行は残す。
+      indentedExample =
+        !listIndent &&
+        /^(?: {4}| {0,3}\t)/.test(line) &&
+        (indentedExample || text[i - 2] === '\n');
+      if (indentedExample) {
+        if (nl !== -1) out.push('\n');
+        i = nl === -1 ? len : nl + 1;
+        continue;
+      }
+      const quote = QUOTE_MARKER.exec(line.slice(listIndent.length))?.[0] ?? '';
+      const content = line.slice(listIndent.length + quote.length);
+      const fenceOpen =
+        BACKTICK_FENCE_OPEN_PATTERN.exec(content) ??
+        TILDE_FENCE_OPEN_PATTERN.exec(content);
+      if (fenceOpen) {
+        openedAt = i;
+        state = 'fence';
+        fenceIndent = listIndent;
+        quotedFence = Boolean(quote);
+        fenceChar = fenceOpen[1][0];
+        fenceLen = fenceOpen[1].length;
+        if (nl !== -1) out.push('\n');
+        i = nl === -1 ? len : nl + 1;
+        continue;
+      }
+
+      // GFM の生 HTML は開始行の種類によって、終端文字列または空行まで続く。
+      const rawBlock = /^ {0,3}(<\?|<!\[CDATA\[|<![a-z])/i.exec(line);
+      if (rawBlock) {
+        const end =
+          rawBlock[1] === '<?'
+            ? '?>'
+            : rawBlock[1] === '<![CDATA['
+              ? ']]>'
+              : '>';
+        const close = text.indexOf(end, i + rawBlock[0].length);
+        const blockEnd = close < 0 ? len : close + end.length;
+        const block = text.slice(i, blockEnd);
+        if (block.split('\n').some(isReleaseRecordLine)) nestedAt = i;
+        out.push(block);
+        i = blockEnd;
+        continue;
+      }
+      if (!line.trim()) htmlUntilBlank = -1;
+      if (/^ {0,3}<\/?[a-z][\w-]*(?=[\s/>])/i.test(line)) htmlUntilBlank = i;
+      const htmlStart = containers[0]?.start ?? htmlUntilBlank;
+      if (htmlStart >= 0 && isReleaseRecordLine(line)) nestedAt = htmlStart;
+      if (!listIndent && !quote && htmlStart < 0) topLevelOffsets?.add(i);
+    }
+
+    if (
+      text[i] === '\\' &&
+      i + 1 < len &&
+      (text[i + 1] === '\\' || text[i + 1] === '`' || text[i + 1] === '<')
+    ) {
+      out.push(text[i], text[i + 1]);
+      i += 2;
+      continue;
+    }
+
+    if (text.startsWith('<!--', i)) {
+      if (text.startsWith('<!-->', i)) {
+        i += 5;
+        continue;
+      }
+      if (text.startsWith('<!--->', i)) {
+        i += 6;
+        continue;
+      }
+      openedAt = i;
+      state = 'comment';
+      i += 4;
+      continue;
+    }
+
+    if (text[i] === '<') {
+      HTML_TAG_AT.lastIndex = i;
+      const tag = HTML_TAG_AT.exec(text);
+      if (tag) {
+        if (tag[0].split('\n').some(isReleaseRecordLine)) nestedAt = i;
+        const key = tag[2].toLowerCase();
+        // 折りたたみ、取消、引用、コードなどは空行の後も表示に影響する。
+        if (tag[1]) {
+          if (containers.at(-1)?.key === key) containers.pop();
+        } else if (
+          // HTML の非空要素は /> でも閉じない。通知識別行には最上位の行だけを使う。
+          (topLevelOffsets &&
+            htmlUntilBlank >= 0 &&
+            !HTML_VOID_ELEMENT.test(key)) ||
+          /^(?:details|summary|del|s|strike|blockquote|pre|code|script|style|textarea|table)$/.test(
+            key,
+          )
+        ) {
+          containers.push({ key, start: i });
+        }
+        out.push(tag[0]);
+        i = HTML_TAG_AT.lastIndex;
+        continue;
+      }
+    }
+
+    if (text[i] === '`') {
+      let runEnd = i;
+      while (runEnd < len && text[runEnd] === '`') {
+        runEnd += 1;
+      }
+      const tickCount = runEnd - i;
+      const closeIdx = findClosingBacktickRun(text, runEnd, tickCount);
+      if (closeIdx !== -1) {
+        out.push(text.slice(i, closeIdx + tickCount));
+        i = closeIdx + tickCount;
+      } else {
+        out.push(text.slice(i, runEnd));
+        i = runEnd;
+      }
+      continue;
+    }
+
+    out.push(text[i]);
+    i += 1;
   }
 
-  const joined = withoutFences.join('\n');
-  let withoutComments = joined.replace(/<!--[\s\S]*?-->/g, '');
-  const unclosedCommentIdx = withoutComments.indexOf('<!--');
-  if (unclosedCommentIdx !== -1) {
-    withoutComments = withoutComments.slice(0, unclosedCommentIdx);
-  }
-  return withoutComments;
+  const offset = state === 'normal' ? nestedAt : openedAt;
+  const diagnostic =
+    offset < 0
+      ? null
+      : memoProblem(
+          text.slice(0, offset).split('\n').length - 1,
+          state === 'normal'
+            ? 'から始まる HTML 要素やコメントの外に表と見出しを置いてください'
+            : `の${state === 'fence' ? 'コードフェンス' : 'HTML コメント'}を閉じてください`,
+        );
+  return { visible: out.join(''), diagnostic, source: text };
 }
 
 /**
- * 括弧（() / （））の外側の句読点・改行で節に分割する。
- * @param {string} text
+ * 通知の識別行自体が HTML コメントなので、除去前の行頭が例示の外にあるかを使う。
+ * @param {string[]} lines
+ */
+export function topLevelMarkdownLines(lines) {
+  const offsets = new Set();
+  scanVisibleMarkdown(lines.join('\n'), offsets);
+  let start = 0;
+  return lines.map((line) => {
+    const topLevel = offsets.has(start);
+    start += line.length + 1;
+    return topLevel ? line : '';
+  });
+}
+
+/** @param {string} markdown */
+export function stripVisibleMarkdownIgnoredRegions(markdown) {
+  return scanVisibleMarkdown(markdown).visible;
+}
+
+/**
+ * 文字列 `str` の位置 `index` の文字が直前の連続バックスラッシュによりエスケープされているか返す。
+ * @param {string} str
+ * @param {number} index
+ * @returns {boolean}
+ */
+function isEscapedAt(str, index) {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && str[i] === '\\'; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
+
+/**
+ * GFM テーブル行を非エスケープの `|` でセル分割し、セル内の `\|` を `|` に戻す。
+ * 直前の連続 `\` が奇数個なら `|` はエスケープ扱い、偶数個ならセル区切り扱いとする。
+ * @param {string} row
  * @returns {string[]}
  */
-function splitOutsideParentheses(text) {
-  /** @type {string[]} */
-  const clauses = [];
-  let depth = 0;
-  let current = '';
-  for (const ch of text) {
-    if (ch === '(' || ch === '（') {
-      depth += 1;
-      current += ch;
-      continue;
-    }
-    if (ch === ')' || ch === '）') {
-      depth = Math.max(0, depth - 1);
-      current += ch;
-      continue;
-    }
-    if (
-      depth === 0 &&
-      (ch === '、' ||
-        ch === '。' ||
-        ch === ',' ||
-        ch === '，' ||
-        ch === ';' ||
-        ch === '；' ||
-        ch === '\n' ||
-        ch === '\r')
-    ) {
-      const trimmed = current.trim();
-      if (trimmed.length > 0) clauses.push(trimmed);
-      current = '';
-      continue;
-    }
-    current += ch;
-  }
-  const tail = current.trim();
-  if (tail.length > 0) clauses.push(tail);
-  return clauses;
-}
+function splitMarkdownTableCells(row) {
+  const trimmed = row.trim();
+  const hasLeadingPipe = trimmed.startsWith('|');
+  const hasTrailingPipe =
+    trimmed.length > 1 &&
+    trimmed.endsWith('|') &&
+    !isEscapedAt(trimmed, trimmed.length - 1);
+  const inner = trimmed.slice(
+    hasLeadingPipe ? 1 : 0,
+    hasTrailingPipe ? trimmed.length - 1 : trimmed.length,
+  );
 
-/** @param {string} text */
-function stripInlineFormatting(text) {
-  return text
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/^\s*[-*•]\s+/, '')
-    .trim();
+  /** @type {string[]} */
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] === '|') {
+      if (isEscapedAt(inner, i)) {
+        current = `${current.slice(0, -1)}|`;
+      } else {
+        cells.push(current.trim());
+        current = '';
+      }
+      continue;
+    }
+    current += inner[i];
+  }
+  cells.push(current.trim());
+  return cells;
 }
 
 /**
- * `未検証の必須項目と理由` 欄（または証跡コメント内の未検証項目行）を分類する。
- * 観点 18（X-14・公開時必須）のデプロイ後確認待ちのみが残る場合に限り自動配信を許可し、
- * 公開前必須項目（X-01〜X-13・観点 1〜17・変異テスト等）が 1 件でも混在していれば拒否する。
- * @param {unknown} rawCell
- * @returns {{
- *   ok: boolean,
- *   reason: 'OK' | 'UNVERIFIED_FIELD_MISSING' | 'REQUIRED_ITEMS_UNVERIFIED',
- *   hasPreReleaseUnverified: boolean,
- *   hasPostDeployWaitingOnly: boolean,
- * }}
+ * 装飾を解釈して許可を作ることはしない。表の項目名・見出しに予約語の文字が
+ * 順番に現れるときは、別の記録と紛らわしいため拒否する。
+ * @param {string} raw
+ * @param {string} reserved
  */
-export function classifyUnverifiedItems(rawCell) {
-  if (typeof rawCell !== 'string') {
-    return {
-      ok: false,
-      reason: 'UNVERIFIED_FIELD_MISSING',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    };
+function containsLabel(raw, reserved) {
+  const text = decodeNumericReferences(raw);
+  let from = 0;
+  for (const char of reserved) {
+    if (char === ' ') continue;
+    const index = text.indexOf(char, from);
+    if (index < 0) return false;
+    from = index + 1;
   }
-  const normalized = stripInlineFormatting(rawCell);
-  if (normalized.length === 0 || PLACEHOLDER_PATTERN.test(normalized)) {
-    return {
-      ok: false,
-      reason: 'UNVERIFIED_FIELD_MISSING',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    };
+  return true;
+}
+
+/**
+ * 読み取れない過去の版では装飾された判定も新規記入の根拠にはできない。
+ * @param {string} body
+ */
+export function mayContainReleaseDecision(body) {
+  return body
+    .split(/\r\n?|\n/)
+    .some(
+      (line) =>
+        containsLabel(line, '公開可能') ||
+        (line.includes('|') && containsLabel(line, '公開前判定')),
+    );
+}
+
+/**
+ * @typedef {{label: string, value: string, line: number}} ReviewRow
+ * @typedef {'DUPLICATE_MEMO_ROW'|'INVALID_MEMO_TABLE'|'INVALID_MEMO_HEADING'|'MULTIPLE_MEMO_SECTIONS'} MemoFormatError
+ */
+
+/**
+ * @param {number} index
+ * @param {string} message
+ * @param {MemoFormatError} [reason]
+ */
+function memoProblem(index, message, reason = 'INVALID_MEMO_TABLE') {
+  return /** @type {const} */ ({
+    ok: false,
+    reason,
+    diagnostic: `PR 本文 ${index + 1} 行目${message}`,
+  });
+}
+
+/**
+ * 表の外では説明文の部分一致を重複としない。装飾や不可視文字だけを挟んだ項目名は区別できない。
+ * @param {string} label
+ * @param {Set<string>} fields
+ */
+function competingLabel(label, fields) {
+  const plain = decodeNumericReferences(label)
+    .replace(HTML_TAG, '')
+    .replace(INVISIBLE_ENTITY, '')
+    .replace(/[\s\p{Default_Ignorable_Code_Point}*_~`]/gu, '');
+  return [...fields].some(
+    (field) =>
+      field.replaceAll(' ', '') === plain ||
+      (plain.includes('[') && containsLabel(plain, field)),
+  );
+}
+
+/**
+ * @param {string[]} lines
+ * @param {string[]} source
+ * @param {number} [memoStart]
+ */
+function readReleaseRows(lines, source, memoStart) {
+  /** @type {Map<string, string>} */
+  const rows = new Map();
+  /** @type {ReviewRow[]} */
+  const notes = [];
+  let hiddenReference = false;
+  const isMemo = memoStart !== undefined;
+  const fields = isMemo ? MEMO_FIELDS : COMMENT_FIELDS;
+  // 証跡コメントでは head SHA がある表を起点にする。別表から結果を補わない。
+  let start =
+    memoStart ??
+    lines.findIndex(
+      (line) =>
+        TABLE_ROW_LINE_PATTERN.test(line) &&
+        splitMarkdownTableCells(line)[0] === 'head SHA',
+    );
+  if (!isMemo) {
+    if (start < 0) return memoProblem(0, 'に head SHA がありません');
+    while (
+      start > 0 &&
+      TABLE_ROW_LINE_PATTERN.test(lines[start - 1]) &&
+      !TABLE_DIVIDER.test(lines[start - 1])
+    )
+      start--;
+    const header = source[start - 2] ?? '';
+    if (
+      !TABLE_DIVIDER.test(source[start - 1] ?? '') ||
+      !(MEMO_HEADER.test(header) || EVIDENCE_HEADER.test(header))
+    )
+      return memoProblem(start, 'の上に列見出しと区切り行が必要です');
   }
-  if (UNVERIFIED_ALLOWED_NONE_PATTERN.test(normalized)) {
-    return {
-      ok: true,
-      reason: 'OK',
-      hasPreReleaseUnverified: false,
-      hasPostDeployWaitingOnly: false,
-    };
+  let end = start;
+  while (
+    end < lines.length &&
+    TABLE_ROW_LINE_PATTERN.test(lines[end]) &&
+    !TABLE_DIVIDER.test(lines[end])
+  )
+    end++;
+
+  const text = lines.join('\n');
+  // HTML 表では次のセルや行の前の終了タグが省略されることがある。
+  for (const cell of text.matchAll(
+    /<t[hd]\b[^>]*>([\s\S]*?)(?=<\/?t[hdr]\b|$)/gi,
+  )) {
+    if (competingLabel(cell[1], fields))
+      return memoProblem(
+        text.slice(0, cell.index).split('\n').length - 1,
+        'の HTML 表に同じ項目があります。過去の記録はコードブロックで引用してください',
+        'DUPLICATE_MEMO_ROW',
+      );
   }
 
-  const clauses = splitOutsideParentheses(normalized)
-    .map((c) => stripInlineFormatting(c))
-    .filter(Boolean);
-  if (clauses.length === 0) {
-    return {
-      ok: false,
-      reason: 'UNVERIFIED_FIELD_MISSING',
-      hasPreReleaseUnverified: true,
-      hasPostDeployWaitingOnly: false,
-    };
-  }
-
-  let hasPostDeployWaitingOnly = false;
-  for (const clause of clauses) {
-    if (UNVERIFIED_ALLOWED_NONE_PATTERN.test(clause)) {
+  for (const [index, line] of lines.entries()) {
+    const raw = line.trim();
+    const inside = start <= index && index < end;
+    if (
+      !inside &&
+      isMemo &&
+      (raw.includes('公開保留') ||
+        (raw.includes('|') && [...fields].some((field) => raw.includes(field))))
+    )
+      notes.push({ label: '表の外', value: raw, line: index + 1 });
+    if (!line.includes('|')) continue;
+    const [label, ...cells] = splitMarkdownTableCells(raw);
+    if (!fields.has(label)) {
+      if (source[index] !== line && raw.startsWith('|')) {
+        const original = splitMarkdownTableCells(source[index]);
+        if (
+          original.length !== cells.length + 1 &&
+          original.some((cell) =>
+            [...fields].some((field) => containsLabel(cell, field)),
+          )
+        ) {
+          return memoProblem(
+            index,
+            'のコメントが列を分けています。縦棒をエスケープしてください',
+          );
+        }
+      }
+      const candidate =
+        BLOCKQUOTE_LINE_PATTERN.test(raw) || LIST_ITEM_LINE_PATTERN.test(raw)
+          ? (cells[0] ?? '')
+          : label;
+      if (competingLabel(candidate, fields))
+        return memoProblem(
+          index,
+          'の項目名は装飾や空白を加えず、ひな形どおりに記入してください',
+          'DUPLICATE_MEMO_ROW',
+        );
+      if (isMemo && inside)
+        return memoProblem(
+          index,
+          'の余分な行を表の外に移し、ひな形の 9 項目だけを残してください',
+          'DUPLICATE_MEMO_ROW',
+        );
       continue;
     }
-    if (NON_POST_DEPLOY_REQUIRED_PATTERN.test(clause)) {
-      return {
-        ok: false,
-        reason: 'REQUIRED_ITEMS_UNVERIFIED',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      };
+    // 表から離れた「head SHA | 説明」は列の区切りだけでは記録にならない。
+    if (
+      label.endsWith(' SHA') &&
+      !raw.startsWith('|') &&
+      !raw.endsWith('|') &&
+      cells.length === 1 &&
+      !lines[index - 1]?.trim() &&
+      !lines[index + 1]?.trim() &&
+      !/[a-f0-9]{40}/i.test(cells[0])
+    )
+      continue;
+    if (
+      !TABLE_ROW_LINE_PATTERN.test(line) ||
+      !raw.endsWith('|') ||
+      isEscapedAt(raw, raw.length - 1) ||
+      !cells.length
+    )
+      return memoProblem(
+        index,
+        'の行頭と行末を縦棒で囲み、項目と内容を分けてください',
+        'DUPLICATE_MEMO_ROW',
+      );
+    if (!inside && (isMemo || label !== '公開前判定')) {
+      if (index >= end && !lines[end]?.trim() && !rows.has(label))
+        return memoProblem(
+          end,
+          'の空行を取り除き、同じ表に続けて記入してください',
+          'DUPLICATE_MEMO_ROW',
+        );
+      return memoProblem(
+        index,
+        `の「${label}」は正本の表の外にあります。ひな形の表に一度だけ記入してください`,
+        'DUPLICATE_MEMO_ROW',
+      );
     }
-    if (!VIEWPOINT18_SUBJECT_PATTERN.test(clause)) {
-      return {
-        ok: false,
-        reason: 'REQUIRED_ITEMS_UNVERIFIED',
-        hasPreReleaseUnverified: true,
-        hasPostDeployWaitingOnly: false,
-      };
+    if (rows.has(label))
+      return memoProblem(
+        index,
+        `の「${label}」が重複しています。表に一度だけ記入してください`,
+        'DUPLICATE_MEMO_ROW',
+      );
+    // GFM は HTML コメントより先に列を分ける。機械判定値はコメントの両側から合成しない。
+    if (source[index] !== line) {
+      const [originalLabel, ...original] = splitMarkdownTableCells(
+        source[index],
+      );
+      if (
+        !TABLE_ROW_LINE_PATTERN.test(source[index]) ||
+        originalLabel !== label ||
+        original.length !== cells.length ||
+        (!NOTE_FIELDS.has(label) &&
+          original[0].replace(/<!--.*?-->/g, ' ').trim() !== cells[0])
+      ) {
+        return memoProblem(
+          index,
+          'の項目名・値・列がコメントで分断されています。注記は値の前後に置き、縦棒をエスケープしてください',
+        );
+      }
     }
-    hasPostDeployWaitingOnly = true;
+    // 2 列の表で表示される値だけで記入の有無を判定し、後続列の参照も検査する。
+    const first = cells[0];
+    const missing =
+      cells.length > 1 &&
+      (isNoneOrEmptyValue(first) || isPlaceholderText(first));
+    const value = missing ? first : cells.join(' | ').trim();
+    if (label === '確認結果・証跡リンク' && !missing) {
+      hiddenReference = cells
+        .slice(1)
+        .some(
+          (cell) =>
+            cell.match(ANY_HTTP_URL_PATTERN) || cell.includes('#issuecomment-'),
+        );
+    }
+    rows.set(label, value);
+    if (NOTE_FIELDS.has(label)) notes.push({ label, value, line: index + 1 });
   }
+  return /** @type {const} */ ({ ok: true, rows, notes, hiddenReference });
+}
 
-  return {
-    ok: true,
-    reason: 'OK',
-    hasPreReleaseUnverified: false,
-    hasPostDeployWaitingOnly,
-  };
+/** @param {string | undefined} value */
+function readToken(value) {
+  return (value ?? '').replace(/^\x60([^\x60]+)\x60$/, '$1').trim();
+}
+
+/**
+ * @param {string[]} lines
+ * @param {string[]} source
+ * @returns {{ok:false, reason:'MISSING_MEMO_SECTION'}|ReturnType<typeof memoProblem>|{ok:true,start:number}}
+ */
+function findMemoSection(lines, source) {
+  let start = -1;
+  let ambiguous = -1;
+  for (const [index, line] of lines.entries()) {
+    if (MEMO_HEADING_PATTERN.test(line)) {
+      if (start >= 0)
+        return memoProblem(
+          index,
+          'の見出しが重複しています。差分検証メモを一つにまとめてください',
+          'MULTIPLE_MEMO_SECTIONS',
+        );
+      if (!MEMO_HEADING_PATTERN.test(source[index]))
+        return memoProblem(index, 'の見出しからコメントを取り除いてください');
+      start = index + 1;
+    } else if (
+      (ATX_HEADING_PATTERN.test(line) ||
+        /^\s*<h[1-6]\b/i.test(line) ||
+        /^ {0,3}(?:=+|-+)[ \t]*$/.test(lines[index + 1] ?? '')) &&
+      containsLabel(line, '差分検証メモ')
+    ) {
+      const title = line
+        .replace(ATX_HEADING_PATTERN, '')
+        .replace(/\s+#+\s*$/, '');
+      let next = index + 1;
+      while (next < lines.length && !lines[next].trim()) next++;
+      if (
+        competingLabel(title, MEMO_TITLES) ||
+        (TABLE_ROW_LINE_PATTERN.test(lines[next] ?? '') &&
+          isReleaseRecordLine(lines[next]))
+      )
+        ambiguous = index;
+    }
+  }
+  if (ambiguous >= 0)
+    return memoProblem(
+      ambiguous,
+      'の見出しを確認してください。「### 差分検証メモ」を装飾せず一つだけ置いてください',
+      'INVALID_MEMO_HEADING',
+    );
+  if (start < 0) return { ok: false, reason: 'MISSING_MEMO_SECTION' };
+  while (start < lines.length && !lines[start].trim()) start++;
+  if (!MEMO_HEADER.test(source[start] ?? ''))
+    return memoProblem(
+      start,
+      source[start] && !source[start].includes('|')
+        ? 'の説明を表の後に移し、見出し直下に表を置いてください'
+        : 'に列見出し「項目」「内容」をひな形どおりに記入してください',
+    );
+  if (!TABLE_DIVIDER.test(source[start + 1] ?? ''))
+    return memoProblem(start + 1, 'に 2 列の区切り行を記入してください');
+  return { ok: true, start: start + 2 };
+}
+
+/** @param {string} label */
+function referenceLabel(label) {
+  return label
+    .replace(/\n[\t >]*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase()
+    .toLowerCase();
 }
 
 /**
  * PR 本文の単一可視セクション `### 差分検証メモ` を厳格に解析する。
- * HTML コメントやコードブロック内の例示は除外し、同一リポジトリ以外の GitHub run / comment URL は
+ * HTML コメントやコードブロック内の例示は除外し、同一リポジトリ以外の URL は
  * `externalEvidenceUrls` として分離して外部コメント片の誤認識を防ぐ。
  * @param {unknown} body
  * @param {string} repoFullName
+ * @param {number} [prNumber]
+ * @returns {
+ *   | {
+ *       ok: false,
+ *       reason:
+ *         | 'EMPTY_PR_BODY'
+ *         | 'MISSING_MEMO_SECTION'
+ *         | 'INVALID_MEMO_HEADING'
+ *         | 'INVALID_MEMO_TABLE'
+ *         | 'MULTIPLE_MEMO_SECTIONS'
+ *         | 'DUPLICATE_MEMO_ROW',
+ *       diagnostic?: string,
+ *     }
+ *   | {
+ *       ok: true,
+ *       notes: ReviewRow[],
+ *       memo: {
+ *         lastDeployedSha: string,
+ *         baseSha: string,
+ *         headSha: string,
+ *         holdEventId: string,
+ *         impactSummary: string,
+ *         requiredResult: string,
+ *         evidenceCell: string,
+ *         unverifiedCell: string,
+ *         decision: string,
+ *         evidenceRefs: Array<
+ *           | { kind: 'comment', commentId: number, repo: string }
+ *           | { kind: 'run', runId: number, repo: string }
+ *         >,
+ *         externalEvidenceUrls: string[],
+ *         invalidEvidenceReference: boolean,
+ *       },
+ *     }
+ * }
  */
-export function parseCanonicalPrMemo(body, repoFullName) {
+export function parseCanonicalPrMemo(body, repoFullName, prNumber) {
   if (typeof body !== 'string' || body.trim().length === 0) {
     return { ok: false, reason: 'EMPTY_PR_BODY' };
   }
-  const visibleBody = stripVisibleMarkdownIgnoredRegions(body);
-  const headingMatches = [...visibleBody.matchAll(MEMO_HEADING_PATTERN)];
-  if (headingMatches.length === 0) {
-    return { ok: false, reason: 'MISSING_MEMO_SECTION' };
-  }
-  if (headingMatches.length > 1) {
-    return { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' };
-  }
-
-  const startOffset =
-    (headingMatches[0].index ?? 0) + headingMatches[0][0].length;
-  const remaining = visibleBody.slice(startOffset).split(/\r?\n/);
-  /** @type {string[]} */
-  const sectionLines = [];
-  for (const line of remaining) {
-    if (NEXT_HEADING_PATTERN.test(line)) break;
-    sectionLines.push(line);
-  }
-
-  /** @type {Map<string, string>} */
-  const rows = new Map();
-  for (const rawLine of sectionLines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) continue;
-    const cells = trimmed
-      .slice(1, -1)
-      .split('|')
-      .map((c) => c.trim());
-    if (cells.length < 2) continue;
-    const [key, value] = cells;
-    if (key === '項目' || /^-{2,}$/.test(key.replace(/\s+/g, ''))) continue;
-    if (rows.has(key)) {
-      return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
-    }
-    rows.set(key, value.replace(/^`([^`]+)`$/, '$1').trim());
-  }
-
-  const lastDeployedSha = rows.get('前回配信 SHA') ?? '';
-  const baseSha = rows.get('base SHA') ?? '';
-  const headSha = rows.get('head SHA') ?? '';
-  const holdEventId = rows.get('保留解除基準') ?? '';
+  const { visible, diagnostic, source } = scanVisibleMarkdown(body);
+  if (diagnostic) return diagnostic;
+  const lines = visible.split('\n');
+  const original = source.split('\n');
+  const section = findMemoSection(lines, original);
+  if (!section.ok) return section;
+  const record = readReleaseRows(lines, original, section.start);
+  if (!record.ok) return record;
+  const { rows, notes } = record;
+  const lastDeployedSha = readToken(rows.get('前回配信 SHA'));
+  const baseSha = readToken(rows.get('base SHA'));
+  const headSha = readToken(rows.get('head SHA'));
+  const holdEventId = readToken(rows.get('保留解除基準'));
   const impactSummary = rows.get('影響範囲と選定理由') ?? '';
   const evidenceCell = rows.get('確認結果・証跡リンク') ?? '';
   const unverifiedCell = rows.get('未検証の必須項目と理由') ?? '';
-  const decision = rows.get('公開前判定') ?? '';
-
-  const expectedRepoLower = repoFullName.trim().toLowerCase();
-
-  /** @type {Array<{ kind: 'comment', commentId: number, repo: string } | { kind: 'run', runId: number, repo: string }>} */
-  const evidenceRefs = [];
-  /** @type {string[]} */
-  const externalEvidenceUrls = [];
-  const seenCommentIds = new Set();
-  const seenRunIds = new Set();
-  const seenExternalUrls = new Set();
-
-  for (const m of evidenceCell.matchAll(GITHUB_COMMENT_URL_PATTERN)) {
-    const fullUrl = m[0];
-    const refRepo = m[1];
-    const commentId = Number(m[3]);
-    if (refRepo.toLowerCase() !== expectedRepoLower) {
-      if (!seenExternalUrls.has(fullUrl)) {
-        seenExternalUrls.add(fullUrl);
-        externalEvidenceUrls.push(fullUrl);
-      }
-      continue;
-    }
-    if (Number.isInteger(commentId) && !seenCommentIds.has(commentId)) {
-      seenCommentIds.add(commentId);
-      evidenceRefs.push({ kind: 'comment', commentId, repo: repoFullName });
-    }
-  }
-
-  // 外部 URL を含むすべての完全 GitHub URL をマスクした後にのみ短縮参照 `#issuecomment-<id>` を抽出する。
-  const maskedEvidenceCell = evidenceCell
-    .replace(GITHUB_COMMENT_URL_PATTERN, ' ')
-    .replace(GITHUB_RUN_URL_PATTERN, ' ');
-  for (const m of maskedEvidenceCell.matchAll(SHORT_COMMENT_REF_PATTERN)) {
-    const commentId = Number(m[1]);
-    if (Number.isInteger(commentId) && !seenCommentIds.has(commentId)) {
-      seenCommentIds.add(commentId);
-      evidenceRefs.push({ kind: 'comment', commentId, repo: repoFullName });
-    }
-  }
-
-  for (const m of evidenceCell.matchAll(GITHUB_RUN_URL_PATTERN)) {
-    const fullUrl = m[0];
-    const refRepo = m[1];
-    const runId = Number(m[2]);
-    if (refRepo.toLowerCase() !== expectedRepoLower) {
-      if (!seenExternalUrls.has(fullUrl)) {
-        seenExternalUrls.add(fullUrl);
-        externalEvidenceUrls.push(fullUrl);
-      }
-      continue;
-    }
-    if (Number.isInteger(runId) && !seenRunIds.has(runId)) {
-      seenRunIds.add(runId);
-      evidenceRefs.push({ kind: 'run', runId, repo: repoFullName });
-    }
-  }
+  const decision = readToken(rows.get('公開前判定'));
 
   return {
     ok: true,
+    notes,
     memo: {
       lastDeployedSha,
       baseSha,
       headSha,
       holdEventId,
       impactSummary,
+      requiredResult: readToken(rows.get('公開前必須結果')),
       evidenceCell,
       unverifiedCell,
       decision,
-      evidenceRefs,
-      externalEvidenceUrls,
+      ...parseEvidenceReferences(
+        evidenceCell,
+        visible,
+        repoFullName,
+        prNumber,
+        record.hiddenReference,
+      ),
     },
   };
 }
 
 /**
- * PR 本文の正本メモ内容（影響範囲・証跡・外部 URL 不在・未検証分類）を検証する。
+ * @param {string} evidenceCell
+ * @param {string} visible
+ * @param {string} repoFullName
+ * @param {number} [prNumber]
+ * @param {boolean} [hiddenReference]
+ */
+function parseEvidenceReferences(
+  evidenceCell,
+  visible,
+  repoFullName,
+  prNumber,
+  hiddenReference,
+) {
+  const repo = repoFullName.trim().toLowerCase();
+  const externalUrls = new Set();
+  const commentIds = new Set();
+  const runIds = new Set();
+  // 引用・リスト内も含め、証跡欄のラベルと対応する参照定義だけを検出する。
+  const definitions = new Set();
+  for (const [, label] of visible.matchAll(
+    /^[\t >*+\d.)-]*\[((?:\\.|[^[\]\\])+)\]:/gm,
+  )) {
+    definitions.add(referenceLabel(label));
+  }
+  let invalidEvidenceReference = hiddenReference === true;
+  /** @param {string} url */
+  function recordUrl(url) {
+    const github = GITHUB_REPO_URL_PATTERN.exec(url);
+    if (!github || github[1].toLowerCase() !== repo) {
+      externalUrls.add(url);
+    } else {
+      const comment = COMMENT_PATH_PATTERN.exec(github[2]);
+      const run = RUN_PATH_PATTERN.exec(github[2]);
+      if (comment && prNumber !== undefined && Number(comment[1]) !== prNumber)
+        invalidEvidenceReference = true;
+      const id = Number(comment?.[2] ?? run?.[1]);
+      if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
+      else if (comment) commentIds.add(id);
+      else runIds.add(id);
+    }
+  }
+
+  // 明示リンクは宛先全体を照合する。裸の URL に続く句読点と装飾だけを除く。
+  const summaries = evidenceCell
+    .replace(
+      /(!?)\[([^[\]]*)\]\(\s*(?:<((?:https?:)?\/\/[^<>\s]+)>|((?:https?:)?\/\/[^\s()<>]+))\s*\)/gi,
+      (_, image, label, angled, plain) => {
+        if (image || isNoneOrEmptyValue(label)) invalidEvidenceReference = true;
+        recordUrl(angled ?? plain);
+        // リンクの表示名は隣の角括弧を解釈するときの本文に含める。宛先としては再解釈しない。
+        return ` ${label.replace(/[^\p{L}\p{N}]/gu, '')} `;
+      },
+    )
+    .replace(HTML_TAG, (tag, _close, name) => {
+      if (name.toLowerCase() !== 'a') return tag;
+      for (const [, href] of tag.matchAll(/\shref\s*=\s*["']?([^"'\s>]*)/gi)) {
+        if (!/^(?:https?:)?\/\//i.test(href)) invalidEvidenceReference = true;
+        else recordUrl(href);
+      }
+      return ' ';
+    })
+    .replace(ANY_HTTP_URL_PATTERN, (url) => {
+      recordUrl(url.replace(/[*.~!;:]+$/, ''));
+      return '\n';
+    })
+    .replace(SHORT_COMMENT_REF_PATTERN, (_, digits) => {
+      const id = Number(digits);
+      if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
+      else commentIds.add(id);
+      return '\n';
+    })
+    .split('\n');
+  invalidEvidenceReference ||= summaries.some((summary) => {
+    const hasText = /[\p{L}\p{N}]/u.test(
+      summary.replace(HTML_TAG, '').replace(/\[[^[\]]*\]/g, ''),
+    );
+    const outsideCode = summary.replace(
+      /(?<![\\`])(`+)(?!`)[^`]+\1(?!`)/g,
+      (part) => ' '.repeat(part.length),
+    );
+    if (/(?:(?<!&)#|\bGH-)\d+\b/i.test(outsideCode)) return true;
+    const plain = outsideCode.replace(/\[[^[\]]*\](?![[(])/g, (raw, offset) => {
+      const label = summary.slice(offset + 1, offset + raw.length - 1);
+      return (hasText || /\s/.test(label) || /^x$/i.test(label)) &&
+        !definitions.has(referenceLabel(label))
+        ? ''
+        : raw;
+    });
+    return plain.includes('[') || /\w+:\/\//.test(plain);
+  });
+
+  /** @type {Array<{ kind: 'comment', commentId: number, repo: string } | { kind: 'run', runId: number, repo: string }>} */
+  const evidenceRefs = [];
+  for (const commentId of commentIds) {
+    evidenceRefs.push({ kind: 'comment', commentId, repo: repoFullName });
+  }
+  for (const runId of runIds) {
+    evidenceRefs.push({ kind: 'run', runId, repo: repoFullName });
+  }
+
+  return {
+    evidenceRefs,
+    externalEvidenceUrls: [...externalUrls],
+    invalidEvidenceReference,
+  };
+}
+
+/**
+ * 自由記述は記入の有無だけを検査し、合否は公開前必須結果で判定する。
  * @param {ReturnType<typeof parseCanonicalPrMemo> & { ok: true }} parsed
  */
-export function validateCanonicalMemoContent(parsed) {
-  const { impactSummary, evidenceCell, unverifiedCell, externalEvidenceUrls } =
-    parsed.memo;
-  if (impactSummary.length === 0 || PLACEHOLDER_PATTERN.test(impactSummary)) {
+export function validateCanonicalMemoContent({ memo }) {
+  if (
+    isNoneOrEmptyValue(memo.impactSummary) ||
+    isPlaceholderText(memo.impactSummary)
+  ) {
     return { ok: false, reason: 'IMPACT_SUMMARY_MISSING' };
   }
-  if (externalEvidenceUrls.length > 0) {
+  if (memo.externalEvidenceUrls.length > 0) {
     return { ok: false, reason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE' };
   }
-  if (
-    evidenceCell.length === 0 ||
-    PLACEHOLDER_PATTERN.test(evidenceCell) ||
-    EVIDENCE_FAILURE_OR_INVALID_PATTERN.test(evidenceCell)
-  ) {
-    return { ok: false, reason: 'EVIDENCE_INVALID_OR_FAILED' };
+  if (memo.invalidEvidenceReference) {
+    return { ok: false, reason: 'EVIDENCE_REFERENCE_INVALID' };
   }
-  const unverifiedCheck = classifyUnverifiedItems(unverifiedCell);
-  if (!unverifiedCheck.ok) {
-    return { ok: false, reason: unverifiedCheck.reason };
+  if (
+    isNoneOrEmptyValue(memo.evidenceCell) ||
+    isPlaceholderText(memo.evidenceCell)
+  ) {
+    return { ok: false, reason: 'EVIDENCE_MISSING' };
+  }
+  if (
+    EMPTY_VALUE_PATTERN.test(visibleCellText(memo.unverifiedCell)) ||
+    isPlaceholderText(memo.unverifiedCell)
+  ) {
+    return { ok: false, reason: 'UNVERIFIED_FIELD_MISSING' };
+  }
+  if (memo.requiredResult !== '合格') {
+    return { ok: false, reason: 'REQUIRED_RESULT_NOT_PASSED' };
   }
   return { ok: true, reason: 'OK' };
 }
 
 /**
- * 参照証跡コメント本文の妥当性を構造的に検証する。
- * 標準見出し（`### 未検証の必須項目と理由`）や「なし」、および観点 18（X-14・公開時必須）のみの未検証行は許容しつつ、
- * 不合格・失効・TODO/WIP および公開前必須項目の未検証を確実に拒否する。
- * @param {string} commentBody
- * @returns {{ ok: boolean, reason: string }}
+ * @param {unknown} body
+ * @param {string} [expectedHeadSha]
  */
-export function verifyEvidenceCommentBody(commentBody) {
-  const visible = stripVisibleMarkdownIgnoredRegions(commentBody);
-  const lines = visible.split(/\r?\n/);
-  let inUnverifiedSection = false;
+export function verifyEvidenceCommentBody(body, expectedHeadSha) {
+  const { visible, diagnostic, source } = scanVisibleMarkdown(
+    typeof body === 'string' ? body : '',
+  );
+  if (!visible.trim()) return { ok: false, reason: 'EVIDENCE_COMMENT_EMPTY' };
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0) continue;
+  const record = readReleaseRows(visible.split('\n'), source.split('\n'));
+  const rows = record.ok ? record.rows : null;
+  const headSha = readToken(rows?.get('head SHA'));
+  if (
+    diagnostic ||
+    !rows ||
+    !isSha40(headSha) ||
+    (expectedHeadSha !== undefined && headSha !== expectedHeadSha) ||
+    readToken(rows.get('公開前必須結果')) !== '合格' ||
+    (rows.has('公開前判定') && readToken(rows.get('公開前判定')) !== '公開可能')
+  ) {
+    return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
+  }
+  return { ok: true, reason: 'OK' };
+}
 
-    const headingMatch = /^#{1,6}\s+(.+)$/.exec(trimmed);
-    if (headingMatch) {
-      const title = headingMatch[1].trim();
-      inUnverifiedSection = /未検証/.test(title);
-      if (HARD_FAILURE_OR_INVALID_PATTERN.test(title)) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      continue;
+/**
+ * @param {{ body: unknown, issue_url?: string }} comment
+ * @param {{ headSha: string, prNumber: number }} target
+ */
+export function verifyEvidenceComment(comment, target) {
+  const result = verifyEvidenceCommentBody(comment.body, target.headSha);
+  if (!result.ok) return result;
+  if (
+    !isSha40(target.headSha) ||
+    !Number.isSafeInteger(target.prNumber) ||
+    typeof comment.issue_url !== 'string' ||
+    !comment.issue_url.endsWith(`/issues/${target.prNumber}`)
+  ) {
+    return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
+  }
+  return result;
+}
+
+const EVIDENCE_WORKFLOWS = new Map([
+  ['.github/workflows/ci.yml', new Set(['pull_request', 'workflow_dispatch'])],
+]);
+
+/**
+ * @param {{ repository?: {full_name?: string}, head_sha?: string, path: string, event: string }} run
+ * @param {string} repo
+ * @param {string} headSha
+ */
+// mutator-critical
+export function matchesEvidenceRun(run, repo, headSha) {
+  return (
+    run.repository?.full_name?.toLowerCase() === repo.toLowerCase() &&
+    isSha40(headSha) &&
+    run.head_sha === headSha &&
+    EVIDENCE_WORKFLOWS.get(run.path)?.has(run.event) === true
+  );
+}
+
+/**
+ * @param {ReturnType<typeof parseCanonicalPrMemo>} parsed
+ * @param {{ baseSha: string, headSha: string, holdEventId: string }} expected
+ */
+export function evaluateMemoForRelease(parsed, expected) {
+  if (!parsed.ok) return { ok: false, reason: parsed.reason };
+  const { memo } = parsed;
+  if (memo.decision.startsWith('公開保留'))
+    return { ok: false, reason: 'PR_DECISION_HOLD' };
+  if (memo.decision !== '公開可能')
+    return { ok: false, reason: 'PR_DECISION_NOT_RELEASABLE' };
+  if (!memo.holdEventId || memo.holdEventId !== expected.holdEventId)
+    return { ok: false, reason: 'HOLD_EVENT_ID_MISMATCH' };
+  if (!isSha40(memo.baseSha) || memo.baseSha !== expected.baseSha)
+    return { ok: false, reason: 'RECORDED_BASE_SHA_MISMATCH' };
+  if (!isSha40(memo.headSha) || memo.headSha !== expected.headSha)
+    return { ok: false, reason: 'RECORDED_HEAD_SHA_MISMATCH' };
+  if (!isSha40(memo.lastDeployedSha))
+    return { ok: false, reason: 'RECORDED_LAST_DEPLOYED_SHA_INVALID' };
+  return validateCanonicalMemoContent(parsed);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function toUtf8Text(value) {
+  return Buffer.isBuffer(value)
+    ? value.toString('utf8')
+    : typeof value === 'string'
+      ? value
+      : '';
+}
+
+/**
+ * @param {string} candidate
+ * @returns {number | null}
+ */
+function extractJsonStatusFromCandidate(candidate) {
+  const trimmed = candidate.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
     }
-
-    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-      const cells = trimmed
-        .slice(1, -1)
-        .split('|')
-        .map((c) => c.trim());
-      if (
-        cells.length === 0 ||
-        cells.every((c) => /^:?-{2,}:?$/.test(c.replace(/\s+/g, '')))
-      ) {
-        continue;
-      }
-      const firstCell = stripInlineFormatting(cells[0]);
-      if (
-        firstCell === '項目' ||
-        firstCell === '観点' ||
-        firstCell === '項目 ID'
-      ) {
-        continue;
-      }
-      if (/^未検証/.test(firstCell) && cells.length >= 2) {
-        const valCheck = classifyUnverifiedItems(cells.slice(1).join(' '));
-        if (!valCheck.ok) {
-          return {
-            ok: false,
-            reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-          };
-        }
-        continue;
-      }
-
-      const rowJoined = cells.join(' ');
-      if (HARD_FAILURE_OR_INVALID_PATTERN.test(rowJoined)) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      if (inUnverifiedSection || /未検証/.test(rowJoined)) {
-        const allNone = cells.every((c) => {
-          const cleanCell = stripInlineFormatting(c);
-          return (
-            cleanCell.length === 0 ||
-            UNVERIFIED_ALLOWED_NONE_PATTERN.test(cleanCell)
-          );
-        });
-        if (!allNone) {
-          const rowCheck = classifyUnverifiedItems(rowJoined);
-          if (!rowCheck.ok) {
-            return {
-              ok: false,
-              reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-            };
-          }
-        }
-      }
-      continue;
+    if (
+      typeof parsed.status === 'number' &&
+      Number.isInteger(parsed.status) &&
+      parsed.status >= 100 &&
+      parsed.status <= 999
+    ) {
+      return parsed.status;
     }
-
-    if (inUnverifiedSection) {
-      const secCheck = classifyUnverifiedItems(trimmed);
-      if (!secCheck.ok) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
-      continue;
+    if (
+      typeof parsed.status === 'string' &&
+      THREE_DIGIT_STATUS_PATTERN.test(parsed.status.trim())
+    ) {
+      return Number(parsed.status.trim());
     }
+  } catch {
+    // JSON オブジェクトでない行・出力は無視して後続の判定へ進む。
+  }
+  return null;
+}
 
-    if (HARD_FAILURE_OR_INVALID_PATTERN.test(trimmed)) {
-      return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-    }
-    if (/未検証/.test(trimmed)) {
-      const lineCheck = classifyUnverifiedItems(trimmed);
-      if (!lineCheck.ok) {
-        return { ok: false, reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED' };
-      }
+/**
+ * @param {string} text
+ * @returns {number | null}
+ */
+function extractJsonStatusFromText(text) {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return null;
+  const whole = extractJsonStatusFromCandidate(trimmed);
+  if (whole !== null) return whole;
+  for (const line of text.split(/\r?\n/)) {
+    const lineStatus = extractJsonStatusFromCandidate(line);
+    if (lineStatus !== null) return lineStatus;
+  }
+  return null;
+}
+
+/**
+ * @param {string} text
+ * @returns {number | null}
+ */
+function extractTrailingHttpStatusFromText(text) {
+  if (text.length === 0) return null;
+  for (const line of text.split(/\r?\n/)) {
+    const match = TRAILING_GH_HTTP_STATUS_PATTERN.exec(line);
+    if (match) {
+      return Number(match[1]);
     }
   }
+  return null;
+}
 
-  return { ok: true, reason: 'OK' };
+/**
+ * `gh` CLI の失敗エラーから明示的な HTTP ステータスコードを抽出する。
+ * JSON の `status`（`stdout` → `stderr`）を最優先し、次に各行末尾の `(HTTP <3桁>)`（`stderr` → `message`）を検査する。
+ * @param {unknown} error
+ * @returns {number | null}
+ */
+export function extractGhHttpStatus(error) {
+  const err =
+    /** @type {{ stdout?: unknown, stderr?: unknown, message?: unknown } | null} */ (
+      error && typeof error === 'object' ? error : null
+    );
+  const stdoutText = toUtf8Text(err?.stdout);
+  const stderrText = toUtf8Text(err?.stderr);
+  const messageText = toUtf8Text(err?.message);
+
+  const stdoutJsonStatus = extractJsonStatusFromText(stdoutText);
+  if (stdoutJsonStatus !== null) return stdoutJsonStatus;
+
+  const stderrJsonStatus = extractJsonStatusFromText(stderrText);
+  if (stderrJsonStatus !== null) return stderrJsonStatus;
+
+  const stderrHttpStatus = extractTrailingHttpStatusFromText(stderrText);
+  if (stderrHttpStatus !== null) return stderrHttpStatus;
+
+  const messageHttpStatus = extractTrailingHttpStatusFromText(messageText);
+  if (messageHttpStatus !== null) return messageHttpStatus;
+
+  return null;
+}
+
+/**
+ * `gh` CLI の失敗エラーが指定の HTTP ステータスコードかを判定する。
+ * 明示的なステータスコードが抽出できた場合は部分文字列フォールバックを行わず完全一致のみで判定する。
+ * @param {unknown} error
+ * @param {number} statusCode
+ * @returns {boolean}
+ */
+export function isGhHttpStatus(error, statusCode) {
+  if (!Number.isInteger(statusCode)) return false;
+
+  const explicit = extractGhHttpStatus(error);
+  if (explicit !== null) {
+    return explicit === statusCode;
+  }
+
+  const err =
+    /** @type {{ stdout?: unknown, stderr?: unknown, message?: unknown } | null} */ (
+      error && typeof error === 'object' ? error : null
+    );
+  const combined = `${toUtf8Text(err?.stderr)}\n${toUtf8Text(err?.stdout)}\n${toUtf8Text(err?.message)}`;
+  if (new RegExp(`\\bHTTP\\s+${statusCode}\\b`, 'i').test(combined)) {
+    return true;
+  }
+  if (statusCode === 404 && /\b404\s+Not\s+Found\b/i.test(combined)) {
+    return true;
+  }
+  if (
+    statusCode === 403 &&
+    (/\b403\s+Forbidden\b/i.test(combined) ||
+      /Resource not accessible by integration/i.test(combined))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// 公開コメントには gh のコマンドラインや応答本文を載せない。
+/** @param {unknown} error */
+export function apiFailure(error) {
+  const status = extractGhHttpStatus(error);
+  if (status) return `HTTP ${status}`;
+  if (error instanceof SyntaxError) return 'JSON の解析失敗';
+  if (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    /^[A-Z_]+$/.test(error.code)
+  )
+    return error.code;
+  return 'API 応答を確認できません';
 }

@@ -1,0 +1,211 @@
+---
+chapterNumber: "00"
+order: 0
+part: "part-1"
+title: "テストコードを読むための最小限の TypeScript"
+summary: "e2e のテストコードに登場する 5 つの構文（import、オブジェクトと配列、分割代入、async/await、テンプレート文字列とアロー関数）を Node.js だけで動かして読めるようにします。"
+modelRequirement: "none"
+estimatedMinutes: 15
+prerequisites:
+  - "環境セットアップ（my-e2e-hands-on/）が完了していること"
+  - "Node.js 24.8 以上（または Node.js 22 系の 22.22.3 以上）"
+solutionFiles:
+  - filename: "06-exercise.ts"
+    lang: "ts"
+    sourcePath: "00-typescript-basics/06-exercise.ts"
+---
+
+## この章で分かること
+
+> TypeScript に慣れている方は、この章をスキップして[第 01 章: セットアップと初回実行](/chapters/01-setup-and-first-run/)へ直接進んで構いません。
+
+- 最初のテストコードを読むために、まず基本構文を 5 つ扱います。それを「読める」ようになります。
+- 言語の全体像は扱いません。ここで出てこない構文は、必要になった章で説明します。
+- TypeScript を少し触ったことがある方は、最後の「自分でやってみる」だけ試して次へ進んでも構いません。
+
+## 前提
+
+- [環境セットアップ](/chapters/setup/)で作業用ディレクトリ `my-e2e-hands-on/` を作成済みであること。
+- Node.js 24.8 以上（`node --version` で確認。Node.js 22 を使う場合は 22.22.3 以上）。
+- モデルもブラウザも不要です。この章のコードは `node` だけで動きます。
+
+[環境セットアップ](/chapters/setup/)で作成した `my-e2e-hands-on/` ディレクトリの中で、練習用の `basics/` ディレクトリを作成します（まだ `my-e2e-hands-on/` を作っていない場合は、先に[環境セットアップ](/chapters/setup/)を済ませてください）。
+
+```bash
+# my-e2e-hands-on/ の中で実行
+mkdir -p basics
+```
+
+## 一緒にやってみる
+
+環境セットアップで動かしたテストや[第 01 章](/chapters/01-setup-and-first-run/)のテストは、こんな形をしています。今は読めなくて構いません。この章で 5 つの構文を押さえると、1 行ずつ意味が分かるようになります。
+
+```ts
+import { test } from '@e2e-dev/web';
+import { expect } from 'e2e';
+
+test('app opens', async ({ app, browser }) => {
+  await app.open('/');
+  await expect(browser.locator('body')).toBeVisible();
+});
+```
+
+### 1. `import`: 他のファイルやパッケージから部品を借りる
+
+`basics/01-import.ts` を作ります（Node.js 24.8 以上 / Node.js 22 系の 22.22.3 以上では、追加のツールを入れなくても `.ts` ファイルをそのまま `node` で実行できます）。
+
+```ts title="basics/01-import.ts"
+import { join } from 'node:path';
+
+console.log(join('tests', '01-setup-and-first-run'));
+```
+
+実行します。
+
+```bash
+node basics/01-import.ts
+```
+
+**観察ポイント**: macOS / Linux では `tests/01-setup-and-first-run` と出ます（`join` は OS に合わせたパス区切りを使うため、Windows では `tests\01-setup-and-first-run` になります）。`join` という関数は自分で書いていません。`node:path` という標準モジュールが持っている関数を、`import { join } from '...'` で借りてきています。波括弧 `{ }` の中に、借りたい部品の名前を書きます。
+
+テストの先頭 2 行は、`@e2e-dev/web` から `test` を、`e2e` から `expect` を借りている、という意味です。
+
+### 2. オブジェクトと配列: 値をまとめる
+
+`basics/02-objects.ts` を作って実行します。
+
+```ts title="basics/02-objects.ts"
+const todo = { id: 1, title: 'Buy milk', done: false };
+console.log(todo.title);        // ドットで取り出す
+console.log(todo['title']);     // 角括弧でも同じ
+
+const todos = [todo, { id: 2, title: 'Walk the dog', done: true }];
+console.log(todos.length);      // 2
+console.log(todos[1].title);    // 配列は 0 から数える
+```
+
+```bash
+node basics/02-objects.ts
+```
+
+**観察ポイント**: `{ キー: 値, ... }` がオブジェクト、`[ 値, 値, ... ]` が配列です。API が返す JSON はこの形で届きます。
+
+### 3. 分割代入: オブジェクトから必要なものだけ取り出す
+
+`basics/03-destructuring.ts` を作って実行します。
+
+```ts title="basics/03-destructuring.ts"
+const fixtures = { app: 'App', browser: 'Browser', screen: 'Screen' };
+
+const { app, browser } = fixtures;   // app と browser だけ取り出す
+console.log(app, browser);
+
+function run({ app, screen }: { app: string; screen: string }) { // 引数でも同じことができる（: の後ろは型）
+  console.log('run with', app, screen);
+}
+run(fixtures);
+```
+
+```bash
+node basics/03-destructuring.ts
+```
+
+**観察ポイント**: `const { app, browser } = fixtures` は `const app = fixtures.app; const browser = fixtures.browser;` の省略形です。引数の後ろにある `: { app: string; screen: string }` は TypeScript の型注釈です（次の「TypeScript と JavaScript の違い」でまとめて確認します）。
+
+テストの `async ({ app, browser }) => { ... }` は、e2e が渡してくる道具箱（フィクスチャと呼びます）から `app` と `browser` だけ取り出している、という意味です。なお e2e では、この分割代入の書き方を見て「どのフィクスチャを準備するか」を判定しています（[第 04 章](/chapters/04-test-structure/)で詳しく扱います）。
+
+### 4. `async` / `await`: 時間のかかる処理を待つ
+
+ブラウザを開く、ページを読み込む、要素が出るのを待つ。テストの操作はほとんど「時間がかかる」ものです。`basics/04-async.ts` を作って実行します。
+
+```ts title="basics/04-async.ts"
+function wait(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function main() {
+  console.log('start');
+  await wait(500);          // ここで 0.5 秒止まる
+  console.log('after 0.5s');
+  await wait(500);
+  console.log('after 1.0s');
+}
+
+main();
+```
+
+```bash
+node basics/04-async.ts
+```
+
+**観察ポイント**: 3 行が 0.5 秒ずつ間を空けて出ます。`await` を書き忘れるとどうなるか試してください。`await wait(500)` の `await` を 2 か所とも消して実行すると、3 行が一瞬で出ます。待たずに次へ進んでしまったからです。
+
+ルールは 2 つだけです。
+
+- 時間のかかる処理（`app.open`、画面を待つ `expect(ロケータ)`、`agent.act` など）には `await` を付けます。値をそのまま比べる `expect(1 + 1).toBe(2)` には要りません。
+- `await` を使う関数には `async` を付けます。テストの `async ({ app }) => {}` の `async` はそのためです。
+
+### 5. テンプレート文字列とアロー関数
+
+`basics/05-template-and-arrow.ts` を作って実行します。
+
+```ts title="basics/05-template-and-arrow.ts"
+const username = 'alice';
+console.log(`Signed in as ${username}`); // バッククォートの中で ${ } が展開される
+
+const double = (n: number) => n * 2;     // アロー関数。function double(n: number) { return n * 2; } と同じ
+console.log(double(21));
+
+const greet = async (who: string) => {   // async も付けられる
+  return `hello, ${who}`;
+};
+console.log(await greet('world'));       // "type": "module" の .ts ではトップレベルでも await が書ける
+```
+
+```bash
+node basics/05-template-and-arrow.ts
+```
+
+**観察ポイント**: テストの本体 `async ({ app, browser }) => { ... }` はアロー関数です。`test('app opens', 関数)` のように、関数をそのまま別の関数に渡しています。
+
+### TypeScript と JavaScript の違いは 1 つだけ覚える
+
+この章で使った 5 つの構文自体は JavaScript と共通です。TypeScript（`.ts`）との違いは、第 3〜5 節の `ms: number` や `who: string` のように**型を書ける**ことです。
+
+```ts
+const title: string = 'Buy milk';         // title は文字列、と宣言
+function add(a: number, b: number): number { return a + b; }
+```
+
+e2e のテストでは、型はほとんど自動で付きます。`{ app, browser }` と書けば、`app` に何ができるかエディタが教えてくれます。自分で型を書くのは、[第 04 章](/chapters/04-test-structure/)で自作フィクスチャを作るときと、[第 10 章](/chapters/10-api-testing/)で API の形を宣言するときくらいです。なお、Node.js が `.ts` を直接実行するときは型注釈を取り除いて動かすため、型の誤りを事前に見つけたい場合は[環境セットアップ](/chapters/setup/)の `tsconfig.json` とエディタ（または `npx tsc --noEmit`）を使います。
+
+## 参考ドキュメント
+
+この章に対応する e2e のドキュメントはありません。TypeScript そのものを体系的に知りたくなったら、公式ハンドブックの [TypeScript for JavaScript Programmers](https://www.typescriptlang.org/docs/handbook/typescript-in-5-minutes.html) が短くてよい入口です。
+
+## 自分でやってみる
+
+`basics/06-exercise.ts` を作り、次を満たすコードを書いてください。
+
+1. `const user = { name: 'alice', plan: 'Free' }` から分割代入で `name` と `plan` を取り出します。
+2. `wait(300)` のような待つ関数を作り、`async` 関数の中で 2 回 `await` します。
+3. 最後に `` `${name} is on the ${plan} plan` `` を表示します。
+
+`node basics/06-exercise.ts` を実行して `alice is on the Free plan` が出れば合格です。詰まったらページ下部の「解答例を見る」を開いて確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `SyntaxError [ERR_INVALID_TYPESCRIPT_SYNTAX]: await isn't allowed in non-async function` / `await is only valid in async functions` | `async` の無い関数の中で `await` した | その関数に `async` を付ける |
+| `Cannot read properties of undefined` | `undefined` の先をさらに読んだ（`todos[5].title` など。`todo.titel` のように無いキーを読むだけなら `undefined` になり、エラーは出ない） | 添字やキーの綴りを確認する |
+| 待つはずの処理が一瞬で終わる | `await` の付け忘れ | 時間のかかる呼び出しに `await` を付ける |
+
+## まとめ
+
+- `import { 名前 } from 'パッケージ'` で部品を借ります。
+- `{ キー: 値 }` がオブジェクト、`[ ... ]` が配列、`const { a, b } = obj` が分割代入です。
+- 時間のかかる処理には `await` を、`await` を使う関数には `async` を付けます。
+- `` `...${式}...` `` がテンプレート文字列、`(引数) => 本体` がアロー関数です。
+
+次は[第 01 章: セットアップと初回実行](/chapters/01-setup-and-first-run/)へ進みましょう。

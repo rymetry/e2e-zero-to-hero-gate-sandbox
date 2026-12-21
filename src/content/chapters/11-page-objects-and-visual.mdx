@@ -1,0 +1,416 @@
+---
+chapterNumber: "11"
+order: 11
+part: "part-1"
+title: "ページオブジェクトとビジュアル比較"
+summary: "画面操作をページオブジェクトとフィクスチャに整理し、request + browser.cookies でデータを準備した上で toHaveScreenshot で見た目の崩れを検知します。"
+modelRequirement: "partial"
+estimatedMinutes: 30
+prerequisites:
+  - "第 10 章までを終えていること（第 3 節の todos-agent.e2e.ts と章末演習前半の agent.act を試す場合のみ第 06 章のモデル設定が必要。ロケータ・フィクスチャ・ビジュアル比較はモデル不要）"
+solutionFiles:
+  - filename: "login-page.ts"
+    lang: "ts"
+    sourcePath: "11-page-objects-and-visual/login-page.ts"
+  - filename: "login-page.e2e.ts"
+    lang: "ts"
+    sourcePath: "11-page-objects-and-visual/login-page.e2e.ts"
+---
+
+## この章で分かること
+
+- **ページオブジェクト**（クラス）に画面操作をまとめ、ロケータで手順を指定する方法と、`agent.act` にゴールを渡す方法。
+- テストデータを画面からではなく **`request` フィクスチャと `browser.cookies('/api/todos')` を使った API ヘルパーで用意**し、画面は確認に使う構成。
+- `toHaveScreenshot` による画面の見た目の比較（初回は必ず失敗する流れ、許容差、マスク）。
+
+## 前提
+
+- [第 10 章](/chapters/10-api-testing/)までを終えていること（第 06〜07 章を飛ばしていても問題ありません）。
+- モデル不要で進められる範囲: 第 1 節（`TodosPage` のロケータ操作）、第 2 節（`seedTodos` フィクスチャ）、第 3 節後半の「ロケータを使う場合」（`todos-page.e2e.ts`）、第 4〜6 節（`toHaveScreenshot` のビジュアル比較・許容差とマスク・CI での基準画像の扱い）、および章末演習後半の「ロケータでサインインを確かめる」。
+- モデルが必要な範囲（モデル未設定ならスキップ可）: 第 3 節前半の `todos-agent.e2e.ts` と章末演習前半の「`agent.act` でサインインを確かめる」（[第 06 章](/chapters/06-agent-steps/)の手順でモデルを設定します）。
+
+## 一緒にやってみる
+
+### 1. ページオブジェクトを書く
+
+第 02〜04 章のテストでは、`screen.getByLabel('New todo')` や `getByRole('list', 'Todos').getByRole('listitem')` を何度も書きました。1 つの画面のロケータと操作を 1 か所に集めます。`tests/11-page-objects-and-visual/pages/todos-page.ts` を作ります（`.e2e.ts` ではないのでテストとしては拾われません）。
+
+```ts title="tests/11-page-objects-and-visual/pages/todos-page.ts"
+import type { Agent, Locator, Screen } from 'e2e';
+
+/** /todos 画面のロケータと操作を 1 か所に集めたページオブジェクト。 */
+export class TodosPage {
+  readonly input: Locator;
+  readonly addButton: Locator;
+  readonly list: Locator;
+  readonly items: Locator;
+  readonly remaining: Locator;
+
+  constructor(readonly screen: Screen) {
+    this.input = screen.getByLabel('New todo');
+    this.addButton = screen.getByRole('button', 'Add');
+    this.list = screen.getByRole('list', 'Todos');
+    this.items = this.list.getByRole('listitem');
+    this.remaining = screen.getByRole('status');
+  }
+
+  item(title: string): Locator {
+    return this.items.filter({
+      has: this.screen.getByRole('checkbox', title),
+    });
+  }
+
+  async add(title: string): Promise<void> {
+    await this.input.fill(title);
+    await this.addButton.tap();
+  }
+
+  async addWithAgent(agent: Agent, title: string): Promise<void> {
+    await agent.act('add a todo named {title}', { params: { title } });
+  }
+
+  async complete(title: string): Promise<void> {
+    await this.item(title).getByRole('checkbox').check();
+  }
+
+  async remove(title: string): Promise<void> {
+    await this.item(title).getByRole('button', 'Delete').tap();
+  }
+
+  async filter(name: 'All' | 'Active' | 'Completed'): Promise<void> {
+    await this.screen.getByRole('group', 'Filter').getByRole('radio', name).check();
+  }
+}
+```
+
+**観察ポイント**
+
+- `class` は「関連する変数と関数をひとまとめにしたもの」と読めば十分です。`constructor` が `new TodosPage(screen)` のときに動き、`this.input` のようにロケータを持ちます。
+- ロケータは遅延評価（第 02 章）なので、`constructor` で全部作っておいても画面を探しに行きません。使われたときに探します。
+- `item(title)` で `this.items.filter({ hasText: title })` ではなく `this.items.filter({ has: this.screen.getByRole('checkbox', title) })` を使っているのは、`hasText` が行全体のテキスト（子孫の `Delete` ボタン文字列も含む）に対する部分一致だからです。`Buy milk` と `Buy milk today` のように似たタイトルが並ぶと、`hasText: 'Buy milk'` は両方の行に一致して `LOCATOR_AMBIGUOUS` になります。`filter({ has })` は「指定した子孫ロケータを含む行だけを残す」絞り込みで、`getByRole('checkbox', title)` はチェックボックス名の完全一致なので対象の 1 行だけを特定できます（まったく同じタイトルの Todo が複数ある画面では、さらに別の識別子が必要です）。
+- 「Add ボタンを押すと Todo が追加される」ことを確かめたいときは、入力欄とボタンをロケータで指定する `add` を使います。登録までの手順が変わっても「指定した名前の Todo を追加できる」ことを確かめたいときは、`addWithAgent` でそのゴールを渡し、操作をモデルに任せます。
+
+### 2. フィクスチャで配る（`request` + `browser.cookies('/api/todos')`）
+
+`tests/11-page-objects-and-visual/fixtures.ts` を作ります。第 10 章で学んだ組み込みの `request` フィクスチャと、`browser.cookies('/api/todos')` を組み合わせて `seedTodos` フィクスチャを定義します。
+
+```ts title="tests/11-page-objects-and-visual/fixtures.ts"
+import { test as base } from '@e2e-dev/web';
+import { TodosPage } from './pages/todos-page';
+
+export const test = base.extend<{
+  todosPage: TodosPage;
+  /** API で todo を用意する。画面を通すより速く、UI の変更にも影響されない。 */
+  seedTodos: (titles: string[]) => Promise<void>;
+}>({
+  todosPage: async ({ screen }, use) => {
+    await use(new TodosPage(screen));
+  },
+  seedTodos: async ({ browser, request }, use) => {
+    await use(async (titles) => {
+      const cookies = await browser.cookies('/api/todos');
+      if (!cookies.some((c) => c.name === 'sid')) {
+        throw new Error('sid cookie is missing; open /todos and wait for initial load before calling seedTodos');
+      }
+      const cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      for (const title of titles) {
+        const response = await request.post('/api/todos', {
+          headers: { cookie },
+          json: { title },
+        });
+        if (response.status < 200 || response.status >= 300) {
+          throw new Error(`POST /api/todos failed with ${response.status}`);
+        }
+      }
+    });
+  },
+});
+```
+
+`todosPage` はページオブジェクトを、`seedTodos` は「組み込みの `request` で todo を作る関数」を渡します。`request.post` を使っているので、データ投入の呼び出しも `trace.md` にステップとして残り、`actionTimeout` が適用されます。また、フィクスチャはオンデマンド実行（第 04 章）なので、`seedTodos` を使わないテストでは初期化すら走りません。
+
+#### API で用意した Todo を画面で確かめる
+
+`seedTodos` が作ったデータは、ページを開き直すと Todo 一覧に表示されます。最初の `app.open` の直後は、練習用アプリが `/api/me` を呼んでセッション cookie を受け取る前のことがあります。残件数の表示を待ってから `seedTodos` を呼ぶと、同じセッションにデータを用意できます。
+
+```ts title="tests/11-page-objects-and-visual/seeded-todos.e2e.ts"
+import { expect } from 'e2e';
+import { test } from './fixtures';
+
+test.describe('seeded todos', () => {
+  test('displays todos seeded through the API', async ({ app, seedTodos, todosPage }) => {
+    await app.open('/todos');
+    await todosPage.remaining.waitFor(); // 画面が描画される = セッション cookie が発行済み
+    await seedTodos(['one', 'two', 'three']); // 画面を触らずに 3 件作る
+
+    await app.open('/todos'); // 開き直して表示を確かめる
+
+    await expect(todosPage.items).toHaveCount(3);
+    await expect(todosPage.remaining).toHaveText('3 remaining');
+  });
+
+  test('deletes the second seeded todo and leaves the first unchanged', async ({ app, seedTodos, todosPage }) => {
+    const firstCheckbox = todosPage.item('one').getByRole('checkbox');
+
+    await app.open('/todos');
+    await todosPage.remaining.waitFor();
+    await seedTodos(['one', 'two', 'three']);
+    await app.open('/todos');
+    await todosPage.item('three').waitFor();
+
+    await todosPage.remove('two');
+
+    await expect(todosPage.items).toHaveCount(2);
+    await expect(todosPage.item('two')).toHaveCount(0);
+    await expect(firstCheckbox).toBeVisible();
+    await expect(firstCheckbox).not.toBeChecked();
+    await expect(todosPage.remaining).toHaveText('2 remaining');
+  });
+});
+```
+
+```bash
+npx e2e run tests/11-page-objects-and-visual/seeded-todos.e2e.ts
+```
+
+### 3. Todo の追加を 2 通りの方法で確かめる
+
+同じ Todo を追加するテストを比べます。[agent.act を使う場合](#agentact-を使う場合)は登録できたかを、[ロケータを使う場合](#ロケータを使う場合)は Add ボタンで登録できたかを確かめます。
+
+#### agent.act を使う場合
+
+`addWithAgent` に `Buy milk` を渡し、登録までの画面操作をモデルに任せます。`agent` はこのテストで受け取り、メソッドの引数に渡します。先ほどの `todosPage` フィクスチャは `screen` だけで作れるので、ロケータを使うテストにはモデルの設定が要りません。
+
+```ts title="tests/11-page-objects-and-visual/todos-agent.e2e.ts"
+import { expect } from 'e2e';
+import { test } from './fixtures';
+
+test.describe('todos with agent', { tags: ['agent'] }, () => {
+  test('adds a named todo', async ({ app, todosPage, agent }) => {
+    const title = 'Buy milk';
+
+    await app.open('/todos');
+    await todosPage.addWithAgent(agent, title);
+
+    await expect(todosPage.list.getByRole('checkbox', title)).toBeVisible();
+  });
+});
+```
+
+タイトルは `params` で渡すので、別のテストでも同じゴールを使えます。追加できたかどうかは呼び出し元の `expect` で確かめます。Todo 一覧に「Buy milk」という名前のチェックボックスが表示されれば成功です。
+
+```bash
+npx e2e run tests/11-page-objects-and-visual/todos-agent.e2e.ts --tag agent
+```
+
+#### ロケータを使う場合
+
+追加・完了・絞り込みをそれぞれ独立したテストに分けます。完了テストでは 2 件目の「Walk the dog」を完了にし、1 件目の「Buy milk」が未完了のまま残ることも確かめます。
+
+```ts title="tests/11-page-objects-and-visual/todos-page.e2e.ts"
+import { expect } from 'e2e';
+import { test } from './fixtures';
+
+test.describe('todos page object', () => {
+  test('adds todos through the page object', async ({ app, todosPage }) => {
+    await app.open('/todos');
+    await todosPage.add('Buy milk');
+    await todosPage.add('Walk the dog');
+
+    await expect(todosPage.items).toHaveCount(2);
+    await expect(todosPage.remaining).toHaveText('2 remaining');
+  });
+
+  test('completes the second todo and leaves the first unchecked', async ({ app, browser, todosPage }) => {
+    const firstCheckbox = todosPage.item('Buy milk').getByRole('checkbox');
+    const secondCheckbox = todosPage.item('Walk the dog').getByRole('checkbox');
+
+    await app.open('/todos');
+    await todosPage.add('Buy milk');
+    await todosPage.add('Walk the dog');
+    await todosPage.item('Walk the dog').waitFor();
+
+    // 楽観的更新だけで成功しないよう、保存通信の完了を待ってから再読み込みして永続化を確かめる
+    await Promise.all([
+      browser.waitForResponse({ method: 'PATCH', url: '**/api/todos/*' }),
+      todosPage.complete('Walk the dog'),
+    ]);
+    await app.open('/todos');
+
+    await expect(secondCheckbox).toBeChecked();
+    await expect(firstCheckbox).not.toBeChecked();
+    await expect(todosPage.remaining).toHaveText('1 remaining');
+  });
+
+  test('filters completed todos', async ({ app, browser, todosPage }) => {
+    await app.open('/todos');
+    await todosPage.add('Buy milk');
+    await todosPage.add('Walk the dog');
+    await Promise.all([
+      browser.waitForResponse({ method: 'PATCH', url: '**/api/todos/*' }),
+      todosPage.complete('Walk the dog'),
+    ]);
+    await app.open('/todos');
+
+    await todosPage.filter('Completed');
+
+    await expect(todosPage.items).toHaveCount(1);
+    await expect(todosPage.item('Walk the dog').getByRole('checkbox')).toBeChecked();
+  });
+});
+```
+
+```bash
+npx e2e run tests/11-page-objects-and-visual/todos-page.e2e.ts
+```
+
+操作手順はページオブジェクトにまとめ、確かめたい画面の状態はテスト側の `expect` に書きます。たとえば `complete('Walk the dog')` はチェックボックスを操作し、テスト側では `PATCH /api/todos/*` の応答を待ってページを再読み込みしたうえで、2 件目が完了したまま残っていること、1 件目が未完了のままであること、`remaining` の表示が `1 remaining` であることを確かめます（楽観的更新による一時的な見た目ではなく、サーバーへ保存された事実まで検証できます）。なお、さらに責務を分離したい実務スイートでは、`filters completed todos` の前提となる完了済みデータも API 経由で用意すると、「完了操作の故障」と「絞り込み表示の故障」を切り分けやすくなります。
+
+### 4. 見た目を比べる: `toHaveScreenshot`
+
+`tests/11-page-objects-and-visual/visual.e2e.ts` を作ります。
+
+```ts title="tests/11-page-objects-and-visual/visual.e2e.ts"
+import { describe, expect, test } from 'e2e';
+
+// 基準画像は OS とターゲットごとに別ファイル。CI（Linux）では除外するので visual タグを付ける。
+describe('visual comparison', { tags: ['visual'] }, () => {
+  test('the home page looks the same as last time', async ({ app, screen }) => {
+    await app.open('/');
+    await screen.getByRole('heading', 'Testing Sandbox').waitFor();
+
+    await expect(screen).toHaveScreenshot('home.png');
+  });
+
+  test('the navigation looks the same as last time', async ({ app, screen }) => {
+    await app.open('/');
+
+    await expect(screen.getByRole('navigation', 'Main')).toHaveScreenshot('navigation.png');
+  });
+});
+```
+
+1 回目は**必ず失敗します**。比べる相手がまだないからです。
+
+```bash
+npx e2e run tests/11-page-objects-and-visual/visual.e2e.ts
+```
+
+```text
+ASSERTION_FAILED: expect.toHaveScreenshot failed
+no stored screenshot at tests/11-page-objects-and-visual/visual.e2e.ts-snapshots/home-web-darwin.png; wrote this run's there. Look at it, commit it, and run again
+```
+
+**観察ポイント**: 基準画像が `tests/11-page-objects-and-visual/visual.e2e.ts-snapshots/home-web-darwin.png` と `navigation-web-darwin.png` に書き出されます。ファイル名の `web` はターゲット、`darwin` は OS です。フォントや描画が OS で変わるので、OS ごとに別の基準を持ちます。**画像を開いて、それが正しい見た目か目で確かめてから**コミットします。
+
+実際に保存される基準画像の例です（画面全体と、ナビゲーション部品だけの比較）。
+
+![ホーム画面の基準スクリーンショット（home-web-darwin.png）](../../assets/chapters/11/home-web-darwin.png)
+
+![ナビゲーション部品の基準スクリーンショット（navigation-web-darwin.png）](../../assets/chapters/11/navigation-web-darwin.png)
+
+2 回目は通ります。
+
+```text
+ ✓ |web| tests/11-page-objects-and-visual/visual.e2e.ts (2 tests)
+```
+
+違う画面を同じ基準と比べると、こう失敗します（`/ambiguous` を `home.png` と比べた例）。
+
+```text
+ASSERTION_FAILED: expect.toHaveScreenshot failed
+8990 pixels (0.98% of the image) differ from …/home-web-darwin.png; run with --update-snapshots to keep this run's
+diff: .e2e/results/…/attempt-1/screenshots/home-diff.png
+actual: .e2e/results/…/attempt-1/screenshots/home-actual.png
+expected: .e2e/results/…/attempt-1/screenshots/home-expected.png
+```
+
+`-diff` は違うピクセルが赤く塗られた画像、`-actual` が今回、`-expected` が基準です。3 枚を見比べて、**意図した変更**なら基準を更新し、**崩れ**なら直します。
+
+```bash
+npx e2e run tests/11-page-objects-and-visual/visual.e2e.ts --update-snapshots
+```
+
+### 5. 許容差とマスク
+
+時刻や広告のように毎回変わる部分があると、常に失敗します。その部分を塗りつぶすか、許容差を設けます。
+
+```ts
+await expect(screen).toHaveScreenshot('dashboard.png', {
+  maxDiffPixelRatio: 0.01,                       // 1% までの違いは許す
+  mask: [screen.getByTestId('last-updated')],    // この部品は塗りつぶして比べる
+});
+```
+
+| オプション | 既定 | 意味 |
+| --- | --- | --- |
+| `threshold` | `0.2` | 1 ピクセルの色がどれだけずれても同じとみなすか（0〜1） |
+| `maxDiffPixels` | `0` | 違ってよいピクセル数 |
+| `maxDiffPixelRatio` | `0` | 違ってよい割合（0〜1） |
+| `mask` | なし | 比較前に塗りつぶすロケータ |
+
+Web ではアニメーションを止め、文字カーソルを隠してから撮るので、それらは気にしなくて済みます。
+
+### 6. CI での基準画像の扱い
+
+基準画像は OS ごとなので、Mac で作った `-darwin.png` は Linux の CI では使えません。選択肢は 2 つです。
+
+- CI では `--exclude-tag visual` で除外します（第 12 章はこちら）。
+- CI 上で `--update-snapshots` を走らせて `-linux.png` を作り、成果物としてダウンロードしてコミットします。
+
+## 参考ドキュメント
+
+- [Page objects](https://e2e.com/docs/page-object-model)（公式ドキュメント）: 全部。「Where agent goals fit」が重要です。
+- [Visual comparison](https://e2e.com/docs/visual-testing)（公式ドキュメント）: 全部。
+- [expect リファレンス](https://e2e.com/docs/reference/expect): 「Screenshot matchers」。
+
+## 自分でやってみる
+
+今度は `/login` で、同じアカウントへのサインインを 2 通りの方法で確かめます。[第 09 章](/chapters/09-authentication/)で設定した練習用の `alice` を使います。
+
+`tests/11-page-objects-and-visual/` に、ページオブジェクト用の `login-page.ts` とテスト用の `login-page.e2e.ts` を作ります。共通のフィクスチャは `screen` から `LoginPage` を作り、各テストは `app.open('/login')` から始めます。
+
+### agent.act でサインインを確かめる
+
+ログイン画面の手順が変わっても、指定したアカウントでサインインできることを確かめます。
+
+1. `LoginPage` に `signInWithAgent(agent, username, password)` を用意します。テストが受け取った `agent` にサインインのゴールを渡し、ユーザー名とパスワードは `params` にまとめます。パスワードの型は `Secret` とし、`credentials.user('alice').password` をそのまま渡します。
+2. テストに `agent` タグを付けます。メソッドを呼んだ後、テスト側の `expect` で URL が `/todos` になり、画面に `Signed in as alice` と表示されたことを確かめます。
+
+```bash
+npx e2e run tests/11-page-objects-and-visual/login-page.e2e.ts --tag agent
+```
+
+### ロケータでサインインを確かめる
+
+Username と Password を入力して Sign in ボタンを押したときの、フォームの応答を確かめます。
+
+1. `LoginPage` に `username`、`password`、`submit`、`error` のロケータを用意します。`signIn(username, password)` は両方の欄に入力してフォームを送信します。パスワードの型は `string | Secret` です。
+2. 誤ったパスワードで送信したときは、テスト側の `expect` でエラーが `Invalid username or password` になり、URL が `/login` のまま留まることを確かめます。正しい認証情報で送信したときは、URL が `/todos` になり、画面に `Signed in as alice` と表示されたことを確かめます。
+3. 書き終えたら、第 3 節の完了テストのように「画面を再読み込みしても操作結果（ここではサインイン状態や Todo の完了状態）が維持されているか」をどのテストで確かめるべきかも意識してみてください。
+
+```bash
+npx e2e run tests/11-page-objects-and-visual/login-page.e2e.ts --exclude-tag agent
+```
+
+ページ下部の「解答例を見る」で、2 つのメソッドを `login-page.ts`、それぞれを呼ぶテストと結果の確認を `login-page.e2e.ts` で読み比べられます。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| ページオブジェクトのファイルがテストとして拾われる | ファイル名が `.e2e.ts` で終わっている | `.ts` にする |
+| `sid cookie is missing` で失敗する（`browser.cookies('/api/todos')` が空） | `app.open` 直後で、アプリがまだ `sid` cookie を発行していない | 画面の描画を `locator.waitFor()` で待ってから `seedTodos` を呼ぶ |
+| `toHaveScreenshot` が 1 回目に失敗 | 仕様。基準画像が無い | 画像を確認してコミットし、もう一度実行 |
+| 同じ実行の中で 2 回目の比較も失敗 | 同じ実行で書いた基準とは比べない | 次の実行で比べる |
+| 毎回わずかに違う | 動く部分がある | `mask` か `maxDiffPixelRatio` を使う |
+| CI で基準画像が無い | OS が違う | `--exclude-tag visual` か CI 上で `--update-snapshots` |
+
+## まとめ
+
+- ページオブジェクトには、同じ画面で繰り返す操作をまとめます。手順を固定したいときはロケータを使い、ゴールを指定して操作を任せたいときはテストからメソッドに `agent` を渡します。
+- データは組み込みの `request` と `browser.cookies(url)` を使った API ヘルパーで用意し、画面は確認に使います。開いた直後に裏の状態を読むなら、描画を待ちます。
+- `toHaveScreenshot` は初回失敗 → 画像確認 → コミット → 以降は比較、という流れです。`-diff` / `-actual` / `-expected` で判断し、意図した変更なら `--update-snapshots` で更新します。
+- 基準は OS ごとに持ちます。CI では除外するか、CI 上で作ります。
+
+次の[第 12 章: CI とレポーター](/chapters/12-ci-and-reporters/)では、これまでのテストを GitHub Actions などの CI で動かし、タグやシャードでの絞り込みと各種レポーターを扱います。

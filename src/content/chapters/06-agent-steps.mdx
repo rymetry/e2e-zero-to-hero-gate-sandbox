@@ -1,0 +1,354 @@
+---
+chapterNumber: "06"
+order: 6
+part: "part-1"
+title: "agent ステップ"
+summary: "agent.act で自然言語のゴールを渡し末尾の expect や途中待機 locator.waitFor() で確認する原則、agent.assert・waitFor・extract の使い分け、agentContext による語彙指定、およびモデル・サブスクリプション設定を学びます。"
+modelRequirement: "required"
+estimatedMinutes: 30
+prerequisites:
+  - "第 05 章までを終えていること"
+  - "LLM モデル（サブスクリプションまたは API キー）、または @e2e-dev/acp で設定したコーディングエージェントがあること"
+solutionFiles:
+  - filename: "billing-agent.e2e.ts"
+    lang: "ts"
+    sourcePath: "06-agent-steps/billing-agent.e2e.ts"
+---
+
+## この章で分かること
+
+- `agent.act('ゴール')` で、操作の手順ではなく**ゴール**を自然言語で渡して、モデルに画面を操作させる方法。
+- テストの末尾に `expect`（途中の準備待ちには `locator.waitFor()`）を置いて結果を固定し、リプレイキャッシュを確定させる原則。
+- 画面について質問する `assert` / `waitFor` / `extract`。
+- モデルに語彙を教える `agentContext`、`context`、`system`。
+
+## 前提
+
+- [第 05 章](/chapters/05-app-and-browser/)までを終えていること。
+- **モデル、または `@e2e-dev/acp` で設定したコーディングエージェントが必要**です。モデルは、ローカル学習では手持ちのサブスクリプションを 1 回サインインして使うか、API キーを設定します（詳細は[環境セットアップ](/chapters/setup/)または[公式 Subscriptions ガイド](https://e2e.com/docs/subscriptions)）。
+
+| サブスクリプション / プラン | サインインコマンド / 設定方法 | `e2e.config.ts` のインポート例 |
+| --- | --- | --- |
+| ChatGPT Plus / Pro | `npx e2e login openai` | `import { chatgpt } from 'e2e/oauth/chatgpt'` |
+| GitHub Copilot | `npx e2e login github-copilot` | `import { copilot } from 'e2e/oauth/copilot'` |
+| OpenCode Console（Zen / Go） | `npx e2e login opencode-console` | `import { opencodeConsole } from 'e2e/oauth/opencode-console'` |
+| SuperGrok / X Premium+ | `npx e2e login spacexsi` | `import { grok } from 'e2e/oauth/grok'` |
+| Claude Max / Team | プランの月次 API クレジットから API キーを発行（`ANTHROPIC_API_KEY`） | `import { anthropic } from '@ai-sdk/anthropic'` |
+
+このほか、Claude Code や Codex のログインをそのまま使う `@e2e-dev/acp`、あるいは Vercel AI Gateway や OpenRouter、ローカル LLM（OpenAI 互換エンドポイント）も選べます。
+
+`@e2e-dev/acp` を使うときは、`agents.<name>.executor` に `claudeCode()` か `codex()` を設定します。パッケージと一緒に、Claude Code なら `@agentclientprotocol/claude-agent-acp`、Codex なら `@agentclientprotocol/codex-acp` のアダプタも入れておきます（無いと設定の読み込みが `INVALID_CONFIG` で失敗します）。この設定だけで、本章の `agent.act`・`agent.assert`・`agent.waitFor`・`agent.extract` と第 13 章の `e2e explore` がそのコーディングエージェントで動き、`agents.<name>.model` は要りません（公式ドキュメント [Subscriptions](https://e2e.com/docs/subscriptions#use-your-coding-agent) の「Use your coding agent」）。
+
+Claude Code なら、次のように入れて設定します。
+
+```bash
+npm install -D @e2e-dev/acp @agentclientprotocol/claude-agent-acp
+```
+
+```ts
+// e2e.config.ts（抜粋）
+import { claudeCode } from '@e2e-dev/acp';
+
+export default defineConfig({
+  // ...
+  agents: { default: { executor: claudeCode() } },
+});
+```
+
+Codex なら、アダプタに `@agentclientprotocol/codex-acp` を入れ、`claudeCode()` の代わりに `codex()` を使います。
+
+- `agent.waitFor` と `agent.extract`（第 4 節）は、同じエントリに `judge`（判定だけに使うモデル）か `model` があれば、そのモデルで判定します。どちらも無ければ、テストの試行ごとに開く、ツールを持たない 2 つ目のセッションでエージェントが答えます。このセッションで `vision`（呼び出しに付けて、判定にスクリーンショットを渡すオプション）を使うには、画像を受け取れるエージェントが必要です。
+- `agent.assert` には `vision` を渡せません。何を見て判定するかはエージェントが決めるので、`vision` を付けると値によらず `UNSUPPORTED_CAPABILITY` で失敗します。
+- `e2e explore`（第 13 章）は、`claudeCode()` / `codex()` をそのまま探索に使います。
+- `executor` と同じエントリには、`system` もプロジェクトツール（付録 A の `tools`）も置けません。置くと設定の読み込みが `INVALID_CONFIG` で失敗します。ルールを足すときは `claudeCode({ system })` / `codex({ system })` に渡します（エージェントへの最初の指示に追記されます）。プロジェクトツールは、付録 A の `agents.tooled` のように、`model` を持つ別の名前付きエントリに置きます。
+
+`@e2e-dev/acp` を使う場合は、下の `e2e login` や `ai` / `@ai-sdk/openai` の導入と第 1 節の `model` 設定は不要で、そのまま第 2 節へ進めます（付録 A のプロジェクトツールを試すときだけ AI SDK の `model` を追加します）。ここでは ChatGPT サブスクリプションを例にします（他のプランでもテストコード自体はまったく同じです）。サインインが未完了だと `MODEL_PROVIDER_FAILED` で失敗します。
+
+```bash
+npx e2e login openai
+```
+
+ビルトイン agent は利用するプロバイダによらず `ai` パッケージを必要とし（無いと `MODEL_UNAVAILABLE` になります）、`chatgpt()` はさらに内部で `@ai-sdk/openai` を読み込みます。環境セットアップでモデル設定に **Skip for now** を選んでいると、どちらも入っていません。まだなら次を実行します。
+
+```bash
+npm install -D ai @ai-sdk/openai
+```
+
+## 一緒にやってみる
+
+### 1. モデルの設定を確認する
+
+`my-e2e-hands-on/e2e.config.ts` の `agents` を確認（未設定なら追加）します。
+
+```ts
+// e2e.config.ts（抜粋）
+import { defineConfig } from 'e2e';
+import { web } from '@e2e-dev/web';
+import { chatgpt } from 'e2e/oauth/chatgpt';
+import { gateway } from 'ai';
+
+const model = process.env.AI_GATEWAY_API_KEY
+  ? gateway('openai/gpt-6-luna-fast')
+  : chatgpt('gpt-6-luna');
+
+export default defineConfig({
+  projectId: 'my-e2e-hands-on',
+  tests: ['tests/**/*.e2e.ts'],
+  trace: 'on',
+  targets: [{ engine: web(), app }],
+  agents: {
+    default: {
+      model,
+      system: 'You are a thorough QA agent. Verify every outcome on screen.',
+    },
+  },
+});
+```
+
+- `model` が `agent.*` の呼び出しを処理するモデルです。ローカルでは ChatGPT サブスクリプション（`chatgpt(...)`）、`AI_GATEWAY_API_KEY` があれば API 経由（`gateway(...)`）に切り替わります。SuperGrok を使う場合は `npx e2e login spacexsi` のうえで `grok('grok-4')` を指定します。
+- `system` は「どう振る舞うか」の指示で、組み込みエージェントでは `act` のループ（および `{ explore: true }` を付けた `assert`）が読みます（通常の `assert`、`waitFor`、`extract` では使いません）。
+
+実行の先頭に出る `model chatgpt.responses/gpt-6-luna` が、この設定が読まれた印です。
+
+### 2. `act`: ゴールを 1 つ渡し、結果を固定する
+
+`tests/06-agent-steps/agent.e2e.ts` を作ります。モデルを使うテストには `agent` タグを付けます（[第 12 章](/chapters/12-ci-and-reporters/)で CI から除外するためです）。`zod` がまだ入っていなければ `npm install -D zod` を実行してください。
+
+```ts title="tests/06-agent-steps/agent.e2e.ts"
+import { describe, expect, test } from 'e2e';
+import { z } from 'zod';
+
+// モデルを使うテストには agent タグを付ける（CI で除外できるように）
+describe('agent steps', { tags: ['agent'] }, () => {
+  test('act: one goal, then pin the outcome', async ({ app, agent, screen }) => {
+    await app.open('/todos');
+    const result = await agent.act('add a todo named {title}', { params: { title: 'Buy milk' } });
+    console.log('summary:', result.summary);
+    console.log('modelCalls:', result.modelCalls, 'actions:', result.actions, 'cache:', result.cache);
+
+    await expect(screen.getByRole('checkbox', 'Buy milk')).toBeVisible();
+    await expect(screen.getByRole('status')).toHaveText('1 remaining');
+  });
+});
+```
+
+```bash
+npx e2e run tests/06-agent-steps/agent.e2e.ts:6
+```
+
+```text
+   ✓ agent steps > act: one goal, then pin the outcome > agent.act "add a todo named {title}" 7.30s · 4 model calls
+stdout | |web| tests/06-agent-steps/agent.e2e.ts > agent steps > act: one goal, then pin the outcome
+summary: Added the todo “Buy milk.” The list now shows the item and the remaining count is 1.
+modelCalls: 4 actions: 2 cache: { mode: 'missed', reason: 'no-entry', ... }
+ ✓ |web| tests/06-agent-steps/agent.e2e.ts (1 test) 8.16s ai 18.2k tokens · 43% cached
+         AI  18.2k tokens · 43% cached · 4 model calls · chatgpt.responses/gpt-6-luna
+```
+
+**観察ポイント**
+
+- `agent.act` は、画面を読み、「入力欄に入れる」「ボタンを押す」という操作を自分で選び、ゴールに達したと判断したら戻ります。今回は 4 回モデルを呼び、2 つの操作をしました。
+- 値は `{title}` のように**プレースホルダ**にして `params` で渡します。文章に埋め込まない理由は[第 07 章](/chapters/07-replay-cache/)で分かります（キャッシュの鍵になります）。
+- `result.summary` はモデルが何をしたかの要約、`modelCalls` と `actions` が費やした量です。
+- 出力の最後に、このテストが使ったトークン数が出ます。`act` 1 回で 18,000 トークン程度です。費用の感覚を持ってください。
+
+`trace.md` を開くと、モデルが選んだ操作が 1 行ずつ残っています。
+
+```text
+2. ✓ `agent.act` "add a todo named {title}" (7.3s, 4 model calls)
+   - type "Buy milk" into textbox "New todo" (62ms)
+   - tap button "Add" (88ms)
+   - screen: 21 changes since step 1 ...
+3. ✓ `expect.toBeVisible` `getByRole("checkbox", name: "Buy milk")` (11ms)
+4. ✓ `expect.toHaveText` `getByRole("status")` (3ms)
+```
+
+モデルが見ているのは[第 02 章](/chapters/02-locators/)の「ロールと名前のツリー」です。HTML も cookie も見ていません。だからモデルも `textbox "New todo"`、`button "Add"` という言葉で操作しています。
+
+**なぜ `act` の後に確認を書くのか**。`act` が「できた」と言っても、それはモデルの判断です。`expect(locator)` や `locator.waitFor()` は画面の事実です。`act` の後に続く確認（テスト末尾の `expect(locator)`・`expect(browser)`・`agent.assert`、途中の `locator.waitFor()` や `browser.waitForURL()`）が通ると、attempt の終わりに `act` の操作が**記録**されます（[第 07 章](/chapters/07-replay-cache/)）。後に確認が 1 つも無い `act` は新しい記録が保存されないため、記録が無い状態では毎回モデルを呼びます（既存の記録がある場合でも、`read-write` モードでは未確認のまま試行が終わると削除されます）。
+
+### 3. 準備と本操作の `act` を分け、途中は `.waitFor()` で待つ
+
+第 2 節で作った `describe('agent steps', { tags: ['agent'] }, ...)` の中に次のテストを追加します。
+
+```ts
+  test('marks the second todo as done', async ({ app, agent, screen }) => {
+    const firstTitle = 'Buy milk';
+    const targetTitle = 'Walk the dog';
+    const targetTodo = screen.getByRole('checkbox', targetTitle);
+
+    await app.open('/todos');
+    await agent.act('add a todo named {title}', { params: { title: firstTitle } });
+    await agent.act('add a todo named {title}', { params: { title: targetTitle } });
+    // 準備の完了は expect ではなく waitFor() で待つ（リプレイキャッシュも確定する）
+    await targetTodo.waitFor();
+
+    // 表示上の 2 番目を操作する（新しい項目が末尾に追加されるリスト）
+    await agent.act('mark {title} as done', { params: { title: targetTitle } });
+
+    await expect(targetTodo).toBeChecked();
+    await expect(screen.getByRole('checkbox', firstTitle)).not.toBeChecked();
+    await expect(screen.getByRole('status')).toHaveText('1 remaining');
+  });
+```
+
+1 つのテストには 1 つの振る舞い（ここでは「2 番目の todo を完了にする」）だけを持たせ、準備の `act` と本操作の `act` を分けます。
+
+- テストの途中で画面が整うのを待つときは、`expect` を挟まずに `locator.waitFor()` を使います。`expect` はテスト末尾の結果確認にまとめます。
+- `locator.waitFor()` が通った時点で先行する準備の `act` もリプレイキャッシュの記録対象として確定します（[第 07 章](/chapters/07-replay-cache/)）。そのため、後半を直している間も準備の `act` はモデルを呼ばずにリプレイされます。
+- 長い画面遷移で次の操作の前に特定の部品が出るのを待ちたい場合や、`maxSteps` / `maxModelCalls` の上限に収めたい場合も、同じように `act` を分けて途中に `.waitFor()` を挟みます。
+- リストの 1 件を操作するテストでは、第 02 章の原則どおり 2 件用意して表示上の 2 番目を操作し、1 番目が変化していないことも確認します。
+
+逆に、「入力欄までスクロールする」「バナーを閉じる」のような**途中の手順**はゴールではありません。モデルが自分で見つけます。書くのは結果だけです。
+
+### 4. `assert`、`waitFor`、`extract`: 画面について質問する
+
+同じく `describe('agent steps', { tags: ['agent'] }, ...)` の中に、確認・待機・抽出の 3 つのテストを追加します。
+
+```ts
+  test('assert: one question about the screen', async ({ app, agent, screen }) => {
+    await app.open('/todos');
+    await screen.getByLabel('New todo').fill('Write the report');
+    await screen.getByRole('button', 'Add').tap();
+    await screen.getByRole('checkbox', 'Write the report').waitFor();
+
+    await agent.assert('there is exactly one todo and it is not done yet');
+  });
+
+  test('waitFor: a condition that takes time', async ({ app, agent }) => {
+    await app.open('/slow');
+
+    await agent.waitFor('a heading that says "Loaded" is on the screen', { interval: 500 });
+  });
+
+  test('extract: structured data from the screen', async ({ app, agent, screen }) => {
+    const newTodo = screen.getByLabel('New todo');
+    const addButton = screen.getByRole('button', 'Add');
+
+    await app.open('/todos');
+    for (const title of ['Buy milk', 'Walk the dog']) {
+      await newTodo.fill(title);
+      await addButton.tap();
+    }
+    await screen.getByRole('checkbox', 'Walk the dog').waitFor();
+
+    const data = await agent.extract('every todo title, and how many remain', {
+      schema: z.object({ titles: z.array(z.string()), remaining: z.number().int() }),
+    });
+
+    expect(data.titles).toEqual(['Buy milk', 'Walk the dog']);
+    expect(data.remaining).toBe(2);
+  });
+```
+
+| 呼び出し | 何をするか | モデル呼び出し | 待つか |
+| --- | --- | --- | --- |
+| `act('ゴール')` | 操作してゴールに到達する | 既定の上限は 25 回 | 操作が終わるまで |
+| `assert('主張')` | 今の画面で主張が正しいか判定する | 既定は 1 回（+ 修正 1 回） | 待たない |
+| `waitFor('条件')` | 条件が成り立つまで画面を見直す | 初回と、画面や URL が変わった後の再判定時 | 既定 30 秒まで |
+| `extract('何を', { schema })` | 画面から構造化データを読む | 1 回（+ 修正 1 回） | 待たない |
+
+**観察ポイント**
+
+- `assert` と `extract` は**待ちません**。「まだ出ていない」なら失敗です。画面が整ってから呼んでください（上の例では `locator.waitFor()` で整えてから呼んでいます）。
+- `assert` の主張が画面から判断できない（必要な情報が無い）ときは `ASSERTION_INCONCLUSIVE` で失敗します。「画面にあるもの」について聞いてください。
+- `assert` に `{ explore: true }` を明示すると、スクロールして複数ビューポートから情報を集めて判定できます（既定上限はスクロール 10 回・モデル呼び出し 6 回。`mutates: false` のプロジェクトツールも呼び出せますがアクション予算は消費せず、モデル呼び出し上限の側で制限されます）。ただし要素をクリックして状態を変える操作や、時間経過を待つ用途ではありません。要素や期待値を明確に指定できる場合は引き続き `expect` を使います。
+- `agent.waitFor` は自然言語で表した条件を待ちます。最初に一度判定し、その後は画面や URL に変化があると再判定します。例の「Loaded」のように見出しを指定できる場合は、ロケータの `expect(...).toBeVisible()` でも待てます。
+- `extract` は Zod などの Standard Schema v1 で形を指定します。モデルが返した値はスキーマで検証され、型付きで返ります。画面に無いデータは `""` や `0` でごまかさず、`ASSERTION_INCONCLUSIVE` になります。
+
+`assert` / `waitFor` / `extract` は第 07 章のキャッシュに**乗りません**。毎回モデルを呼びます。厳密に判定できることは `expect` で書き、モデルの判断が要るところだけに使ってください。「値が 1 remaining か」は `expect`、「todo が 1 つだけで未完了に見えるか」のような画面全体の読み取りは `assert`、という分け方です。
+
+### 5. 語彙を教える: `agentContext`
+
+モデルが迷いそうな言葉は、先に説明しておきます。`tests/06-agent-steps/agent.e2e.ts` の親 `describe('agent steps', ...)` 内にネストして足します（`tags: ['agent']` は親から引き継がれます）。
+
+```ts
+  describe('vocabulary for the agent', {
+    agentContext: 'On the Ambiguous page, "the draft" is the item under the Drafts heading and "the post" is the item under Published.',
+  }, () => {
+    test('agentContext explains what the screen calls things', async ({ app, agent, screen }) => {
+      await app.open('/ambiguous');
+      await agent.act('delete the post, not the draft');
+
+      await expect(screen.getByRole('status')).toHaveText('Deleted the published post');
+    });
+  });
+```
+
+| 置き場所 | 内容 | 誰が読むか |
+| --- | --- | --- |
+| `agents.<name>.system`（config） | どう振る舞うか。慎重さ、やってはいけないこと、ダイアログの扱い | `act` のループと `{ explore: true }` の `assert`（通常の `assert`・`waitFor`・`extract` では不使用） |
+| `agents.<name>.context`（config） | このアプリでは何を何と呼ぶか。画面名、メニューの場所、用語 | すべてのモデル呼び出し（`assert` などの判定も） |
+| `agentContext`（テストや `describe`） | そのテストだけが知っている事実。seed データの名前など | そのテストのすべてのモデル呼び出し |
+
+目安は「どのテスターにも当てはまるアプリの事実は `context`、どのアプリでも当てはまるエージェントの行動方針は `system`」です。`agentContext` に判定ルールを書かないでください。判定側も読むので、「〜なら合格にしてよい」のような文は判定を甘くします。
+
+`context` は既定で 16 KiB（16,384 バイト）までです。用語が多くてこれを超えると、設定の読み込みが `INVALID_CONFIG` で失敗します。そのときは同じエントリの `maxContextBytes` で上限を上げます（1,024〜65,536。例: `maxContextBytes: 32_768`）。`context` はモデルへの入力の上限（`maxInputTokens`、既定 64,000 トークン）に 1 バイト 1 トークンとして数えられ、そのぶん画面に回せる量が減ります。上限を上げるときは `maxInputTokens` も合わせて上げてください（[config リファレンス](https://e2e.com/docs/reference/config#maxcontextbytes)）。
+
+ゴールの書き方の原則をまとめます。
+
+- **画面に出ている言葉を使う**。"Add" ボタンがあるなら "add"、"Upgrade to Pro" なら "upgrade to Pro" と書きます。
+- **1 テスト = 1 つの振る舞い**。検証したい振る舞いが 2 つあるならテストを分け、準備の `act` と本操作の `act` の間は `locator.waitFor()` で整えます。
+- **値は `params`**。文章には埋め込まずに渡します。
+- **手順を書かない**。「スクロールして」「少し待って」は要りません。
+- **末尾に `expect(locator)` / `expect(browser)`（必要なら `agent.assert`）**。要素や URL・タイトルが明確なら決定論的な `expect(locator)` や `expect(browser)` で画面の事実を固定し、画面全体の読み取りなどモデルの解釈が要るときだけ `agent.assert` を使います。これらは後続確認として通り、リプレイキャッシュの記録を確定させます（素の値に対する `expect(value).toBe(...)` はキャッシュ確定の対象外です。[第 07 章](/chapters/07-replay-cache/)）。
+
+### 完成形
+
+```bash
+npx e2e run tests/06-agent-steps
+```
+
+```text
+ ✓ |web| tests/06-agent-steps/agent.e2e.ts (6 tests) 42.10s ai 78.4k tokens · 45% cached
+      Tests  6 passed (6)
+         AI  78.4k tokens · 45% cached · 21 model calls · chatgpt.responses/gpt-6-luna
+      Cache  5 missed
+```
+
+初回は 5 つの `act` を含めて 21 回前後のモデル呼び出しになります（時間やトークン数はモデルと実行回によって変わります）。`Cache 5 missed` は「5 つの `act` に使える記録が無く、モデルが最初から実行した」という意味で、「今回記録した」という意味ではありません。記録が保存されるかどうかは、`act` の後に続く確認（`expect(locator)` や `expect(browser)`、`locator.waitFor()` など）が通ったかなどで決まります。保存されなかった `act` があれば、同じ行に `not saved` の件数が出ます。もう一度実行してみてください。[第 07 章](/chapters/07-replay-cache/)の話が先に見えます。
+
+## 参考ドキュメント
+
+- [Agent steps ガイド](https://e2e.com/docs/agent-steps): モデルが何を見て、何ができて、どう終わるか。
+- [agent リファレンス](https://e2e.com/docs/reference/agent): 「agent.act」「agent.assert」「agent.waitFor」「agent.extract」「Budgets」。
+- [Agents and personas](https://e2e.com/docs/agents): 名前付き agent と `--agent` の使い分け。
+- [Subscriptions](https://e2e.com/docs/subscriptions) と [Models](https://e2e.com/docs/models): 各種サブスクリプション（`openai`、`github-copilot`、`opencode-console`、`spacexsi`）や API プロバイダの設定。
+- [Custom executors](https://e2e.com/docs/executors): `executor` を置いたエントリで使える設定と、`waitFor`・`extract`・`e2e explore` の扱い。
+- オフライン参照・CLI 補足: `node_modules/e2e/docs/reference/agent.mdx` や `npx e2e guide agent` も参照できます。
+
+## 自分でやってみる
+
+`tests/06-agent-steps/billing-agent.e2e.ts` を作り、次を満たすテストを書いてください。
+
+1. `describe(..., { tags: ['agent'] }, ...)` でまとめ、テストの冒頭で `/login` を開いて `alice` / `password123` でサインインします。途中の準備待ちは `expect` ではなく `.waitFor()` を使い、ヘッダーに "Signed in as alice" が出るのを `.waitFor()` で待ってから `/settings/billing` を開き、`status` に "Current plan: Free" が出るのを `filter({ hasText: /^Current plan: Free$/ }).waitFor()` で待ちます。
+2. `agent.act` で Pro プランにアップグレードします（確認ダイアログが出ます。結果は「Pro になる」の 1 つなので 1 ゴールです）。
+3. `expect` で `status` に "Pro" が含まれることを固定します。
+4. `agent.assert` で「現在のプランとして Pro が表示されている」ことを判定します。
+5. アップグレードのボタンが消えたことを `expect(...).toBeHidden()` で確認します。
+
+手順 1 で保存セッション（[第 09 章](/chapters/09-authentication/)の `session: 'alice'`）を使わないのは、このテストがプランを変えるからです。練習用アプリはプランをサーバー側に保存しているので、同じ保存セッションを使うテスト同士ではプランも共有される仕組みです。`session: 'alice'` で書くと、同じく `alice` でプランを上げる第 09 章の `billing.e2e.ts` と一緒に走ったとき、順序しだいでどちらかが失敗します。詳しくは第 09 章の「3. セッションを使う」で説明します。サインインの後は "Signed in as alice" を `.waitFor()` で待ってから次のページを開いてください。待たずに `app.open` すると、サインインの処理と競合して失敗することがあります。
+
+手順 5 を `agent.assert('there is no longer a button to upgrade')` と書くとどうなるかも試してみてください。無いことも `agent.assert` で聞けますし、通ることもあります（手元の実行では通りました）。ただ、画面に見えている範囲だけでは判断の材料が足りず、`ASSERTION_INCONCLUSIVE` になる場合があります。そのため結果が実行ごとに揺れやすく（flaky）、無いことを確かめるなら `expect(...).toBeHidden()` のほうが確実です。手順 3 と 4 では両方の判定を試しています。期待する表示や件数を指定できるときは `expect`、画面の内容を言葉で解釈する必要があるときは `agent.assert` が向いています。
+
+詰まったらページ下部の「解答例を見る」を開いて確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `MODEL_PROVIDER_FAILED` | サブスクリプション未ログイン、または API キー未設定 | `npx e2e login openai`（利用プロバイダに合わせて `github-copilot` / `opencode-console` / `spacexsi`）または環境変数を確認 |
+| `MODEL_UNAVAILABLE` | ビルトイン agent に `ai` パッケージまたは `model` が無い、GitHub Copilot がそのモデルをアカウントに提供していない、またはカスタム executor に `waitFor` / `extract` の判定手段や `e2e explore` の探索・計画用モデルが無い | `ai` パッケージの導入と `model` の設定を確認する。GitHub Copilot はプランが提供するモデルに替える。カスタム executor には `judge` か `model` を足す（`claudeCode()` / `codex()` は `executor` だけで動く。詳細は[エラーコード逆引き](/errors/)） |
+| `ACTION_FAILED` で `act` | モデルがゴールに達せなかった | ゴールの言葉を画面の言葉に直す。`--debug` で何を見て何を試したか確認（[第 08 章](/chapters/08-debugging/)） |
+| `ASSERTION_INCONCLUSIVE` | 画面に判断材料が無い | 先に `locator.waitFor()` で画面を整える。画像が要るなら `vision: true`（`claudeCode()` / `codex()` の `agent.assert` では使えない） |
+| `STEP_BUDGET_EXHAUSTED` / `STEP_TIMEOUT` | ゴールが大きすぎる | ゴールを分ける |
+| `act` が毎回遅い | 後に確認（`expect` など）が無くて記録されない | `act` の後に `expect` で結果を確かめる（[第 07 章](/chapters/07-replay-cache/)） |
+
+## まとめ
+
+- `act` にはゴールを渡します。画面の言葉で書き、1 テスト 1 振る舞いに絞り、値は `params` で渡します。途中の準備待ちは `locator.waitFor()`、結果の確認は明確な事実なら `expect`、自然言語での判断が要るなら `agent.assert` をテスト末尾に置くのが基本です。
+- `assert` / `waitFor` / `extract` は画面への質問です。待つのは `waitFor` だけで、どれもキャッシュには乗りません。
+- 語彙は `context` / `agentContext` で、振る舞いは `system` で伝えます。
+- 費用はトークン数で見えます。`act` 1 回で 2 万トークン前後が目安です。
+
+次の[第 07 章: リプレイキャッシュ](/chapters/07-replay-cache/)では、同じテストをもう一度走らせると何が起きるか（記録とリプレイ）と、費用の抑え方を扱います。

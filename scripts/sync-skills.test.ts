@@ -16,11 +16,17 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { validateAndApplySkillSyncPlan } from './apply-skill-sync.mjs';
+import {
+  BUNDLE_VERSION,
+  validateSkillSyncBundleContent,
+} from './lib/skill-sync-guard.mjs';
 import { SKILL_SYNC_MANIFEST } from './lib/skill-sync-manifest.mjs';
 import { parseSyncSkillsArgs, syncSkills } from './sync-skills.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SYNC_CLI = resolve(HERE, 'sync-skills.mjs');
+const APPLY_CLI = resolve(HERE, 'apply-skill-sync.mjs');
 
 const tempDirs: string[] = [];
 
@@ -276,6 +282,48 @@ describe('syncSkills and scripts/sync-skills.mjs CLI', () => {
     expect(() => syncSkills({ rootDir: root, checkOnly: true })).not.toThrow();
   });
 
+  it.each([
+    '.git/config',
+    '.gitattributes',
+    '.gitignore',
+    '.gitmodules',
+    'references/.GIT/config',
+  ])('rejects bundled Git metadata %s before writing it', (path) => {
+    const root = createTempRepo();
+    const sourcePath = join(root, 'node_modules/e2e/skills/e2e', path);
+    mkdirSync(dirname(sourcePath), { recursive: true });
+    writeFileSync(sourcePath, '* -diff\n');
+    expect(() => syncSkills({ rootDir: root })).toThrow('許可されていないパス');
+    expect(existsSync(join(root, '.agents/skills/e2e', path))).toBe(false);
+  });
+
+  it('rejects ignored bundled files in a Git working tree', () => {
+    const root = createTempRepo();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    writeFileSync(join(root, '.gitignore'), 'build/\n');
+    const sourcePath = join(
+      root,
+      'node_modules/e2e/skills/e2e/references/build/guide.md',
+    );
+    mkdirSync(dirname(sourcePath), { recursive: true });
+    writeFileSync(sourcePath, '# ignored\n');
+    expect(() => syncSkills({ rootDir: root })).toThrow('Git の除外対象');
+    expect(
+      existsSync(join(root, '.agents/skills/e2e/references/build/guide.md')),
+    ).toBe(false);
+  });
+
+  it('rejects executable mode drift in --check', () => {
+    const root = createTempRepo();
+    syncSkills({ rootDir: root });
+    chmodSync(join(root, '.agents/skills/e2e/SKILL.md'), 0o755);
+    expect(() => syncSkills({ rootDir: root, checkOnly: true })).toThrow(
+      '実行ビット',
+    );
+    syncSkills({ rootDir: root });
+    expect(() => syncSkills({ rootDir: root, checkOnly: true })).not.toThrow();
+  });
+
   it('detects content drift, missing files, extra files, empty stale directories, and broken .claude/skills symlinks in --check mode', () => {
     const root = createTempRepo();
     syncSkills({ rootDir: root });
@@ -449,5 +497,571 @@ describe('syncSkills and scripts/sync-skills.mjs CLI', () => {
     expect(
       readFileSync(join(rootDirAtLink, '.claude/skills/e2e/keep.txt'), 'utf8'),
     ).toBe('keep\n');
+  });
+});
+
+function createApplyCliFixture(setupFiles: (prDir: string) => void) {
+  const workDir = mkdtempSync(join(tmpdir(), 'apply-skill-sync-test-'));
+  tempDirs.push(workDir);
+  const prDir = join(workDir, 'pr');
+  const fakeBinDir = join(workDir, 'bin');
+  mkdirSync(prDir, { recursive: true });
+  mkdirSync(fakeBinDir, { recursive: true });
+
+  mkdirSync(join(prDir, '.agents/skills/e2e'), { recursive: true });
+  writeFileSync(
+    join(prDir, '.agents/skills/e2e/SKILL.md'),
+    '# initial e2e\n',
+    'utf8',
+  );
+  setupFiles(prDir);
+
+  const headSha = 'a'.repeat(40);
+  const repo = 'owner/repo';
+  const headRef = 'dependabot/npm_and_yarn/e2e-0.27.0';
+  const livePrJson = JSON.stringify({
+    number: 99,
+    state: 'open',
+    user: { login: 'dependabot[bot]' },
+    head: {
+      ref: headRef,
+      sha: headSha,
+      repo: { full_name: repo },
+    },
+  });
+  const fakeGhPath = join(fakeBinDir, 'gh');
+  writeFileSync(
+    fakeGhPath,
+    `#!/bin/sh\nprintf '%s\\n' '${livePrJson}'\n`,
+    'utf8',
+  );
+  chmodSync(fakeGhPath, 0o755);
+
+  const fakeGitPath = join(fakeBinDir, 'git');
+  writeFileSync(
+    fakeGitPath,
+    `#!/bin/sh\nif [ "$1" = "rev-parse" ] && [ "$2" = "HEAD" ]; then\n  printf '%s\\n' '${headSha}'\n  exit 0\nfi\nexit 0\n`,
+    'utf8',
+  );
+  chmodSync(fakeGitPath, 0o755);
+
+  return { workDir, prDir, fakeBinDir, headSha, repo, headRef };
+}
+
+function runApplyCliDryRun({
+  workDir,
+  prDir,
+  fakeBinDir,
+  repo,
+  bundle,
+}: {
+  workDir: string;
+  prDir: string;
+  fakeBinDir: string;
+  repo: string;
+  bundle: Record<string, unknown>;
+}) {
+  const bundlePath = join(workDir, 'bundle.json');
+  writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), 'utf8');
+  return spawnSync(process.execPath, [APPLY_CLI, '--dry-run'], {
+    cwd: workDir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${fakeBinDir}:${process.env.PATH ?? ''}`,
+      BUNDLE_PATH: bundlePath,
+      PR_DIR: prDir,
+      GITHUB_REPOSITORY: repo,
+      EXPECTED_TARGET_PACKAGES: 'e2e',
+    },
+  });
+}
+
+function buildValidatedPlan({
+  files,
+  deletedPaths,
+}: {
+  files: Array<{ kind: 'file'; path: string; content: string }>;
+  deletedPaths: string[];
+}) {
+  const validation = validateSkillSyncBundleContent({
+    version: BUNDLE_VERSION,
+    targetPackages: ['e2e'],
+    files: files.map((file) => ({
+      kind: 'file',
+      path: file.path,
+      mode: '100644',
+      contentBase64: Buffer.from(file.content, 'utf8').toString('base64'),
+    })),
+    deletedPaths,
+  });
+  expect(validation.ok).toBe(true);
+  if (!validation.ok) {
+    throw new Error(`unexpected validation failure: ${validation.message}`);
+  }
+  return {
+    normalizedFiles: validation.normalizedFiles,
+    normalizedDeletes: validation.normalizedDeletes,
+  };
+}
+
+describe('validateAndApplySkillSyncPlan and apply-skill-sync.mjs CLI', () => {
+  it('replaces a regular file with a directory tree (forward replacement) in both dryRun and real apply', () => {
+    const fixture = createApplyCliFixture((prDir) => {
+      writeFileSync(
+        join(prDir, '.agents/skills/e2e/reference'),
+        'legacy reference file\n',
+        'utf8',
+      );
+    });
+    const plan = buildValidatedPlan({
+      files: [
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference/commands.md',
+          content: '# commands\n',
+        },
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference/nested/guide.md',
+          content: '# nested guide\n',
+        },
+      ],
+      deletedPaths: ['.agents/skills/e2e/reference'],
+    });
+
+    // CLI --dry-run succeeds without mutating the working tree
+    const cliDryRun = runApplyCliDryRun({
+      ...fixture,
+      bundle: {
+        version: BUNDLE_VERSION,
+        prNumber: 99,
+        headRef: fixture.headRef,
+        expectedHeadSha: fixture.headSha,
+        targetPackages: ['e2e'],
+        files: plan.normalizedFiles,
+        deletedPaths: plan.normalizedDeletes,
+      },
+    });
+    expect(cliDryRun.status).toBe(0);
+    expect(cliDryRun.stdout).toContain('[dry-run] 検証成功:');
+    expect(
+      readFileSync(join(fixture.prDir, '.agents/skills/e2e/reference'), 'utf8'),
+    ).toBe('legacy reference file\n');
+
+    // Helper dryRun succeeds without mutating the working tree
+    expect(() =>
+      validateAndApplySkillSyncPlan({
+        rootDir: fixture.prDir,
+        ...plan,
+        dryRun: true,
+      }),
+    ).not.toThrow();
+    expect(
+      lstatSync(join(fixture.prDir, '.agents/skills/e2e/reference')).isFile(),
+    ).toBe(true);
+
+    // Real apply replaces the regular file with the directory and writes both files with mode 0644
+    validateAndApplySkillSyncPlan({
+      rootDir: fixture.prDir,
+      ...plan,
+      dryRun: false,
+    });
+
+    const dirStat = lstatSync(
+      join(fixture.prDir, '.agents/skills/e2e/reference'),
+    );
+    expect(dirStat.isDirectory()).toBe(true);
+    expect(dirStat.isSymbolicLink()).toBe(false);
+    expect(
+      readFileSync(
+        join(fixture.prDir, '.agents/skills/e2e/reference/commands.md'),
+        'utf8',
+      ),
+    ).toBe('# commands\n');
+    expect(
+      readFileSync(
+        join(fixture.prDir, '.agents/skills/e2e/reference/nested/guide.md'),
+        'utf8',
+      ),
+    ).toBe('# nested guide\n');
+    expect(
+      lstatSync(join(fixture.prDir, '.agents/skills/e2e/reference/commands.md'))
+        .mode & 0o777,
+    ).toBe(0o644);
+    expect(
+      lstatSync(
+        join(fixture.prDir, '.agents/skills/e2e/reference/nested/guide.md'),
+      ).mode & 0o777,
+    ).toBe(0o644);
+  });
+
+  it('replaces a fully deleted directory tree with a regular file (reverse replacement) in both dryRun and real apply', () => {
+    const fixture = createApplyCliFixture((prDir) => {
+      mkdirSync(join(prDir, '.agents/skills/e2e/reference/nested'), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(prDir, '.agents/skills/e2e/reference/commands.md'),
+        '# old commands\n',
+        'utf8',
+      );
+      writeFileSync(
+        join(prDir, '.agents/skills/e2e/reference/nested/old.md'),
+        '# old nested\n',
+        'utf8',
+      );
+    });
+    const plan = buildValidatedPlan({
+      files: [
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference',
+          content: '# flat reference\n',
+        },
+      ],
+      deletedPaths: [
+        '.agents/skills/e2e/reference/commands.md',
+        '.agents/skills/e2e/reference/nested/old.md',
+      ],
+    });
+
+    // CLI --dry-run succeeds without mutating the working tree
+    const cliDryRun = runApplyCliDryRun({
+      ...fixture,
+      bundle: {
+        version: BUNDLE_VERSION,
+        prNumber: 99,
+        headRef: fixture.headRef,
+        expectedHeadSha: fixture.headSha,
+        targetPackages: ['e2e'],
+        files: plan.normalizedFiles,
+        deletedPaths: plan.normalizedDeletes,
+      },
+    });
+    expect(cliDryRun.status).toBe(0);
+    expect(cliDryRun.stdout).toContain('[dry-run] 検証成功:');
+    expect(
+      lstatSync(
+        join(fixture.prDir, '.agents/skills/e2e/reference'),
+      ).isDirectory(),
+    ).toBe(true);
+
+    // Helper dryRun succeeds without mutating the working tree
+    expect(() =>
+      validateAndApplySkillSyncPlan({
+        rootDir: fixture.prDir,
+        ...plan,
+        dryRun: true,
+      }),
+    ).not.toThrow();
+    expect(
+      existsSync(
+        join(fixture.prDir, '.agents/skills/e2e/reference/commands.md'),
+      ),
+    ).toBe(true);
+
+    // Real apply deletes all files, prunes empty dirs, and writes the regular file with mode 0644
+    validateAndApplySkillSyncPlan({
+      rootDir: fixture.prDir,
+      ...plan,
+      dryRun: false,
+    });
+
+    const fileStat = lstatSync(
+      join(fixture.prDir, '.agents/skills/e2e/reference'),
+    );
+    expect(fileStat.isFile()).toBe(true);
+    expect(fileStat.isSymbolicLink()).toBe(false);
+    expect(fileStat.mode & 0o777).toBe(0o644);
+    expect(
+      readFileSync(join(fixture.prDir, '.agents/skills/e2e/reference'), 'utf8'),
+    ).toBe('# flat reference\n');
+  });
+
+  it('rejects a symlink ancestor even when listed in deletedPaths, in both dryRun and real apply without side effects', () => {
+    const externalDir = mkdtempSync(join(tmpdir(), 'apply-sync-ext-'));
+    tempDirs.push(externalDir);
+    const fixture = createApplyCliFixture((prDir) => {
+      symlinkSync(externalDir, join(prDir, '.agents/skills/e2e/reference'));
+    });
+    const plan = buildValidatedPlan({
+      files: [
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference/commands.md',
+          content: '# escaped\n',
+        },
+      ],
+      deletedPaths: ['.agents/skills/e2e/reference'],
+    });
+    const expectedError =
+      '中間ディレクトリがシンボリックリンクのため反映を中止しました: .agents/skills/e2e/reference';
+
+    const cliDryRun = runApplyCliDryRun({
+      ...fixture,
+      bundle: {
+        version: BUNDLE_VERSION,
+        prNumber: 99,
+        headRef: fixture.headRef,
+        expectedHeadSha: fixture.headSha,
+        targetPackages: ['e2e'],
+        files: plan.normalizedFiles,
+        deletedPaths: plan.normalizedDeletes,
+      },
+    });
+    expect(cliDryRun.status).toBe(1);
+    expect(cliDryRun.stderr).toContain(expectedError);
+
+    for (const dryRun of [true, false]) {
+      expect(() =>
+        validateAndApplySkillSyncPlan({
+          rootDir: fixture.prDir,
+          ...plan,
+          dryRun,
+        }),
+      ).toThrow(expectedError);
+    }
+
+    expect(
+      lstatSync(
+        join(fixture.prDir, '.agents/skills/e2e/reference'),
+      ).isSymbolicLink(),
+    ).toBe(true);
+    expect(existsSync(join(externalDir, 'commands.md'))).toBe(false);
+  });
+
+  it('rejects writing beneath an existing regular file that is not listed in deletedPaths', () => {
+    const fixture = createApplyCliFixture((prDir) => {
+      writeFileSync(
+        join(prDir, '.agents/skills/e2e/reference'),
+        'untouched regular file\n',
+        'utf8',
+      );
+    });
+    const plan = buildValidatedPlan({
+      files: [
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference/commands.md',
+          content: '# commands\n',
+        },
+      ],
+      deletedPaths: [],
+    });
+    const expectedError =
+      '中間パスがディレクトリではありません: .agents/skills/e2e/reference';
+
+    for (const dryRun of [true, false]) {
+      expect(() =>
+        validateAndApplySkillSyncPlan({
+          rootDir: fixture.prDir,
+          ...plan,
+          dryRun,
+        }),
+      ).toThrow(expectedError);
+    }
+
+    expect(
+      readFileSync(join(fixture.prDir, '.agents/skills/e2e/reference'), 'utf8'),
+    ).toBe('untouched regular file\n');
+  });
+
+  it('rejects overwriting an existing directory when an extra file, symlink, or empty directory remains outside deletedPaths', () => {
+    // 1. Extra regular file not in deletedPaths (also verified via CLI --dry-run)
+    const extraFileFixture = createApplyCliFixture((prDir) => {
+      mkdirSync(join(prDir, '.agents/skills/e2e/reference'), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(prDir, '.agents/skills/e2e/reference/commands.md'),
+        '# old commands\n',
+        'utf8',
+      );
+      writeFileSync(
+        join(prDir, '.agents/skills/e2e/reference/extra.md'),
+        'must remain\n',
+        'utf8',
+      );
+    });
+    const extraFilePlan = buildValidatedPlan({
+      files: [
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference',
+          content: '# new flat reference\n',
+        },
+      ],
+      deletedPaths: ['.agents/skills/e2e/reference/commands.md'],
+    });
+    const dirOverwriteError =
+      '既存ディレクトリに削除対象外のファイルが残っているため上書きできません: .agents/skills/e2e/reference';
+
+    const cliDryRun = runApplyCliDryRun({
+      ...extraFileFixture,
+      bundle: {
+        version: BUNDLE_VERSION,
+        prNumber: 99,
+        headRef: extraFileFixture.headRef,
+        expectedHeadSha: extraFileFixture.headSha,
+        targetPackages: ['e2e'],
+        files: extraFilePlan.normalizedFiles,
+        deletedPaths: extraFilePlan.normalizedDeletes,
+      },
+    });
+    expect(cliDryRun.status).toBe(1);
+    expect(cliDryRun.stderr).toContain(dirOverwriteError);
+
+    for (const dryRun of [true, false]) {
+      expect(() =>
+        validateAndApplySkillSyncPlan({
+          rootDir: extraFileFixture.prDir,
+          ...extraFilePlan,
+          dryRun,
+        }),
+      ).toThrow(dirOverwriteError);
+    }
+    // Pre-check must abort before unlinking any planned delete
+    expect(
+      readFileSync(
+        join(
+          extraFileFixture.prDir,
+          '.agents/skills/e2e/reference/commands.md',
+        ),
+        'utf8',
+      ),
+    ).toBe('# old commands\n');
+    expect(
+      readFileSync(
+        join(extraFileFixture.prDir, '.agents/skills/e2e/reference/extra.md'),
+        'utf8',
+      ),
+    ).toBe('must remain\n');
+
+    // 2. Symlink inside existing directory (rejected even if listed in deletedPaths)
+    const dirSymlinkFixture = createApplyCliFixture((prDir) => {
+      mkdirSync(join(prDir, '.agents/skills/e2e/reference'), {
+        recursive: true,
+      });
+      symlinkSync(
+        '../SKILL.md',
+        join(prDir, '.agents/skills/e2e/reference/link.md'),
+      );
+    });
+    const dirSymlinkPlan = buildValidatedPlan({
+      files: [
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference',
+          content: '# flat reference\n',
+        },
+      ],
+      deletedPaths: ['.agents/skills/e2e/reference/link.md'],
+    });
+    for (const dryRun of [true, false]) {
+      expect(() =>
+        validateAndApplySkillSyncPlan({
+          rootDir: dirSymlinkFixture.prDir,
+          ...dirSymlinkPlan,
+          dryRun,
+        }),
+      ).toThrow(dirOverwriteError);
+    }
+    expect(
+      lstatSync(
+        join(dirSymlinkFixture.prDir, '.agents/skills/e2e/reference/link.md'),
+      ).isSymbolicLink(),
+    ).toBe(true);
+
+    // 3. Nested empty subdirectory alongside a deleted file (cannot be pruned by delete phase)
+    const emptySubdirFixture = createApplyCliFixture((prDir) => {
+      mkdirSync(join(prDir, '.agents/skills/e2e/reference/empty-sub'), {
+        recursive: true,
+      });
+      writeFileSync(
+        join(prDir, '.agents/skills/e2e/reference/commands.md'),
+        '# old commands\n',
+        'utf8',
+      );
+    });
+    for (const dryRun of [true, false]) {
+      expect(() =>
+        validateAndApplySkillSyncPlan({
+          rootDir: emptySubdirFixture.prDir,
+          ...extraFilePlan,
+          dryRun,
+        }),
+      ).toThrow(dirOverwriteError);
+    }
+    expect(
+      existsSync(
+        join(
+          emptySubdirFixture.prDir,
+          '.agents/skills/e2e/reference/commands.md',
+        ),
+      ),
+    ).toBe(true);
+
+    // 4. Direct symlink at file write target (never overwritten with a regular file)
+    const targetSymlinkFixture = createApplyCliFixture((prDir) => {
+      symlinkSync('SKILL.md', join(prDir, '.agents/skills/e2e/reference'));
+    });
+    const targetSymlinkPlan = buildValidatedPlan({
+      files: [
+        {
+          kind: 'file',
+          path: '.agents/skills/e2e/reference',
+          content: '# overwrite attempt\n',
+        },
+      ],
+      deletedPaths: [],
+    });
+    const symlinkTargetError =
+      '既存エントリがシンボリックリンクのため上書きを中止しました: .agents/skills/e2e/reference';
+    for (const dryRun of [true, false]) {
+      expect(() =>
+        validateAndApplySkillSyncPlan({
+          rootDir: targetSymlinkFixture.prDir,
+          ...targetSymlinkPlan,
+          dryRun,
+        }),
+      ).toThrow(symlinkTargetError);
+    }
+    expect(
+      lstatSync(
+        join(targetSymlinkFixture.prDir, '.agents/skills/e2e/reference'),
+      ).isSymbolicLink(),
+    ).toBe(true);
+    expect(
+      readFileSync(
+        join(targetSymlinkFixture.prDir, '.agents/skills/e2e/SKILL.md'),
+        'utf8',
+      ),
+    ).toBe('# initial e2e\n');
+
+    // 5. Delete-only plan targeting a symlink must also be rejected without unlinking
+    const deleteSymlinkFixture = createApplyCliFixture((prDir) => {
+      symlinkSync('SKILL.md', join(prDir, '.agents/skills/e2e/reference'));
+    });
+    const deleteSymlinkPlan = buildValidatedPlan({
+      files: [],
+      deletedPaths: ['.agents/skills/e2e/reference'],
+    });
+    const deleteSymlinkError =
+      'シンボリックリンクは削除対象にできません: .agents/skills/e2e/reference';
+    for (const dryRun of [true, false]) {
+      expect(() =>
+        validateAndApplySkillSyncPlan({
+          rootDir: deleteSymlinkFixture.prDir,
+          ...deleteSymlinkPlan,
+          dryRun,
+        }),
+      ).toThrow(deleteSymlinkError);
+    }
+    expect(
+      lstatSync(
+        join(deleteSymlinkFixture.prDir, '.agents/skills/e2e/reference'),
+      ).isSymbolicLink(),
+    ).toBe(true);
   });
 });

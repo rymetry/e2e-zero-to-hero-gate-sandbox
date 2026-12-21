@@ -1,0 +1,746 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import {
+  formatChapterDisplayTitle,
+  formatChapterListLabel,
+  formatModelRequirement,
+  getChapterUrl,
+  PART_2_PREVIEW,
+} from '../lib/chapter-utils';
+import { getAllChapters, toChapterMeta } from '../lib/chapters';
+
+const entries = await getAllChapters();
+const chapters = entries.map(toChapterMeta);
+const totalMinutes = chapters.reduce((acc, ch) => acc + ch.estimatedMinutes, 0);
+
+const clientChaptersJson = JSON.stringify(
+  chapters.map((ch) => ({
+    slug: ch.slug,
+    order: ch.order,
+    chapterNumber: ch.chapterNumber,
+    part: ch.part,
+    modelRequirement: ch.modelRequirement,
+    estimatedMinutes: ch.estimatedMinutes,
+  })),
+);
+---
+
+<BaseLayout
+  title="カリキュラム"
+  description="e2e Zero to Hero の学習ロードマップ、章ごとの進捗管理、AI モデル要否フィルタ。"
+  isHome={false}
+>
+  <div class="workspace-page lab-container">
+    <header class="workspace-header">
+      <h1 class="workspace-h1">カリキュラム</h1>
+      <p class="workspace-desc">
+        <a
+          href="https://e2e.com"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="lab-link"
+        >
+          e2e（e2e.com）
+        </a>
+        は、決定論的なコードテストと自然言語の AI Agent ステップを 1 つのテストスイートに統合できるオープンソースの E2E テストフレームワークです。
+      </p>
+      <p class="workspace-roadmap">
+        まずは環境セットアップでテスト実行環境を整え、第 00〜05 章（AI モデル不要）でロケータ・アサーション・ネットワーク制御の基礎を固めます。第 06 章以降は AI Agent・リプレイキャッシュ・デバッグ・API テスト・CI/MCP・外部サービス連携・マルチセッションへと段階的に進みます（TypeScript 経験者は第 00 章をスキップできます）。AI モデルを設定せずに進める場合は、<a href="#no-model-path" class="lab-link">モデル不要の学習経路</a>を参照してください。
+      </p>
+    </header>
+
+    <!-- Progress summary strip -->
+    <section
+      class="progress-summary"
+      aria-label="学習進捗サマリー"
+      data-curriculum-root
+      data-chapters={clientChaptersJson}
+    >
+      <div class="progress-top-row">
+        <div class="progress-stats tabular-nums">
+          <span class="progress-count" data-progress-count>0 / {chapters.length} 章完了（0%）</span>
+          <span class="meta-sep" aria-hidden="true">/</span>
+          <span class="progress-remaining" data-progress-remaining>
+            推定残り時間 約 {totalMinutes} 分
+          </span>
+        </div>
+
+        <div class="progress-actions">
+          <a href="/chapters/setup/" class="lab-link resume-link" data-resume-link hidden>
+            続きから再開 →
+          </a>
+          <button type="button" class="reset-trigger" data-reset-trigger hidden>
+            進捗をリセット
+          </button>
+          <span class="reset-confirm" data-reset-confirm hidden>
+            <span>記録を初期化しますか？</span>
+            <button type="button" class="reset-yes" data-reset-yes>実行</button>
+            <button type="button" class="reset-cancel" data-reset-cancel>キャンセル</button>
+          </span>
+        </div>
+      </div>
+
+      <div class="progress-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-progress-bar>
+        <div class="progress-bar-fill" data-progress-fill style="width: 0%"></div>
+      </div>
+    </section>
+
+    <!-- Segmented Filter (non-button selection control) -->
+    <div class="filter-bar">
+      <div class="segmented-control curriculum-filter" role="radiogroup" aria-label="章の絞り込み">
+        <button type="button" role="radio" aria-checked="true" data-filter="all">すべて</button>
+        <button type="button" role="radio" aria-checked="false" data-filter="no-model">モデル不要・任意</button>
+        <button type="button" role="radio" aria-checked="false" data-filter="uses-model">AI モデル使用</button>
+        <button type="button" role="radio" aria-checked="false" data-filter="incomplete">未完了</button>
+      </div>
+      <span class="filter-count tabular-nums" data-filter-count aria-live="polite">
+        {chapters.length} / {chapters.length} 章を表示中
+      </span>
+    </div>
+
+    <!-- Flat Curriculum List -->
+    <section aria-label="カリキュラム一覧">
+      <div class="chapter-list" data-chapter-list>
+        {chapters.map((ch) => (
+          <div class="chapter-row" data-chapter-row={ch.slug}>
+            <div class="chapter-row-check">
+              <input
+                type="checkbox"
+                id={`curr-check-${ch.slug}`}
+                class="chapter-checkbox"
+                data-curriculum-checkbox={ch.slug}
+                aria-label={`${formatChapterDisplayTitle(ch, ' ')} を完了にする`}
+              />
+            </div>
+
+            <div class="chapter-row-num tabular-nums">
+              {formatChapterListLabel(ch)}
+            </div>
+
+            <div class="chapter-row-main">
+              <a href={getChapterUrl(ch.slug)} class="chapter-row-link">
+                {ch.title}
+              </a>
+              <p class="chapter-row-summary">{ch.summary}</p>
+            </div>
+
+            <div class="chapter-row-meta tabular-nums">
+              <span>{formatModelRequirement(ch.modelRequirement)}</span>
+              <span class="meta-sep" aria-hidden="true">/</span>
+              <span>約 {ch.estimatedMinutes} 分</span>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <p class="empty-message" data-empty-message hidden>
+        条件に一致する章がありません。絞り込みを「すべて」に戻すとすべて表示されます。
+      </p>
+    </section>
+
+    <!-- No-model learning path guide -->
+    <section id="no-model-path" class="path-section" aria-labelledby="no-model-path-heading" data-no-model-path>
+      <h2 id="no-model-path-heading" class="lab-heading">モデル不要の学習経路</h2>
+      <p class="path-note">
+        AI モデルの API キーやサブスクリプションを用意せずに進める場合は、次の順番で実務の基礎から CI・外部サービス連携・マルチセッションまで学べます。「モデル不要・任意」の絞り込みはモデルなしで完走できる章（<code>モデル不要</code> と <code>モデル任意</code> の第 12・16 章）を表示します。一部だけモデルを使う第 08・11 章はこの絞り込みには出ないため、下のリンクから移動してください（上段の進捗率と「続きから再開」は全章基準です）。
+      </p>
+
+      <div class="path-list">
+        <div class="path-row">
+          <span class="path-stage">環境構築・基礎</span>
+          <div class="path-chapters">
+            <a href="/chapters/setup/" class="lab-link">環境セットアップ</a>、<a href="/chapters/00-typescript-basics/" class="lab-link">第 00 章</a>、<a href="/chapters/01-setup-and-first-run/" class="lab-link">第 01 章</a>、<a href="/chapters/02-locators/" class="lab-link">第 02 章</a>、<a href="/chapters/03-expect/" class="lab-link">第 03 章</a>、<a href="/chapters/04-test-structure/" class="lab-link">第 04 章</a>、<a href="/chapters/05-app-and-browser/" class="lab-link">第 05 章</a>
+          </div>
+          <span class="path-topics">TypeScript（経験者は第 00 章を省略可）、ロケータ、アサーション、テスト構造、ブラウザ制御</span>
+        </div>
+
+        <div class="path-row">
+          <span class="path-stage">デバッグ</span>
+          <div class="path-chapters">
+            <a href="/chapters/08-debugging/" class="lab-link">第 08 章</a>（5 番を除く）
+          </div>
+          <span class="path-topics">失敗原因の特定、トレース解析、ステップ実行、再実行</span>
+        </div>
+
+        <div class="path-row">
+          <span class="path-stage">認証・API</span>
+          <div class="path-chapters">
+            <a href="/chapters/09-authentication/" class="lab-link">第 09 章</a>、<a href="/chapters/10-api-testing/" class="lab-link">第 10 章</a>
+          </div>
+          <span class="path-topics">セッション再利用、秘密情報、API テスト、テストデータ管理</span>
+        </div>
+
+        <div class="path-row">
+          <span class="path-stage">テスト設計</span>
+          <div class="path-chapters">
+            <a href="/chapters/11-page-objects-and-visual/" class="lab-link">第 11 章</a>（モデル不要部分）
+          </div>
+          <span class="path-topics">ページオブジェクト、フィクスチャ、ビジュアル比較</span>
+        </div>
+
+        <div class="path-row">
+          <span class="path-stage">CI・運用</span>
+          <div class="path-chapters">
+            <a href="/chapters/12-ci-and-reporters/" class="lab-link">第 12 章</a>（モデル任意）
+          </div>
+          <span class="path-topics">タグ、レポーター、シャード並列、レポート統合</span>
+        </div>
+
+        <div class="path-row">
+          <span class="path-stage">外部サービス連携</span>
+          <div class="path-chapters">
+            <a href="/chapters/15-services/" class="lab-link">第 15 章</a>
+          </div>
+          <span class="path-topics">外部通信の代替（ローカルの Testing Sandbox と Node.js 24.8 以上が必要。未準備なら第 16 章へ進めます）</span>
+        </div>
+
+        <div class="path-row">
+          <span class="path-stage">発展</span>
+          <div class="path-chapters">
+            <a href="/chapters/16-core-and-multi-session/" class="lab-link">第 16 章</a>（モデル任意）
+          </div>
+          <span class="path-topics">core、マルチセッション、協調テスト（第 6 節の createAgent のみ任意）</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quiet Part 2 Preview (plain text, zero disabled buttons/badges) -->
+    <section class="part2-section" aria-labelledby="part2-heading">
+      <h2 id="part2-heading" class="lab-heading">Part 2 モバイルテスト（Expo）</h2>
+      <p class="part2-note">
+        モバイルアプリ向け E2E テスト編は現在準備中です。
+      </p>
+      <div class="part2-list">
+        {PART_2_PREVIEW.map((item) => (
+          <div class="part2-row">
+            <span class="part2-num tabular-nums">第 {item.chapterNumber} 章</span>
+            <span class="part2-title">{item.title}</span>
+            <span class="part2-status">準備中</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  </div>
+</BaseLayout>
+
+<style>
+  .workspace-page {
+    max-width: 64rem;
+    padding-top: 2rem;
+    padding-bottom: 3rem;
+  }
+
+  .workspace-header {
+    margin-bottom: 1.75rem;
+  }
+
+  .workspace-h1 {
+    margin: 0 0 0.625rem;
+    font-size: clamp(1.75rem, 3.2vw, 2.25rem);
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.025em;
+    color: var(--text-primary);
+  }
+
+  .workspace-desc {
+    margin: 0 0 0.625rem;
+    max-width: 65ch;
+    color: var(--text-primary);
+  }
+
+  .workspace-roadmap {
+    margin: 0;
+    max-width: 65ch;
+    color: var(--text-muted);
+  }
+
+  .progress-summary {
+    padding: 1rem 1.125rem;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 4px;
+    margin-bottom: 1.5rem;
+  }
+
+  .progress-top-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1.25rem;
+    margin-bottom: 0.75rem;
+  }
+
+  .progress-stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem 0.625rem;
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+  }
+
+  .progress-count {
+    font-weight: 600;
+  }
+
+  .progress-remaining {
+    color: var(--text-muted);
+  }
+
+  .meta-sep {
+    color: var(--border-hairline);
+  }
+
+  .progress-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.875rem;
+    font-size: var(--text-sm);
+  }
+
+  .resume-link {
+    font-weight: 600;
+  }
+
+  .reset-trigger,
+  .reset-yes,
+  .reset-cancel {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .reset-trigger,
+  .reset-cancel {
+    color: var(--text-muted);
+  }
+
+  .reset-yes {
+    color: var(--semantic-fail);
+    font-weight: 600;
+  }
+
+  .reset-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.625rem;
+    color: var(--text-muted);
+  }
+
+  .reset-confirm[hidden],
+  .reset-trigger[hidden],
+  .resume-link[hidden] {
+    display: none;
+  }
+
+  .progress-bar-track {
+    width: 100%;
+    height: 6px;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+
+  .progress-bar-fill {
+    height: 100%;
+    background-color: var(--accent);
+    transition: width 200ms var(--ease-precision);
+  }
+
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    margin-bottom: 1.25rem;
+  }
+
+  .curriculum-filter {
+    border-color: var(--border-control);
+  }
+
+  @media (max-width: 440px) {
+    .curriculum-filter [role="radio"] {
+      padding: 0.4375rem 0.45rem;
+      font-size: 0.8125rem;
+    }
+  }
+
+  .filter-count {
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  .chapter-list {
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .chapter-row {
+    display: grid;
+    grid-template-columns: 28px 5.5rem minmax(0, 1fr);
+    gap: 0.5rem 0.875rem;
+    padding-block: 1rem;
+    border-bottom: 1px solid var(--border-hairline);
+    align-items: baseline;
+  }
+
+  .chapter-row[hidden] {
+    display: none;
+  }
+
+  .chapter-row-check {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    color: var(--accent);
+  }
+
+  .chapter-checkbox {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .chapter-row-num {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  .chapter-row-main {
+    min-width: 0;
+  }
+
+  .chapter-row-link {
+    font-size: var(--text-body);
+    font-weight: 600;
+    color: var(--text-primary);
+    text-decoration: none;
+    overflow-wrap: anywhere;
+    transition: color 160ms var(--ease-precision);
+  }
+
+  .chapter-row-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .chapter-row-summary {
+    margin: 0.25rem 0 0;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    max-width: 62ch;
+    overflow-wrap: anywhere;
+  }
+
+  .chapter-row-meta {
+    grid-column: 2 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem 0.5rem;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  .empty-message {
+    padding: 2rem 0;
+    color: var(--text-muted);
+  }
+
+  /* No-model learning path guide */
+  .path-section {
+    margin-top: 3rem;
+    padding-top: 2.25rem;
+    border-top: 1px solid var(--border-hairline);
+    scroll-margin-top: 4.5rem;
+  }
+
+  .path-section h2 {
+    margin: 0 0 0.5rem;
+  }
+
+  .path-note {
+    margin: 0 0 1.25rem;
+    max-width: 68ch;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  .path-list {
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .path-row {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0.25rem 1rem;
+    padding-block: 0.875rem;
+    border-bottom: 1px solid var(--border-hairline);
+    font-size: var(--text-sm);
+    align-items: baseline;
+  }
+
+  .path-stage {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .path-chapters {
+    color: var(--text-primary);
+  }
+
+  .path-chapters a {
+    white-space: nowrap;
+  }
+
+  .path-topics {
+    color: var(--text-muted);
+  }
+
+  /* Quiet Part 2 */
+  .part2-section {
+    margin-top: 3.5rem;
+    padding-top: 2.5rem;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .part2-section h2 {
+    margin: 0 0 0.5rem;
+  }
+
+  .part2-note {
+    margin: 0 0 1.25rem;
+    color: var(--text-muted);
+  }
+
+  .part2-list {
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .part2-row {
+    display: grid;
+    grid-template-columns: 5.5rem minmax(0, 1fr) auto;
+    gap: 0.75rem 1rem;
+    padding-block: 0.875rem;
+    border-bottom: 1px solid var(--border-hairline);
+    color: var(--text-muted);
+    align-items: baseline;
+  }
+
+  .part2-num {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+  }
+
+  .part2-title {
+    font-size: var(--text-body);
+  }
+
+  .part2-status {
+    font-size: var(--text-sm);
+  }
+
+  @media (min-width: 860px) {
+    .chapter-row {
+      grid-template-columns: 28px 5.5rem minmax(0, 1fr) 13.5rem;
+      gap: 0.5rem 1.25rem;
+    }
+
+    .chapter-row-meta {
+      grid-column: auto;
+      justify-content: flex-end;
+      white-space: nowrap;
+    }
+
+    .path-row {
+      grid-template-columns: 8.5rem minmax(0, 14rem) minmax(0, 1fr);
+    }
+  }
+</style>
+
+<script>
+  import {
+    type ChapterPart,
+    type CurriculumFilter,
+    type ModelRequirement,
+    calculateProgress,
+    filterChapters,
+    formatChapterShortLabel,
+    getChapterUrl,
+    getResumeChapter,
+  } from '../lib/chapter-utils';
+  import {
+    loadProgress,
+    resetProgress,
+    saveProgress,
+    toggleChapterCompletion,
+  } from '../lib/progress-store';
+
+  interface CurriculumChapterItem {
+    slug: string;
+    order: number;
+    chapterNumber: string;
+    part: ChapterPart;
+    modelRequirement: ModelRequirement;
+    estimatedMinutes: number;
+  }
+
+  const root = document.querySelector<HTMLElement>('[data-curriculum-root]');
+  if (root && root.dataset.chapters) {
+    const chapters = JSON.parse(root.dataset.chapters) as CurriculumChapterItem[];
+    const allSlugs = chapters.map((c) => c.slug);
+
+    const countEl = document.querySelector<HTMLElement>('[data-progress-count]');
+    const remainingEl = document.querySelector<HTMLElement>('[data-progress-remaining]');
+    const barEl = document.querySelector<HTMLElement>('[data-progress-bar]');
+    const fillEl = document.querySelector<HTMLElement>('[data-progress-fill]');
+    const resumeLink = document.querySelector<HTMLAnchorElement>('[data-resume-link]');
+    const resetTrigger = document.querySelector<HTMLButtonElement>('[data-reset-trigger]');
+    const resetConfirm = document.querySelector<HTMLElement>('[data-reset-confirm]');
+    const resetYes = document.querySelector<HTMLButtonElement>('[data-reset-yes]');
+    const resetCancel = document.querySelector<HTMLButtonElement>('[data-reset-cancel]');
+    const filterCountEl = document.querySelector<HTMLElement>('[data-filter-count]');
+    const emptyEl = document.querySelector<HTMLElement>('[data-empty-message]');
+
+    const filterRadios = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-filter]'));
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('[data-chapter-row]'));
+    const checkboxes = Array.from(
+      document.querySelectorAll<HTMLInputElement>('[data-curriculum-checkbox]'),
+    );
+
+    let activeFilter: CurriculumFilter = 'all';
+
+    function render() {
+      const progress = loadProgress();
+      const completedSet = new Set(progress.completed);
+      const summary = calculateProgress(allSlugs, completedSet);
+
+      const remainingMinutes = chapters
+        .filter((ch) => !completedSet.has(ch.slug))
+        .reduce((acc, ch) => acc + ch.estimatedMinutes, 0);
+
+      if (countEl) {
+        countEl.textContent = `${summary.completed} / ${summary.total} 章完了（${summary.percent}%）`;
+      }
+      if (remainingEl) {
+        remainingEl.textContent =
+          remainingMinutes > 0
+            ? `推定残り時間 約 ${remainingMinutes} 分`
+            : 'すべての章を完了しました';
+      }
+      if (barEl) {
+        barEl.setAttribute('aria-valuenow', String(summary.percent));
+      }
+      if (fillEl) {
+        fillEl.style.width = `${summary.percent}%`;
+      }
+
+      if (resumeLink) {
+        if (summary.completed > 0) {
+          const target = getResumeChapter(chapters, completedSet);
+          if (target) {
+            const label = formatChapterShortLabel(target);
+            resumeLink.href = getChapterUrl(target.slug);
+            resumeLink.textContent = `続きから再開（${label}） →`;
+            resumeLink.hidden = false;
+          }
+        } else {
+          resumeLink.hidden = true;
+        }
+      }
+
+      if (resetTrigger && resetConfirm) {
+        if (summary.completed === 0) {
+          resetTrigger.hidden = true;
+          resetConfirm.hidden = true;
+        } else if (resetConfirm.hidden) {
+          resetTrigger.hidden = false;
+        }
+      }
+
+      for (const box of checkboxes) {
+        const slug = box.dataset.curriculumCheckbox;
+        if (slug) {
+          box.checked = completedSet.has(slug);
+        }
+      }
+
+      const visibleChapters = filterChapters(chapters, activeFilter, completedSet);
+      const visibleSlugs = new Set(visibleChapters.map((ch) => ch.slug));
+
+      for (const row of rows) {
+        const slug = row.dataset.chapterRow;
+        row.hidden = !(slug && visibleSlugs.has(slug));
+      }
+
+      if (filterCountEl) {
+        filterCountEl.textContent = `${visibleChapters.length} / ${chapters.length} 章を表示中`;
+      }
+      if (emptyEl) {
+        emptyEl.hidden = visibleChapters.length > 0;
+      }
+    }
+
+    for (const radio of filterRadios) {
+      radio.addEventListener('click', () => {
+        const next = radio.dataset.filter as CurriculumFilter | undefined;
+        if (!next) return;
+        activeFilter = next;
+        for (const r of filterRadios) {
+          r.setAttribute('aria-checked', String(r === radio));
+        }
+        render();
+      });
+    }
+
+    for (const box of checkboxes) {
+      box.addEventListener('change', () => {
+        const slug = box.dataset.curriculumCheckbox;
+        if (!slug) return;
+        const current = loadProgress();
+        const isDone = current.completed.includes(slug);
+        if (isDone !== box.checked) {
+          const next = toggleChapterCompletion(current, slug);
+          saveProgress(next);
+          window.dispatchEvent(new CustomEvent('e2e-progress-change', { detail: next }));
+        }
+        render();
+      });
+    }
+
+    if (resetTrigger && resetConfirm && resetYes && resetCancel) {
+      resetTrigger.addEventListener('click', () => {
+        resetTrigger.hidden = true;
+        resetConfirm.hidden = false;
+      });
+      resetCancel.addEventListener('click', () => {
+        resetConfirm.hidden = true;
+        resetTrigger.hidden = false;
+      });
+      resetYes.addEventListener('click', () => {
+        resetProgress();
+        resetConfirm.hidden = true;
+        window.dispatchEvent(new CustomEvent('e2e-progress-change'));
+        render();
+      });
+    }
+
+    render();
+  }
+</script>

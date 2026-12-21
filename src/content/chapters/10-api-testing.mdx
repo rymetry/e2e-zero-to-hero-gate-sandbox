@@ -1,0 +1,522 @@
+---
+chapterNumber: "10"
+order: 10
+part: "part-1"
+title: "API テスト"
+summary: "組み込みの request フィクスチャと expect(response).toBeOK() / toMatchSchema で API を検証し、browser.cookies(url) 連携やブラウザなしターゲットを学びます。"
+modelRequirement: "none"
+estimatedMinutes: 30
+prerequisites:
+  - "第 09 章を終えていること"
+solutionFiles:
+  - filename: "reset.e2e.ts"
+    lang: "ts"
+    sourcePath: "10-api-testing/reset.e2e.ts"
+---
+
+## この章で分かること
+
+- 組み込みの **`request` フィクスチャ**（`request.get/post/put/patch/delete/head/fetch`）で API を呼び、レポートにステップとして記録しながら検査する方法。
+- **`expect(response).toBeOK()`** と **`toMatchSchema`** を使って、レスポンスの成功判定と形（スキーマ）を固定する方法。
+- **`browser.cookies('/api/...')`** でブラウザのセッションを API 呼び出しに安全に引き継ぐ方法と、ブラウザなしターゲット（`e2e.api.config.ts`）。
+
+## 前提
+
+- [第 09 章](/chapters/09-authentication/)を終えていること（セッションを使う節で `alice` のセッションを使います）。
+- モデルは不要です。
+
+## 一緒にやってみる
+
+### 1. `request` フィクスチャで API を呼んで形を検査する
+
+テスト本体・`beforeEach`・`afterEach` では組み込みの `request` フィクスチャが使えます。第 06〜08 章を飛ばして `zod` がまだ入っていない場合は、先に `npm install -D zod` を実行してください。`tests/10-api-testing/api.e2e.ts` を作ります。
+
+```ts title="tests/10-api-testing/api.e2e.ts"
+import { describe, expect, test } from 'e2e';
+import { z } from 'zod';
+
+const Todo = z.object({ id: z.number(), title: z.string(), done: z.boolean(), createdAt: z.number() });
+
+describe('todos and auth API', () => {
+  test('GET /api/todos starts empty and answers JSON', async ({ request }) => {
+    const response = await request.get('/api/todos');
+    const body: unknown = await response.json();
+
+    expect(response).toBeOK();
+    expect(response.headers['content-type']).toContain('application/json');
+    const todos = expect(body).toMatchSchema(z.array(Todo));
+    expect(todos).toHaveLength(0);
+  });
+});
+```
+
+**観察ポイント**
+
+- `request.get('/api/todos')` の相対パスは、ターゲットの `app.url` を基準に解決される仕組みです。公開 URL でもローカル（ポート `0` の自動割り当て含む）でも同じコードで動きます。なお、先頭 `/` はオリジン基準なので、`app.url` に `/shop` のようなベースパスがある場合は ``request.get(`${app.baseUrl}/api/todos`)`` と書きます。
+- `request` の各呼び出しは `GET /api/todos` のように**レポートや `trace.md` のステップとして記録**され、既定で `actionTimeout`（30 秒、`{ timeout }` で上書き可）が効きます。生の `fetch` と違い、応答待ちのまま止まり続けることがなく、失敗箇所がトレースにそのまま残ります。
+- **`expect(response).toBeOK()`** は 2xx ステータスであることを検査します。失敗するとステータスコードとオリジン・パスを表示してくれます。
+- `response` は `WebResponse` 型で、`response.headers` はすべて小文字キーのオブジェクト（`Record<string, string>`）です。`headers.get('content-type')` ではなく **`response.headers['content-type']`** で読みます。
+- `toMatchSchema(スキーマ)` は Standard Schema（Zod / Valibot / ArkType）を受け取り、**型付きの値**を返します。次の 2 節のテストを書いた後で、`done: z.boolean()` をわざと `done: z.string()` に壊して走らせてみてください。どの項目が食い違ったかを示して失敗します（この 1 節の時点では一覧が空なので、壊しても通ってしまいます）。
+
+> **注意: `request` と同名のフィクスチャは組み込みを拡張・置換する**
+> `test.extend()` で `request` という名前のフィクスチャを定義すると、組み込みの `request` を拡張します（関数の中で自分の名前を受け取らなければ置換）。テスト・フック・他のフィクスチャはその値を受け取りますが、型は組み込みの `APIRequest` のままで変えられません。アプリ固有の形のラッパーを作るときは `api` など別の名前を付けてください。また、`request` はテストスコープのフィクスチャなので、`beforeAll` / `afterAll` や worker フィクスチャでは受け取れません。
+
+### 2. セッション ID で呼び出しをつなぐ（`{ json }` と各種メソッド）
+
+ブラウザと違い、`request` フィクスチャは呼び出し間で cookie を保持しません。練習用アプリは `X-Session-Id` ヘッダーでもセッションを指定できるので、最初に `POST /api/session` で ID を取る小さなヘルパー `startSession` を `api.e2e.ts` に置き（`e2e` の import に `type APIRequest` も足します）、`describe` の中へテストを追加します。
+
+```ts
+const Session = z.object({ sid: z.string() });
+
+async function startSession(request: APIRequest): Promise<Record<string, string>> {
+  // request は cookie を保持しないので、セッション ID をヘッダーで渡す
+  const started = await request.post('/api/session');
+  if (started.status !== 201) {
+    throw new Error(`POST /api/session failed with ${started.status}`);
+  }
+  const { sid } = Session.parse(await started.json());
+  return { 'X-Session-Id': sid };
+}
+
+test('creates a todo and lists it in the same session', async ({ request }) => {
+  const headers = await startSession(request);
+
+  // json オプションは JSON.stringify と content-type: application/json を自動付与する
+  const created = await request.post('/api/todos', {
+    headers,
+    json: { title: 'Buy milk' },
+  });
+  const createdBody: unknown = await created.json();
+  const list = await request.get('/api/todos', { headers });
+  const listBody: unknown = await list.json();
+
+  expect(created.status).toBe(201);
+  const todo = expect(createdBody).toMatchSchema(Todo);
+  expect(todo).toMatchObject({ title: 'Buy milk', done: false });
+  expect(todo.id).toBeGreaterThan(0);
+  expect(list).toBeOK();
+  expect(listBody).toEqual([expect.objectContaining({ id: todo.id, title: 'Buy milk' })]);
+});
+
+test('rejects an empty title with 400', async ({ request }) => {
+  const headers = await startSession(request);
+
+  const bad = await request.post('/api/todos', { headers, json: { title: '' } });
+  const badBody: unknown = await bad.json();
+  const list = await request.get('/api/todos', { headers });
+  const listBody: unknown = await list.json();
+
+  expect(bad.status).toBe(400);
+  expect(badBody).toEqual({ error: 'title is required' });
+  expect(list).toBeOK();
+  expect(listBody).toEqual([]);
+});
+
+test('deletes the second todo and leaves the first unchanged', async ({ request }) => {
+  const headers = await startSession(request);
+  await request.post('/api/todos', { headers, json: { title: 'Buy milk' } });
+  const secondRes = await request.post('/api/todos', { headers, json: { title: 'Walk the dog' } });
+  const second = Todo.parse(await secondRes.json());
+
+  const deleted = await request.delete(`/api/todos/${second.id}`, { headers });
+  const list = await request.get('/api/todos', { headers });
+  const listBody: unknown = await list.json();
+
+  expect(deleted.status).toBe(204);
+  expect(list).toBeOK();
+  expect(listBody).toEqual([expect.objectContaining({ title: 'Buy milk' })]);
+});
+
+test('returns 404 when deleting a missing todo', async ({ request }) => {
+  const headers = await startSession(request);
+
+  const missing = await request.delete('/api/todos/999999', { headers });
+
+  expect(missing.status).toBe(404);
+});
+```
+
+**観察ポイント**
+
+- `request` には `get` / `post` / `put` / `patch` / `delete` / `head` の短縮メソッドと、任意の HTTP メソッドを指定できる `request.fetch(url, { method, headers, json, body, timeout, redirect })` があります。
+- **`{ json }`** を渡すと自動で `JSON.stringify` され、`content-type: application/json` が付きます。JSON 安全な値のみ許可され、`undefined` を含むキー、`Date`、`secrets.get()` ハンドルは誤送信防止のため拒否されます。文字列をそのまま送るときは `{ body }` を使います（`json` と `body` は併用不可）。
+- 値のマッチャーの使い分けは次のとおりです。
+
+| マッチャー | 使いどころ |
+| --- | --- |
+| `expect(res).toBeOK()` | 2xx ステータス全般の確認 |
+| `toBe(値)` | 数値や文字列の完全一致（`201`, `400`, `404` など厳密なステータス） |
+| `toEqual(オブジェクト)` | 構造ごと完全一致。余計なキーがあると失敗 |
+| `toMatchObject(一部)` | 書いたキーだけ一致すればよい。余計なキーは無視 |
+| `expect.objectContaining({...})` | `toEqual` の中で「このキーを含むオブジェクト」の代わりに置く |
+| `expect.any(String)` | 「文字列なら何でも」の代わりに置く |
+| `toHaveLength` / `toContain` / `toBeGreaterThan` | 配列の長さ、含む、数値の比較 |
+
+正常系だけでなく、`400` と `404` のような**エラー系**も独立したテストに分けて検査しています。1 テスト 1 振る舞いに分けておくと、どの契約が壊れたかを失敗したテスト名からすぐ追えます。UI からは起こしにくい状況を API なら直接作れます。
+
+### 3. サインインも API で
+
+同じく `api.e2e.ts` の `describe('todos and auth API', ...)` の中に、サインインと認可を確かめる 2 つのテストを追加します。
+
+```ts
+test('rejects wrong credentials and keeps /api/billing gated', async ({ request }) => {
+  const headers = await startSession(request);
+
+  const wrong = await request.post('/api/login', {
+    headers,
+    json: { username: 'alice', password: 'nope' },
+  });
+  const wrongBody: unknown = await wrong.json();
+  const billing = await request.get('/api/billing', { headers });
+
+  expect(wrong.status).toBe(401);
+  expect(wrongBody).toEqual({ error: 'Invalid username or password' });
+  expect(billing.status).toBe(401);
+});
+
+test('signs in and upgrades billing through the API', async ({ request }) => {
+  const headers = await startSession(request);
+
+  const ok = await request.post('/api/login', {
+    headers,
+    json: { username: 'alice', password: 'password123' },
+  });
+  const me = await request.get('/api/me', { headers });
+  const meBody: unknown = await me.json();
+  const upgraded = await request.post('/api/billing/upgrade', { headers });
+  const upgradedBody: unknown = await upgraded.json();
+
+  expect(ok).toBeOK();
+  expect(me).toBeOK();
+  expect(meBody).toEqual({ username: 'alice' });
+  expect(upgraded).toBeOK();
+  expect(upgradedBody).toEqual({ plan: 'Pro' });
+});
+```
+
+ここでは公開練習用アカウントのためパスワードを直書きしていますが、実務の API テストでは `Secret` ハンドルを `request` の `json` には渡せない（`POLICY_DENIED`）ため、API 用テストアカウントの認証情報は環境変数から読み、ログに出さないよう注意してください。
+
+### 4. 後から揃う値を待つ: `expect.poll`
+
+API が「受け付けました」と答えた後に、非同期で書き込みが反映される設計では、`expect.poll` で揃うまで読み直します。Testing Sandbox の `POST /api/todos` は同期で書き込むため、次の例ではあえて `request.post` を `await` せずに読み取りと並走させ、後から値が揃う動きを再現しています。同じく `api.e2e.ts` の `describe('todos and auth API', ...)` の末尾に追加します。
+
+```ts
+test('poll a value that settles later', async ({ request }) => {
+  const headers = await startSession(request);
+
+  // 書き込みの完了を待たずに読む側を始め、200 かつ正しい形の応答に目的の todo が現れるまで読み直す
+  const createPending = request.post('/api/todos', { headers, json: { title: 'Later' } });
+
+  await expect
+    .poll(
+      async () => {
+        const res = await request.get('/api/todos', { headers });
+        if (res.status !== 200) return null;
+        const parsed = z.array(Todo).safeParse(await res.json());
+        return parsed.success ? parsed.data.map((todo) => todo.title) : null;
+      },
+      {
+        timeout: 10_000,
+        message: 'the "Later" todo never appeared from a valid 200 response',
+      },
+    )
+    .toEqual(['Later']);
+  expect(await createPending).toBeOK();
+});
+```
+
+**観察ポイント**
+
+- `expect.poll(読む関数, { timeout, intervals, message })` は、関数を繰り返し呼んでマッチャーが通るまで待ちます。
+- 配列の長さ（`.length === 1`）だけを見ていると、GET が HTTP 500 で `[{"error":"read failed"}]` を返した場合や別の Todo が 1 件ある場合でも成功してしまいます。各回のステータス確認、第 1 節で定義した `Todo` スキーマの Zod `safeParse(...)`（例外を投げずに成否を返すメソッド）による形の検証、目的のタイトル `'Later'` の確認を組み合わせることで、異常な応答を成功に数えず、期限内に条件を満たす応答がなければ失敗します。
+- 未 `await` の `request` がテスト終了時に残っていると `STEP_NOT_AWAITED` で失敗するため、並走させた `createPending` も最後に `await` して完了を確かめます。
+- 実務で `202 Accepted` のような非同期反映 API をテストするときは、まず `const created = await request.post(...)` で受付成功（`expect(created).toBeOK()`）を確かめてから `expect.poll` で結果を読み直します。受付自体が 4xx / 5xx で失敗したときに、無意味なポーリング待ちを避けるためです。
+
+### 5. ブラウザのセッションを API に引き継ぐ（`browser.cookies(url)`）
+
+「画面で操作した結果を API で確かめる」「API でデータを用意して画面で確認する」には、ブラウザが持つ cookie を `request` の `headers` に渡します。**`browser.cookies(url)`** にパスや URL を渡すことで、**その URL にブラウザが実際に送るはずの cookie だけ**を抽出できます（外部認証プロバイダなどの無関係な cookie がヘッダーに混ざりません）。
+
+フィクスチャにまとめるとすっきりします。`tests/10-api-testing/signed-in-api.ts` を作ります。
+
+```ts title="tests/10-api-testing/signed-in-api.ts"
+import type { APIRequestOptions, WebResponse } from 'e2e';
+import { test as base } from '@e2e-dev/web';
+
+/** ブラウザの対象 URL 用 cookie を付けて同じアプリの API を呼ぶフィクスチャ。 */
+export const test = base.extend<{
+  api: (path: string, options?: APIRequestOptions & { method?: string }) => Promise<WebResponse>;
+  /** テスト終了時に指定タイトルの todo を API 経由で片付ける。 */
+  cleanupTodos: (titles: string[]) => void;
+}>({
+  api: async ({ browser, request }, use) => {
+    await use(async (path, options) => {
+      const cookies = await browser.cookies(path);
+      const cookie = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      return request.fetch(path, {
+        ...options,
+        headers: { ...options?.headers, ...(cookie ? { cookie } : {}) },
+      });
+    });
+  },
+  cleanupTodos: async ({ api }, use) => {
+    const titlesToDelete: string[] = [];
+    try {
+      await use((titles) => {
+        titlesToDelete.push(...titles);
+      });
+    } finally {
+      if (titlesToDelete.length > 0) {
+        const listRes = await api('/api/todos');
+        if (listRes.status < 200 || listRes.status >= 300) {
+          throw new Error(`cleanup GET /api/todos failed with ${listRes.status}`);
+        }
+        const todos = (await listRes.json()) as { id: number; title: string }[];
+        for (const todo of todos) {
+          if (titlesToDelete.includes(todo.title)) {
+            const removed = await api(`/api/todos/${todo.id}`, { method: 'DELETE' });
+            if ((removed.status < 200 || removed.status >= 300) && removed.status !== 404) {
+              throw new Error(`cleanup DELETE /api/todos/${todo.id} failed with ${removed.status}`);
+            }
+          }
+        }
+      }
+    }
+  },
+});
+```
+
+使う側の `tests/10-api-testing/signed-in-api.e2e.ts` です。共有セッション `alice` に追加した todo は、`cleanupTodos` フィクスチャの `finally` で後片付けを実行します。テストが途中で失敗しても `finally` が走り、一覧取得（`GET /api/todos`）が非 2xx の場合、または削除（`DELETE /api/todos/:id`）が 404 以外の非 2xx で失敗した場合は例外を投げて後片付けの失敗を見逃さないようにしています（削除済みの 404 は許容します）。なお、同名の既存データがあり得る実務環境では、作成した ID の記録や実行ごとに一意なタイトルで削除対象を限定します。
+
+```ts title="tests/10-api-testing/signed-in-api.e2e.ts"
+import { expect } from 'e2e';
+import { test } from './signed-in-api';
+
+test.describe('signed-in API integration', { session: 'alice' }, () => {
+  test('the API sees what the browser did', async ({ app, screen, api, cleanupTodos }) => {
+    const title = 'Made in the browser';
+    cleanupTodos([title]);
+
+    await app.open('/todos');
+    await screen.getByLabel('New todo').fill(title);
+    await screen.getByRole('button', 'Add').tap();
+    await screen.getByRole('list', 'Todos').getByRole('checkbox', title).waitFor();
+
+    const me = await api('/api/me');
+    const meBody: unknown = await me.json();
+    const todosRes = await api('/api/todos');
+    const todos = (await todosRes.json()) as { title: string }[];
+
+    expect(me).toBeOK();
+    expect(meBody).toEqual({ username: 'alice' }); // セッションはサインイン済み
+    expect(todosRes).toBeOK();
+    expect(todos.map((t) => t.title)).toEqual([title]);
+  });
+});
+```
+
+```bash
+npx e2e run tests/10-api-testing
+```
+
+```text
+ ✓ |web| tests/09-authentication/auth.setup.e2e.ts (1 test)
+ ✓ |web| tests/10-api-testing/signed-in-api.e2e.ts (1 test)
+ ✓ |web| tests/10-api-testing/api.e2e.ts (8 tests)
+      Tests  10 passed (10)
+```
+
+第 09 章の setup テストが先に自動で走っていることに注目してください。`session: 'alice'` を使うテストがあれば、別ディレクトリの setup テストでも自動で実行されます。
+
+### 6. UI 操作と API の連携（`/files`）と応用エンドポイント
+
+`request` フィクスチャは JSON・テキスト送信向けであり、現時点では `multipart/form-data` の送信には対応していません。また、Testing Sandbox のファイル保存はセッション（`sid`）単位で行われ、`request` はブラウザの cookie を自動継承しません。
+
+このような場合は、第 02 章の `/files` UI 操作を使ってアップロードし、直前の節で作った `api` フィクスチャ（`browser.cookies(path)` で同じ `sid` を引き継ぐ）で一覧確認と削除をそれぞれ検証します。実アプリは `201` 応答後に画面の一覧を更新するため、**`Uploaded files` リストに対象ファイル名が現れるのを `.waitFor()` で待ってから** `GET /api/files` を呼ぶのがポイントです。
+
+次のテストは `tests/10-api-testing/files.e2e.ts` を新しく作って保存します。
+
+```ts title="tests/10-api-testing/files.e2e.ts"
+import { expect } from 'e2e';
+import { z } from 'zod';
+import { test } from './signed-in-api';
+
+const UploadedFile = z.object({
+  id: z.number(),
+  name: z.string(),
+  size: z.number(),
+  type: z.string(),
+  uploadedAt: z.number(),
+});
+
+test.describe('file upload and API', () => {
+  test('uploads a file via UI and exposes it through GET /api/files', async ({ app, screen, api }) => {
+    const uploadedList = screen.getByRole('list', 'Uploaded files');
+
+    await app.open('/files');
+    await screen.getByLabel('Upload a file').setInputFiles({
+      name: 'report.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('hello from e2e'),
+    });
+    await screen.getByRole('button', 'Upload').tap();
+    // 201 応答後に画面一覧が更新されるのを待ってから API を確認する
+    await uploadedList.getByText('report.txt', { exact: false }).waitFor();
+
+    const listRes = await api('/api/files');
+    const filesBody: unknown = await listRes.json();
+
+    expect(listRes).toBeOK();
+    const files = expect(filesBody).toMatchSchema(z.array(UploadedFile));
+    expect(files).toEqual([expect.objectContaining({ name: 'report.txt' })]);
+  });
+
+  test('deletes the second uploaded file through DELETE /api/files/:id', async ({ app, screen, api }) => {
+    const fileInput = screen.getByLabel('Upload a file');
+    const uploadButton = screen.getByRole('button', 'Upload');
+    const uploadedList = screen.getByRole('list', 'Uploaded files');
+
+    await app.open('/files');
+    for (const name of ['keep.txt', 'report.txt']) {
+      await fileInput.setInputFiles({
+        name,
+        mimeType: 'text/plain',
+        buffer: Buffer.from(`content of ${name}`),
+      });
+      await uploadButton.tap();
+      await uploadedList.getByText(name, { exact: false }).waitFor();
+    }
+
+    const listBefore = await api('/api/files');
+    const filesBefore = z.array(UploadedFile).parse(await listBefore.json());
+    const target = filesBefore.find((f) => f.name === 'report.txt');
+    if (!target) {
+      throw new Error('report.txt was not returned by GET /api/files');
+    }
+
+    const removed = await api(`/api/files/${target.id}`, { method: 'DELETE' });
+    const listAfter = await api('/api/files');
+    const filesAfterBody: unknown = await listAfter.json();
+
+    expect(removed.status).toBe(204);
+    expect(listAfter).toBeOK();
+    const filesAfter = expect(filesAfterBody).toMatchSchema(z.array(UploadedFile));
+    expect(filesAfter.map((f) => f.name)).toEqual(['keep.txt']);
+  });
+});
+```
+
+このほか、Testing Sandbox には応用練習に使える API エンドポイントが揃っています。たとえばボード API は `GET /api/board` と `POST /api/board/cards`、作成時に返る `id` を使う **`PATCH /api/board/cards/:id`**・**`DELETE /api/board/cards/:id`** で操作できます。
+
+```ts
+// ボード API の作成・移動・削除の例
+const headers = await startSession(request);
+
+const board = await request.get('/api/board', { headers });
+const created = await request.post('/api/board/cards', {
+  headers,
+  json: { title: 'Write API tests', column: 'todo' },
+});
+const card = (await created.json()) as { id: number; title: string; column: string };
+const moved = await request.patch(`/api/board/cards/${card.id}`, {
+  headers,
+  json: { column: 'doing', position: 0 },
+});
+const removed = await request.delete(`/api/board/cards/${card.id}`, { headers });
+
+expect(board).toBeOK();
+expect(created.status).toBe(201);
+expect(moved).toBeOK();
+expect(removed.status).toBe(204);
+```
+
+- `/api/contacts`（連絡先の CRUD、初期 12 件）
+- `/api/forms`（`GET` でフォームごとの最新の送信内容を取得、`POST /api/forms/:form` で指定フォームの送信内容を保存）
+- `/api/metrics`（年齢帯別・ボード列別の集計値）
+- `/api/practice/flaky`（初回 500・2 回目以降 200 のリトライ確認）
+- `/api/practice/delay`（`?ms=<n>` の遅延応答と範囲外 400 バリデーション確認）
+- `/api/register`（セッション限定アカウント登録と 400 / 409 重複エラー確認）
+
+### 7. ブラウザなしで動かす
+
+ここまでのテストは Web ターゲットで動くので、API しか呼ばなくてもブラウザコンテキストが開きます。API だけの大きなスイートでは無駄なので、**エンジンなしのターゲット**を別 config に分けるのが自然です。`e2e.api.config.ts` を作ります（`npx e2e init --engine none` が効くのは新しい config を作るときだけで、作られるのも `e2e.config.ts` なので、ここでは手で書きます）。テストファイルは、通常の config（`tests/**/*.e2e.ts`）に拾われない `tests-api/` に置きます。
+
+```ts title="e2e.api.config.ts"
+import { defineConfig } from 'e2e';
+
+export default defineConfig({
+  tests: ['tests-api/*.e2e.ts'],
+  targets: [{ name: 'api', platform: 'web' }],
+});
+```
+
+```ts title="tests-api/health.e2e.ts"
+import { describe, expect, test } from 'e2e';
+
+const API_URL = process.env.API_URL ?? 'https://testing-sandbox.rymetry.workers.dev';
+
+describe('engine-less API target', () => {
+  test('health answers without a browser', async ({ app, request }) => {
+    const response = await request.get(`${API_URL}/health`);
+    const body: unknown = await response.json();
+
+    expect(app.baseUrl).toBeUndefined(); // エンジンなしターゲットには app.url がない
+    expect(response).toBeOK();
+    expect(body).toMatchObject({ ok: true, version: expect.any(String) });
+  });
+});
+```
+
+```bash
+npx e2e run --config e2e.api.config.ts
+```
+
+```text
+      run … · targets: api
+ ✓ |api| tests-api/health.e2e.ts (1 test) 93ms
+```
+
+**観察ポイント**
+
+- エンジンなしのターゲットには config の `app` キーを書けません（`INVALID_CONFIG`）。`platform` が必須です。`app` フィクスチャはありますが、`app.baseUrl` は `undefined` です。相対パスを `request` に渡すと `APP_URL_REQUIRED` になるため、URL は環境変数（`API_URL`）から絶対 URL で渡します。
+- 同じ config に Web ターゲットと並べると、全テストが両方で走ってしまいます。別の config にして `--config` で切り替えます。
+- API だけのテストを `tests/` の下に置くと、通常の `npx e2e run` でも Web ターゲットで動きます。そこでは `app.baseUrl` が定義されているので、このテストは `expect(app.baseUrl).toBeUndefined()` で失敗します。`tests-api/` のように通常の config の `tests` に入らない場所に置きます。
+- ブラウザを起動しないため、数十〜百ミリ秒程度で終わります。
+
+## 参考ドキュメント
+
+- [API](https://e2e.com/docs/api-testing)（公式ドキュメント）: 全部。
+- [request リファレンス](https://e2e.com/docs/reference/request): メソッド、`json`/`body`/`redirect` オプション、`WebResponse`、エラー一覧。
+- [expect リファレンス](https://e2e.com/docs/reference/expect): `toBeOK`、「Value matchers」「Asymmetric matchers」「Polling a value」。
+- [Browser リファレンス](https://e2e.com/docs/reference/web): `browser.cookies(url)` の節。
+
+## 自分でやってみる
+
+`tests/10-api-testing/reset.e2e.ts` を作り、組み込みの `request` フィクスチャを使って次の 2 つのテストを書いてください（各テストで `POST /api/session` から独立したセッション ID を取ります）。
+
+1. todo を 2 件作り、`PATCH /api/todos/:id` で 2 件目を `done: true` にします（ステータス確認には `expect(...).toBeOK()` も使います）。`GET /api/todos` の結果を `toMatchSchema(z.array(Todo))` で検査し、`done` が `true` の件数が 1 であることと、1 件目が `done: false` のままであることを確認します。
+2. todo を 2 件作った状態で `POST /api/reset` を呼び、`204` が返ることと、その後の `GET /api/todos` が空配列であることを確認します。
+3. 書き終えたら、API が 500 や想定外の JSON（例: `[{"error":"..."}]`）を返したときに自分のテストが確実に失敗するかも見直してください。
+
+詰まったらページ下部の「解答例を見る」（`reset.e2e.ts`）を確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| 2 回目の `request` でデータが無い | `request` は cookie を保持しないので別セッションになった | `X-Session-Id` ヘッダーか `browser.cookies(path)` を付ける |
+| `response.headers.get is not a function` | `WebResponse.headers` は `Headers` ではなく plain object | `response.headers['content-type']` のように小文字キーで読む |
+| 自作の `request` フィクスチャに独自の型を付けられない | 同名の定義は組み込みの `request` を拡張・置換するだけで、型は `APIRequest` のまま | 独自の形のラッパーには `api` など別名を付ける |
+| `toMatchSchema` で `expected number, received string` | API の形が変わった、またはスキーマの誤り | どちらが正しいか決めて直す。これが狙い |
+| `toEqual` が余計なキーで失敗 | 完全一致を求めた | `toMatchObject` か `expect.objectContaining` を使う |
+| `STEP_NOT_AWAITED` | `expect.poll` や `request.*` を `await` し忘れた | すべてのステップ呼び出しを `await` する |
+| `APP_URL_REQUIRED` | エンジンなしターゲットで相対パスを `request` に渡した | `${API_URL}/...` のように絶対 URL を渡す |
+| `INVALID_CONFIG` でエンジンなしターゲット | ターゲットに `app` キーを書いた、または `platform` が無い | `app` を外して `platform` を書く |
+
+## まとめ
+
+- API テストは組み込みの `request` フィクスチャ + `expect(response).toBeOK()` + 値のマッチャー（`toMatchSchema`）で書きます。各呼び出しはレポートのステップとして記録され、`actionTimeout` が効きます。
+- `request` は cookie を保持しません。セッション ID をヘッダーで渡すか、`browser.cookies('/api/...')` で対象 URL の cookie だけを安全に引き継ぎます。
+- 後から揃う値は `expect.poll` で待ちます。
+- API だけのスイートは、エンジンなしターゲットを別 config（`e2e.api.config.ts`）に分けます。
+
+次の[第 11 章: ページオブジェクトとビジュアル比較](/chapters/11-page-objects-and-visual/)では、繰り返し使う画面操作を「ページオブジェクト」にまとめ、スクリーンショット比較で見た目の崩れを検出します。

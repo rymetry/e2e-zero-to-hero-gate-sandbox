@@ -132,7 +132,7 @@ const WORKFLOW_FILE_PATTERN = /^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/;
 const ACTION_USES_LINE_PATTERN =
   /^([ \t]*(?:-[ \t]+)?uses:[ \t]+)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(\/[A-Za-z0-9_./-]+)?@([0-9a-f]{40})[ \t]+#[ \t]+(v[^\s#]+)[ \t]*$/;
 const BLOCK_SCALAR_START_PATTERN =
-  /^([ \t]*(?:-[ \t]+)?)(?![ \t]*#).*:[ \t]*[|>][+-]?(?:[ \t]+#.*)?[ \t]*$/;
+  /^([ \t]*)(?![ \t]*#)(?:(-[ \t]+)?.*:[ \t]*|-[ \t]+)(?:[!&][^ \t]+[ \t]+)*[|>](?:[1-9]?[+-]?|[+-][1-9]?)(?:[ \t]+#.*)?[ \t]*$/;
 
 /** @param {unknown} value */
 function isPlainObject(value) {
@@ -881,7 +881,8 @@ export function evaluateGithubActionsDiff({ files, resolvedTagShas }) {
       if (!inBlockScalar) {
         const scalarMatch = BLOCK_SCALAR_START_PATTERN.exec(baseLine);
         if (scalarMatch) {
-          blockScalarIndent = scalarMatch[1].length;
+          blockScalarIndent =
+            scalarMatch[1].length + (scalarMatch[2]?.length ?? 0);
         }
       }
     }
@@ -1032,7 +1033,7 @@ export function evaluateDependabotPolicy({
     ) {
       return ineligible(
         'UNVERIFIED_OR_FOREIGN_COMMIT',
-        'Dependabot の署名検証済みコミット以外が含まれています',
+        'Dependabot の署名検証済みコミット以外が含まれています。スキル同期などの追加コミットを確認し、手動で判断してください',
       );
     }
   }

@@ -1,0 +1,65 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '実行モード（evaluate: 単一 PR 評価、emergency-stop: 全 open Dependabot PR の自動マージ予約を一括解除）'
+        type: choice
+        required: false
+        default: evaluate
+        options:
+          - evaluate
+          - emergency-stop
+      pr_number:
+        description: '評価対象の Dependabot PR 番号（mode=evaluate 時は必須）'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ inputs.mode == 'emergency-stop' && 'dependabot-auto-merge-emergency-stop' || format('dependabot-auto-merge-pr-{0}', github.event.pull_request.number || inputs.pr_number) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.user.type == 'Bot' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      checks: read
+      actions: read
+    steps:
+      - name: Checkout trusted default branch scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .base
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Evaluate Dependabot auto-merge eligibility or execute emergency stop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          DEPENDABOT_MODE: ${{ inputs.mode || 'evaluate' }}
+          DEPENDABOT_AUTO_MERGE_PAUSED: ${{ vars.DEPENDABOT_AUTO_MERGE_PAUSED }}
+        run: node .base/scripts/dependabot-auto-merge.mjs

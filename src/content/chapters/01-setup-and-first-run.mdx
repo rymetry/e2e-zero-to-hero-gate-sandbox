@@ -1,0 +1,280 @@
+---
+chapterNumber: "01"
+order: 1
+part: "part-1"
+title: "セットアップと初回実行"
+summary: "e2e プロジェクトの構成、e2e init の仕組み、npx e2e run の出力と結果ファイル（report.json / trace.md）、最初の失敗ブロックの読み方を学びます。"
+modelRequirement: "none"
+estimatedMinutes: 20
+prerequisites:
+  - "環境セットアップ（my-e2e-hands-on/）が完了していること"
+  - "第 00 章の 5 つの構文が読めること（TypeScript に慣れている方は省略可）"
+solutionFiles:
+  - filename: "todos-opens.e2e.ts"
+    lang: "ts"
+    sourcePath: "01-setup-and-first-run/todos-opens.e2e.ts"
+---
+
+## この章で分かること
+
+この章では、[環境セットアップ](/chapters/setup/)で用意したプロジェクトの中身（`package.json`・`e2e.config.ts`・テストコード 1 行ずつの意味）と、`report.json` / `trace.md` / 失敗ブロックの読み方を学びます。
+
+- e2e inc. が提供するテストフレームワーク `e2e` のプロジェクトが、どんなファイルでできているか（`package.json`、`e2e.config.ts`、テストファイル）。
+- `npx e2e init` が何を作ってくれるかと、`npx e2e run` の出力の読み方。
+- 結果ファイル（`.e2e/report.json`、`trace.md`）の場所と読み方。
+- 「アプリに届かない」という最初の失敗を自分で起こして、失敗ブロックを読む手順。
+
+## 前提
+
+- [環境セットアップ](/chapters/setup/)で `my-e2e-hands-on/` を作成し、`e2e` と `@e2e-dev/web` のインストールが済んでいること。
+- [第 00 章](/chapters/00-typescript-basics/)の 5 つの構文が読めること（TypeScript に慣れている方は省略して構いません）。
+- モデルは不要です。練習用アプリ（Testing Sandbox）は公開 URL のものをそのまま使うため、サーバーを起動する必要はありません。
+
+## 一緒にやってみる
+
+### 1. 入っているものを確認する
+
+`my-e2e-hands-on/` ディレクトリでバージョンを確認します（Web テストは Node.js 24.8 以上または Node.js 22 系の 22.22.3 以上に加え、Bun 1.4.3 以上でも動作します）。
+
+```bash
+node --version        # v24.8 以上（Node.js 22 なら 22.22.3 以上）
+# Bun を使う場合は bun --version で 1.4.3 以上を確認します
+npx e2e --version     # 0.26.1
+```
+
+`package.json` を開くと、`devDependencies` に 3 つの依存が入っています。環境セットアップで版を固定したので、どれも `^` の付かない完全一致の指定です。テストを書くときに使う核は、`e2e` と `@e2e-dev/web` の 2 つです。
+
+```json
+{
+  "devDependencies": {
+    "@e2e-dev/core": "0.26.1",
+    "@e2e-dev/web": "0.17.2",
+    "e2e": "0.26.1"
+  }
+}
+```
+
+- `e2e`: ランナー本体です。CLI、`expect`、`test` などを持ちます。
+- `@e2e-dev/web`: ブラウザを動かすエンジンです（Playwright を内蔵）。
+- `@e2e-dev/core`: エンジンが土台として必要とするパッケージで、`init` が一緒に入れます。第 15 章まではテストから直接 import しませんが、[第 16 章](/chapters/16-core-and-multi-session/)ではテスト内で 2 つ目のブラウザセッションを開いたり、ランナーなしの単体自動化スクリプトを動かしたりするときに直接使います。
+
+なお、既存アプリへ新しく e2e を導入するときは `npx e2e init` を使います。対話ウィザードでは次の項目を選べます。
+
+- **エンジン**: Web（Playwright、既定）、Mobile（iOS/Android）、Electron、Desktop（macOS）から選びます（複数選択可、未選択なら API テスト向けのエンジンなし）。選んだエンジンごとに `targets` 設定と `devDependencies` の対応パッケージ（`@e2e-dev/electron`・`@e2e-dev/desktop` など）が加わります。`--engine web,electron` のようにフラグで指定するときの値は `web`・`mobile`・`electron`・`desktop`・`none` です。
+- **モデル**: 第 06 章の agent ステップに使うモデルプロバイダ（Vercel AI Gateway、OpenRouter、OpenAI 互換エンドポイント）か、サブスクリプション（ChatGPT、GitHub Copilot など）を選びます。OpenAI 互換エンドポイントの指定先は、Ollama のようなローカルサーバーやベンダーの API です。AI を使わずに始めるなら、**Skip for now** で進めます。
+- **フレームワーク自動検出**: Next.js アプリ（`package.json` に `next` があるプロジェクト）では、`app.url` に `http://localhost:<port>`、`app.command` に `dev` を自動で書き込みます（`build` と `start` が同じポートで揃っていれば、CI では本番ビルドの `start`）。
+- **コーディングエージェント連携**: `.agents/skills/e2e/` や `.claude/skills/e2e/` へスキルを配置し、`AGENTS.md` / `CLAUDE.md` にスキル参照行を自動追記します。MCP 設定のほか、Web または Mobile を選んだときは CI ワークフロー（GitHub Actions / GitLab CI）の生成も選べます。
+
+ウィザードの選択肢にはありませんが、`e2e.config.ts` の `agents` のエントリにモデルなしで ACP の `executor`（`@e2e-dev/acp`）だけを置き、ステップを Claude Code や Codex に任せる構成も有効です。モデルプロバイダは不要で、必要なアダプタパッケージやログインなどの設定は[第 06 章](/chapters/06-agent-steps/)と公式ドキュメント [Subscriptions](https://e2e.com/docs/subscriptions#use-your-coding-agent)（「Use your coding agent」）で確認できます。
+
+### 2. 設定ファイルを読む
+
+`my-e2e-hands-on/e2e.config.ts` を開いてください。今の章に関係する部分だけ抜き出します。
+
+```ts
+export default defineConfig({
+  projectId: 'my-e2e-hands-on',          // プロジェクト識別子（キャッシュ共有用）
+  tests: ['tests/**/*.e2e.ts'],          // テストファイルの探し方
+  trace: 'on',                           // 通ったテストにも記録（trace.md）を残す
+  targets: [{ engine: web(), app }],     // 「ブラウザで」「このアプリを」テストする
+  // agents: { ... },                    // 第 06 章で設定する
+});
+```
+
+- **`projectId`**: プロジェクトの識別子です。固定しておくと、第 07 章のリプレイキャッシュを別ディレクトリや CI と共有できます。
+- **`tests`**: どのファイルをテストとして拾うか。このワークスペースでは `tests/` 配下の `*.e2e.ts` をすべて拾います。
+- **`targets`**: テストを動かす場所です。`engine: web()` がブラウザ、`app` がテスト対象のアプリの場所です。
+- **`app`**: 既定では練習用アプリ Testing Sandbox の公開 URL（`https://testing-sandbox.rymetry.workers.dev/`）を指します。`APP_URL` 環境変数で別の場所に向けられます。
+
+`defineConfig({ ... })` は「この設定が正しい形か TypeScript にチェックさせる」ためのヘルパーで、実行内容には影響しません。
+
+### 3. 最初のテストを書く
+
+`tests/01-setup-and-first-run/example.e2e.ts` を作ります。中身は `e2e init` が生成する最小の雛形と同じです。
+
+```ts title="tests/01-setup-and-first-run/example.e2e.ts"
+import { test } from '@e2e-dev/web';
+import { expect } from 'e2e';
+
+test('app opens', async ({ app, browser }) => {
+  await app.open('/');
+  await expect(browser.locator('body')).toBeVisible();
+});
+```
+
+第 00 章の構文で 1 行ずつ読めます。
+
+| 行 | 意味 |
+| --- | --- |
+| `import { test } from '@e2e-dev/web'` | ブラウザ用の `test` を借りる（`browser` フィクスチャが型付きで使える版） |
+| `import { expect } from 'e2e'` | 「こうなっているはず」を書くための `expect` を借りる |
+| `test('app opens', async ({ app, browser }) => { ... })` | `app opens` という名前のテストを登録する。本体は `async` のアロー関数で、道具箱から `app` と `browser` を取り出す |
+| `await app.open('/')` | アプリのトップページを開く。時間がかかるので `await` |
+| `await expect(browser.locator('body')).toBeVisible()` | ページの `body` が見えていることを確認する。これも待つので `await` |
+
+`app`、`browser`、`screen`、`agent` のような道具を **フィクスチャ** と呼びます。テストが始まるときに e2e が用意し、終わると片付けます。自分で `new` したり閉じたりする必要はありません。
+
+### 4. 実行する
+
+この章のディレクトリだけを実行します。
+
+```bash
+npx e2e run tests/01-setup-and-first-run
+```
+
+初回実行時にブラウザが無ければ e2e が自動でダウンロードします。出力は次のようになります（時間などは環境で変わります）。
+
+```text
+ RUN  e2e v0.26.1 /Users/.../my-e2e-hands-on
+      run 01a185cd-… · targets: web
+
+ ✓ |web| tests/01-setup-and-first-run/example.e2e.ts (1 test) 954ms
+   ✓ app opens 954ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  12:56:44
+   Duration  1.45s
+     Traces  .e2e/results/ (1 page, trace.md in each test's directory)
+```
+
+**観察ポイント**
+
+- `targets: web` は config の `targets` に対応します。`|web|` がファイル名の前に付くのはそのためです。
+- モデルを未設定（Skip for now）のままでも、`agent` を使わないテストは問題なく通ります。
+- 最後の `Traces` 行が、実行記録の置き場所を教えてくれます。
+
+### 5. 結果ファイルを読む
+
+実行のたびに `.e2e/` に 2 種類のファイルが書かれます。
+
+**`.e2e/report.json`**: 実行全体の機械可読な記録です。スクリプトや CI が読むためのものです。中身を少しだけ見てみます。
+
+```bash
+node -e "const r=require('./.e2e/report.json').run; console.log(r.summary); console.log(r.results.map(t => [t.titlePath.join(' > '), t.status]))"
+```
+
+次の出力は、環境セットアップの `tests/smoke.e2e.ts` と、`init` が作った雛形 `tests/example.e2e.ts` が残っている状態で実行したときのものです。
+
+```text
+{
+  discovered: 3,
+  selected: 1,
+  executed: 1,
+  passed: 1,
+  failed: 0,
+  interrupted: 0,
+  flaky: 0,
+  skipped: 0
+}
+[
+  [ 'app opens', 'passed' ],
+  [ 'app opens', 'skipped' ],
+  [ 'Testing Sandbox が開ける', 'skipped' ]
+]
+```
+
+`run.summary` が件数、`run.results` がテストごとの結果です。`discovered` は config の `tests` で見つかったテストの数で、今回実行しなかった `tests/` 直下の 2 件も数に入ります。選ばれなかったテストも `results` に `skipped` として載ります（`summary.skipped` には数えられません）。2 行目の `app opens` は、雛形 `tests/example.e2e.ts` のテストです。雛形を消していれば、その分だけ `discovered` と `results` の行が減ります。`report.json` はテストまで進んだ実行のたびに上書きされます。
+
+**`.e2e/results/<テスト名-ハッシュ>/trace.md`**: テスト 1 つ分の人間向けの記録です。
+
+```bash
+cat .e2e/results/example-app-opens-*/trace.md
+```
+
+```markdown
+# ✓ app opens
+
+`tests/01-setup-and-first-run/example.e2e.ts` · passed · 954ms
+
+Ran on: browser `chromium 159.0.8154.6` · user agent `…`
+
+## Steps
+
+1. ✓ `app.open` `/` (475ms) - `tests/01-setup-and-first-run/example.e2e.ts:5`
+   - screen: 84 nodes at `https://testing-sandbox.rymetry.workers.dev/`
+2. ✓ `expect.toBeVisible` `locator("body")` (23ms) - `tests/01-setup-and-first-run/example.e2e.ts:6`
+```
+
+**観察ポイント**
+
+- `## Steps` にテストの 1 行ごとの結果が、ファイル名と行番号付きで並びます（実際のファイルでは、所要時間とファイル名の間の区切りが `-` ではなく長いダッシュです）。
+- `screen: 84 nodes`（数値はページ内容や描画タイミングで変わります）は、開いた画面を e2e が約 84 個の部品として見ている、という意味です。[第 02 章](/chapters/02-locators/)で、この部品（ロール）がロケータの土台になります。
+- 通ったテストの `trace.md` が書かれているのは、config の `trace: 'on'` のおかげです。既定（`retain-on-failure`）では失敗したときだけ書かれます。
+
+### 6. わざと失敗させる
+
+アプリに届かないとどうなるかを見ます。`APP_URL` で誰もいないポートを指します。
+
+```bash
+APP_URL=http://localhost:3999 npx e2e run tests/01-setup-and-first-run
+```
+
+出力から、失敗ブロックと末尾の要約を抜き出します（途中は `...` で省略しています）。
+
+```text
+ FAIL  |web| tests/01-setup-and-first-run/example.e2e.ts > app opens
+APP_UNREACHABLE: nothing answered at http://localhost:3999/ (ERR_CONNECTION_REFUSED); start the app there, point the target's app.url at where it runs, or give the target an app.command so the runner starts it
+ ❯ app 1 error logged
+   × network error: GET / net::ERR_CONNECTION_REFUSED
+ ❯ trace .e2e/results/example-app-opens-f7255ce7e6a6d897/trace.md
+...
+     Failed  × |web| tests/01-setup-and-first-run/example.e2e.ts:4 > app opens
+```
+
+**観察ポイント**: 失敗ブロックは上から順に読みます。
+
+1. **エラーコードとメッセージ**: `APP_UNREACHABLE: …`。コードは大文字の固定の名前で、メッセージに直し方の候補まで書いてあります（代表的なコードの原因と対処は[エラーコード逆引き](/errors/)に、全コードの一覧は公式の [Errors リファレンス](https://e2e.com/docs/reference/errors)にあります）。
+2. **アプリ側のログ**: `❯ app 1 error logged`。アプリ側で起きたエラー（コンソールエラー、未捕捉の例外、失敗したリクエスト、5xx 応答）の数です。その下に中身が並び、ここではアプリに接続できなかったことが分かります。
+3. **記録の場所**: `❯ trace …/trace.md`。開くと、失敗した行を指す `Look at:`（ここでは `example.e2e.ts:5`、`app.open` の行）、アプリのログ（`## App log`）、失敗した瞬間の画面（`## Screen at failure`）とスクリーンショットがあります。
+4. **どのテストか**: 末尾の `Failed` 行の `example.e2e.ts:4` は、失敗したテストの `test(` の行です。このアプリに届かない失敗では、失敗ブロックにコード片は出ません。行は `Failed` 行と trace.md の `Look at:` で確かめます。
+
+失敗のたびにこの 4 つを見る癖を付けると、[第 08 章](/chapters/08-debugging/)のデバッグが楽になります。
+
+`APP_URL` を付けずにもう一度実行すると、元どおり通ります。
+
+### 7. テストを 1 つだけ実行する
+
+ファイル名の後ろに `:行番号` を付けると、その行で始まるテストだけ実行できます。この後の章で何度も使います。
+
+```bash
+npx e2e run tests/01-setup-and-first-run/example.e2e.ts:4
+```
+
+行番号は `test(` が書かれている行です（この例では 4 行目）。
+
+## 参考ドキュメント
+
+- [Quickstart](https://e2e.com/docs/quickstart): 「Set up manually」の節。`e2e init` が何を置くか。
+- [Core concepts](https://e2e.com/docs/core-concepts): 全体像。ゴール（agent）、アサーション、ロケータの関係。この章では流し読みで構いません。
+- [CLI リファレンス](https://e2e.com/docs/reference/cli): `e2e init` と `e2e run` の引数（「Positional arguments」の節を中心に）。
+- オフライン参照・CLI 補足: 同じドキュメントは `node_modules/e2e/docs/` にも同梱されており、`npx e2e guide running` で同梱スキルの実行ガイドを端末から直接読めます（`npx e2e guide` でトピック一覧）。
+
+## 自分でやってみる
+
+`tests/01-setup-and-first-run/todos-opens.e2e.ts` を新しく作り、次を満たすテストを書いてください。
+
+1. `/todos` を開きます。
+2. URL が `/todos` になっていることを `expect(browser).toHaveURL('/todos')` で確認します。
+3. 見出し「Todos」が表示されていることを `expect(screen.getByRole('heading', 'Todos', { level: 1 })).toBeVisible()` で確認します（URL と `body` だけでは、別のアプリやエラーページでも通ってしまうためです）。
+
+`npx e2e run tests/01-setup-and-first-run` で 2 つのテストが通れば合格です。詰まったらページ下部の「解答例を見る」を開いて確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `NO_TESTS` | ファイル名が `*.e2e.ts` でない、または `tests/` の外に置いた | `tests/01-setup-and-first-run/<名前>.e2e.ts` に置く |
+| `APP_UNREACHABLE` | `APP_URL` の指す先にアプリがいない | URL を確認する。公開 URL なら `APP_URL` を外す |
+| `NODE_UNSUPPORTED` | Node.js / Bun のバージョンが要件外（23 系は対象外） | Node.js 24.8 以上（または Node.js 22 系の 22.22.3 以上）、あるいは Bun 1.4.3 以上へ切り替える |
+| `MODEL_UNAVAILABLE` | `agent` フィクスチャを使ったが、選んだエージェントに必要なパッケージ・モデル・判定手段が無い（`ai` パッケージの未導入、`agents` や `model` の未設定、アカウント未提供モデルの指定、カスタム executor の判定手段不足など） | この章では `agent` を使わない。使うときは `ai` パッケージとモデルを設定・変更するか、`agents` のエントリにモデルなしで ACP の `executor` を置く。詳細は[第 06 章](/chapters/06-agent-steps/)や[エラーコード逆引き](/errors/)で確認する |
+| `:行番号` を付けたら `NO_TESTS` になる | 指定した行が `test(` の行でない（上の行を編集してずれた） | `test(` の行番号を数え直す。`NO_TESTS` のメッセージにテストのある行が出る |
+
+## まとめ
+
+- プロジェクトは `package.json`（版の管理）、`e2e.config.ts`（どこで何をテストするか）、`tests/**/*.e2e.ts`（テスト本体）でできています。
+- `npx e2e run <ディレクトリ>` で章ごとに、`<ファイル>:<行>` でテスト 1 つだけ実行できます。
+- 結果は `.e2e/report.json`（機械向け）と `.e2e/results/<テスト>/trace.md`（人間向け）に残ります。
+- 失敗ブロックは「エラーコード → アプリのログ → trace」の順に読み、行は `Failed` 行と trace.md の `Look at:` で確かめます。
+
+次の[第 02 章: ロケータ](/chapters/02-locators/)では、`body` のような雑な指定ではなく、「"Add" というボタン」「"New todo" という入力欄」のように画面の部品を正確に指す方法を学びます。

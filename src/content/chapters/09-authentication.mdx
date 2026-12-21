@@ -1,0 +1,332 @@
+---
+chapterNumber: "09"
+order: 9
+part: "part-1"
+title: "認証と秘密情報"
+summary: "test.setup でログインセッションを 1 回だけ保存・復元し、credentials と secrets のハンドルで秘密情報をログやモデルから隔離します。"
+modelRequirement: "none"
+estimatedMinutes: 25
+prerequisites:
+  - "第 05 章までを終えていること"
+solutionFiles:
+  - filename: "todos-signed-in.e2e.ts"
+    lang: "ts"
+    sourcePath: "09-authentication/todos-signed-in.e2e.ts"
+---
+
+## この章で分かること
+
+- **setup テストで 1 回だけ**ログインし、保存したセッションを他のテストで復元する仕組み。
+- `credentials` に宣言したパスワードを**ハンドル**として扱い、テストコードから値を取り出せないようにする仕組み（trace やレポートでの伏せ字と、伏せ字にならない経路）。
+- パスワード以外の秘密情報（API キーなど）を扱う `secrets` と、環境変数での上書き・関数プロバイダの使い分け。
+
+## 前提
+
+- [第 05 章](/chapters/05-app-and-browser/)までを終えていること。
+- モデルは不要です（第 06〜08 章を飛ばしてもこの章は進められます）。
+
+## 一緒にやってみる
+
+### 1. アカウントを config に宣言する
+
+`my-e2e-hands-on/e2e.config.ts` に `credentials` を足します。
+
+```ts
+// e2e.config.ts（抜粋）
+  credentials: {
+    alice: { username: 'alice', password: 'password123' },
+  },
+```
+
+練習用アプリのアカウントは公開されているものなので値を直書きしていますが、実務では必ず環境変数から読みます（config に値を書かずに `E2E_USER_*` の環境変数から読む書き方は第 6 節で扱います）。
+
+```ts
+    alice: { username: 'alice', password: process.env.ALICE_PASSWORD ?? '' },
+```
+
+config の読み込み時にパスワードが検査され、6 文字未満（未設定を含む）だと `INVALID_CONFIG` で止まります。「設定し忘れたまま走る」ことがありません。また、`password`（および `secrets` の各項目）は文字列だけでなく `() => vault.read(...)` のような関数も受け付け、環境変数に平文を置かずに秘密ストアから実行時取得することもできます。ただし、関数で返した値が伏せ字になるのは最初の fill 以降です。アプリが fill の前に値を表示しうるなら、文字列で書きます。
+
+### 2. setup テストでサインインして保存する
+
+`tests/09-authentication/auth.setup.e2e.ts` を作ります。
+
+```ts title="tests/09-authentication/auth.setup.e2e.ts"
+import { test } from '@e2e-dev/web';
+import { credentials, expect } from 'e2e';
+
+// セッションを 1 回だけ作る setup テスト。session: 'alice' を使うテストの前に自動で走る。
+test.setup('sign in as alice', { sessions: ['alice'] }, async ({ app, screen, session, browser }) => {
+  const alice = credentials.user('alice');
+
+  await app.open('/login');
+  await screen.getByLabel('Username').fill(alice.username);
+  await screen.getByLabel('Password').fill(alice.password); // Secret: trace やレポートでは伏せ字になる
+  await screen.getByRole('button', 'Sign in').tap();
+
+  // save の前に、サインインできたことを必ず確かめる
+  await expect(browser).toHaveURL('/todos');
+  await expect(screen.getByText('Signed in as alice')).toBeVisible();
+
+  await session.save('alice');
+});
+```
+
+**観察ポイント**
+
+- `test.setup` は `test` の特別な形で、`sessions: ['alice']` で「`alice` という名前のセッションを保存する」と宣言し、本体で `session.save('alice')` を必ず 1 回呼びます。宣言と保存が食い違うと `SESSION_CONTRACT` で失敗します。
+- `credentials.user('alice')` が返す `password` は文字列ではなく **`Secret`** です。`.value` のような取り出し口はありません。渡せる先は `fill(...)` と、第 06 章のエージェントステップ（`agent.act` や `agent.assert` など）の `params` の 2 つだけです（エンジンオプションに渡したい値は `credentials` ではなく第 5 節の `secrets.get()` を使います）。
+- `session.save()` は「サインインできたか」を検査しません。保存の前に URL やヘッダーの文字で必ず確認してください。失敗したまま保存すると、依存する全テストが分かりにくい形で失敗します。
+
+### 3. セッションを使う
+
+`tests/09-authentication/billing.e2e.ts` を作ります。
+
+```ts title="tests/09-authentication/billing.e2e.ts"
+import { describe, test } from '@e2e-dev/web';
+import { expect } from 'e2e';
+
+describe('billing', () => {
+  describe('signed in', { session: 'alice' }, () => {
+    test('opens without the sign-in form', async ({ app, browser, screen }) => {
+      await app.open('/settings/billing');
+
+      await expect(browser).toHaveURL('/settings/billing');
+      await expect(screen.getByText('Signed in as alice')).toBeVisible();
+      await expect(screen.getByRole('status')).toHaveText('Current plan: Free');
+    });
+
+    test('upgrades to Pro', async ({ app, screen }) => {
+      const upgrade = screen.getByRole('button', 'Upgrade to Pro');
+      const dialog = screen.getByRole('dialog');
+
+      await app.open('/settings/billing');
+      await upgrade.tap();
+      await dialog.waitFor();
+      await dialog.getByRole('button', 'Confirm').tap();
+
+      await expect(dialog).toBeHidden();
+      await expect(screen.getByRole('status')).toContainText('Pro');
+      await expect(upgrade).toBeHidden();
+    });
+  });
+
+  test('without a session, billing redirects to login', async ({ app, browser }) => {
+    await app.open('/settings/billing');
+
+    await expect(browser).toHaveURL('/login');
+  });
+});
+```
+
+```bash
+npx e2e run tests/09-authentication
+```
+
+```text
+ ✓ |web| tests/09-authentication/auth.setup.e2e.ts (1 test)
+ ✓ |web| tests/09-authentication/billing.e2e.ts (3 tests)
+      Tests  4 passed (4)
+```
+
+**観察ポイント**
+
+- `{ session: 'alice' }` を付けたテストは、保存された cookie・localStorage・IndexedDB を持った状態で始まります。ページは開かれていないので、最初に `app.open` します。
+- `describe` に付ければ、その中の全テストに効きます。3 つ目のテストは `{ session: 'alice' }` の付いた `describe` の外にあるので、未ログインのまま `/login` に飛ばされます。
+- 2 つのテストが**同じセッション**を復元しますが、ブラウザ側の状態は互いに影響しません。復元は「保存時点のコピー」から始まるからです。
+- 必要な setup テストは、ディレクトリ単位の実行でも、`:行番号` で 1 つだけ選んだときでも自動で先に走ります。
+
+#### サーバー側の状態は共有される
+
+保存セッションに入るのは cookie、localStorage、IndexedDB だけで、サーバーや DB の状態は入りません（公式の [Authentication](https://e2e.com/docs/authentication) の「Session rules」）。練習用アプリは、プランや todo を `sid` cookie ごとにサーバー側へ保存しています。そのため、同じ保存セッションを復元したテスト同士は、サーバー側の状態も共有します。
+
+たとえば `upgrades to Pro` の後に同じ `sid` で開けば、プランは Pro のままです。ログイン状態も同じで、同じ `sid` を使うクライアントの 1 つがサインアウトすると、もう一方のログインも外れます（練習用アプリの `/api/logout` の後、同じ `sid` の `/api/me` が `{"username":null}` になることを確認しました）。
+
+上の `billing.e2e.ts` が通るのは、同じファイルのテストが既定では上から順に 1 つのワーカーで走り、`Current plan: Free` の確認が先に済むからです。別のファイルにも `session: 'alice'` でプランを上げるテストがあると、実行の順序しだいで、後に走った方が `Current plan: Free` の確認や `Upgrade to Pro` ボタンの操作で失敗します。
+
+そこでこの教材では、**ほかのテストと同じ状態を取り合うテストは、保存セッションを共有しない**ことにしています。これは e2e の決まりではなく、上の公式の仕様と練習用アプリの作りから導いた指針です。上の `billing.e2e.ts` と[第 10 章](/chapters/10-api-testing/)の `signed-in-api.e2e.ts` は、どちらも `session: 'alice'` のまま状態を変えています（`signed-in-api.e2e.ts` では追加した todo をフィクスチャの後片付けで消しています）。再試行の無い実行で `billing.e2e.ts` も通るのは、変える状態（プランと todo）が重ならず、同じファイルの中では順に走るからです（再試行のときの注意は、方法 2 の後に書いています）。状態を読むだけのテストも、これまでどおり `session: 'alice'` で構いません。`sid` を分ける方法は 2 つあります。
+
+**方法 1: テストの中で自分でサインインする。** テストは新しいブラウザコンテキストで始まるので、`sid` も新しくなります。章末の演習の解答例もこの形です。
+
+```ts
+import { credentials, describe, expect, test } from 'e2e';
+
+describe('billing upgrade with its own session', () => {
+  test('upgrades to Pro on its own sid', async ({ app, screen }) => {
+    const alice = credentials.user('alice');
+    const upgrade = screen.getByRole('button', 'Upgrade to Pro');
+    const dialog = screen.getByRole('dialog');
+
+    await app.open('/login');
+    await screen.getByLabel('Username').fill(alice.username);
+    await screen.getByLabel('Password').fill(alice.password);
+    await screen.getByRole('button', 'Sign in').tap();
+    // サインインが終わるのを待ってから次へ進む。待たないと次の app.open と競合する
+    await screen.getByText('Signed in as alice').waitFor();
+
+    await app.open('/settings/billing');
+    await upgrade.tap();
+    await dialog.waitFor();
+    await dialog.getByRole('button', 'Confirm').tap();
+
+    // 自分の sid なので、プランを変えてもほかのテストの sid には影響しない
+    await expect(dialog).toBeHidden();
+    await expect(screen.getByRole('status')).toContainText('Pro');
+    await expect(upgrade).toBeHidden();
+  });
+});
+```
+
+**方法 2: 別の名前のセッションを保存する setup を足す。** setup ごとにサインインし直すので、`sid` が分かれます。セッション名は `/^[A-Za-z0-9_.-]{1,128}$/` に合えば自由に付けられます（[test リファレンス](https://e2e.com/docs/reference/test)の `sessions`）。1 つの名前を宣言できる setup は 1 つだけなので、`alice` の setup とは別に作ります。この章の時点では作成任意ですが、[第 14 章](/chapters/14-coding-agents-mcp-bug-bash/)の解答例はこの setup ファイルを使います。
+
+```ts title="tests/09-authentication/billing.setup.e2e.ts"
+import { test } from '@e2e-dev/web';
+import { credentials, expect } from 'e2e';
+
+// プランを変えるテスト用のセッション。alice とは別にサインインするので sid が分かれる
+test.setup('sign in as alice for billing', { sessions: ['alice-billing'] }, async ({ app, screen, session, browser }) => {
+  const alice = credentials.user('alice');
+
+  await app.open('/login');
+  await screen.getByLabel('Username').fill(alice.username);
+  await screen.getByLabel('Password').fill(alice.password);
+  await screen.getByRole('button', 'Sign in').tap();
+
+  // save の前に、サインインできたことを必ず確かめる
+  await expect(browser).toHaveURL('/todos');
+  await expect(screen.getByText('Signed in as alice')).toBeVisible();
+
+  await session.save('alice-billing');
+});
+```
+
+使う側には `{ session: 'alice-billing' }` を付けます。同じ名前を使うテスト同士はやはり `sid` を共有するので、状態を変えるテストが増えたら、セッションの名前も分けてください。
+
+再試行のときは注意が必要です。setup テストは 1 回の実行で 1 回だけ走り、保存したセッションはその実行の間ずっと使われます（公式の [CLI リファレンス](https://e2e.com/docs/reference/cli)の `--repeat-each`、[Authentication](https://e2e.com/docs/authentication)）。そのため、保存セッションを使うテストを再試行すると、2 回目も同じ `sid` から始まり、1 回目で変えた状態がそのまま残ります。手元でも、1 回目で Pro に上げたテストの 2 回目は、プランが Pro の状態から始まりました。CI では `retries` の既定が 1 なので、再試行でも同じ状態から始めたいテストは、試行のたびに新しくサインインする方法 1 を選んでください。
+
+セッションは 1 回の実行の間だけ有効で、メモリ上の鍵で暗号化されてディスクに置かれ、終了時に消されます。別の実行に持ち越されることはありません。
+
+### 4. 値はどこで伏せられるか
+
+`trace.md` の setup テストの Steps を見てください。
+
+```text
+3. ✓ `locator.fill` `getByLabel("Password")` (67ms)
+   - fill textbox "Password"
+```
+
+Username の fill は値が追えますが、Password の fill に値はありません。config に文字列で書いた値は最初から、関数で返した値は最初の fill 以降、モデルへのテキスト入力、trace、レポート、コンソール出力に出ると `<secret:alice.password>` に置き換えられます。
+
+第 06 章で学ぶ `agent.act` に渡す場合も同じです。
+
+```ts
+await agent.act('sign in with the given credentials', {
+  params: { username: alice.username, password: alice.password },
+});
+await expect(browser).toHaveURL('/todos');
+```
+
+`params.password` に渡すのは `alice.password` という名前の `Secret` です。モデルは名前を指定し、ランナーが実際の値を入力します。モデルが選んだ欄がパスワード欄でなければ拒否されます。
+
+ただし、置き換えが効かない経路があります。主なものは次のとおりです。詳しくは公式の Security ガイドの「[What can still leak](https://e2e.com/docs/security#what-can-still-leak)」を読んでください。
+
+- スクリーンショットで隠されるのはパスワード欄だけです。秘密を fill した後もスクリーンショットはモデルに渡るので、パスワードの表示切り替えなどで値が別の場所に出たり、普通の入力欄に秘密を入れたりすると、その値はモデルのプロバイダにも届きます。テストには本番で使わない専用の値を使ってください。
+- 置き換えが効くのは、書いたとおりの値だけではありません。JSON・HTML のエスケープやパーセントエンコードをした形、大文字小文字の違い（CSS の `text-transform` で見た目が変わった場合など）、空白を詰めた形も伏せられます。長さの上限で切られた文字列も、末尾が値の先頭部分（8 文字以上、16 文字未満の値なら半分）と一致すれば対象です（公式の [Security リファレンス](https://e2e.com/docs/reference/security)の「Redaction」）。それでも、アプリが値を加工して表示する（末尾 4 桁だけ出す等）と、その部分は残ります。秘密の入力は setup テストに閉じ込め、結果だけを確認する形にしてください。サインアウトのように保存セッションを共有できないテストだけは、パスワード欄への `fill` をそのテストの中で行います（演習を参照）。
+- 動画は何も隠さず、テキスト以外のダウンロードは届いたまま残ります。アプリの標準出力・標準エラーをそのまま書く `command.log` と、サインインでアプリが cookie に入れた値も置き換えの対象外です。秘密を入力したテストの成果物は、共有する前に確認してください。
+
+### 5. パスワード以外の秘密: `secrets`
+
+API キーやトークンのように、テスト中に入力する値やエンジンの認証オプションに渡す値は `secrets` に置きます。練習用アプリには該当する入力欄が無いので、書き方だけ示します。
+
+```ts
+// e2e.config.ts（抜粋）
+  secrets: {
+    'api-token': process.env.API_TOKEN ?? '',
+  },
+```
+
+```ts
+import { secrets } from 'e2e';
+
+await screen.getByLabel('API token').fill(secrets.get('api-token'));
+```
+
+`secrets.get()` は `credentials` のパスワードと同じ種類のハンドル（`Secret`）を返します。`credentials` と `secrets` は別の名前空間なので、`secrets.get('alice')` でパスワードは取れません。また、`web({ basicAuth: { username: 'staging', password: secrets.get('staging-password') } })` のように、対応するエンジンオプションにも `secrets.get()` を渡せます。
+
+### 6. 実行ごとに上書きする
+
+環境変数で config の値を差し替えられます。名前は大文字にして、英数字以外を `_` にしたものです。
+
+| config の項目 | 環境変数 |
+| --- | --- |
+| `credentials.alice.username` | `E2E_USER_ALICE_USERNAME` |
+| `credentials.alice.password` | `E2E_USER_ALICE_PASSWORD` |
+| `secrets['api-token']` | `E2E_SECRET_API_TOKEN` |
+
+```bash
+E2E_USER_ALICE_PASSWORD=wrongpass npx e2e run tests/09-authentication
+```
+
+これを実行すると setup テストが「サインインできたことの確認」で失敗し、`session: 'alice'` のテストは `setup-failed` としてスキップされます。`session.save()` の前に確認を置く理由がここで分かります。
+
+config に値を書かず、環境変数だけから読ませることもできます。アカウントの名前だけを残して値を `undefined` にすると、ユーザー名は `E2E_USER_ALICE_USERNAME` から、パスワードは `E2E_USER_ALICE_PASSWORD` から読まれます。
+
+```ts
+// e2e.config.ts（抜粋）
+  credentials: {
+    alice: undefined, // E2E_USER_ALICE_USERNAME と E2E_USER_ALICE_PASSWORD から読む
+  },
+```
+
+```bash
+E2E_USER_ALICE_USERNAME=alice E2E_USER_ALICE_PASSWORD=password123 npx e2e run tests/09-authentication
+```
+
+第 3 節と同じテストが通ります。環境変数は 2 つとも設定してください。どちらかが無いと config の読み込みで `INVALID_CONFIG` になり、テストは 1 つも走りません（終了コード 2）。ユーザー名が無いときの `INVALID_CONFIG` のメッセージは次のとおりです。
+
+```text
+credential "alice" has no username; set username or E2E_USER_ALICE_USERNAME
+```
+
+`alice: undefined` の行を消すと、環境変数を設定していても使われません。`credentials.user('alice')` が `AUTH_CREDENTIAL_UNAVAILABLE` で失敗します。config に名前があるアカウントだけが、環境変数から値を受け取ります。
+
+手元で `alice: undefined` に書き換えて試した場合は、章末の演習や以降の章・付録 A を環境変数なしでそのまま実行できるよう、`e2e.config.ts` を第 1 節の設定へ戻しておきます（そのまま残すと `E2E_USER_ALICE_*` を渡さない実行が `INVALID_CONFIG` で失敗します）。
+
+## 参考ドキュメント
+
+- [Authentication](https://e2e.com/docs/authentication)（公式ドキュメント）: 全部。
+- [test リファレンス](https://e2e.com/docs/reference/test): `test.setup`、`session`、`sessions` の節。
+- [Security](https://e2e.com/docs/security): 「How secrets stay out of the model」「What can still leak」。
+- [Security リファレンス](https://e2e.com/docs/reference/security): 「Secret fills」「Screenshots after a secret fill」「Sessions」。
+- [config リファレンス（credentials）](https://e2e.com/docs/reference/config#credentials): 値を `undefined` にして環境変数から読む書き方。
+- [Environment variables リファレンス](https://e2e.com/docs/reference/environment): `E2E_USER_<NAME>_USERNAME`、`E2E_USER_<NAME>_PASSWORD`、`E2E_SECRET_<NAME>` の名前の作り方。
+- オフライン補足: `npx e2e guide writing-tests` の「Sign-in sessions」。
+
+## 自分でやってみる
+
+`tests/09-authentication/todos-signed-in.e2e.ts` を作り、保存セッションは使わず `credentials.user('alice')` で自分でサインインする 2 つのテストを書いてください（サインアウトが同じ `sid` を使う他のテストを巻き込むため。理由は「3. セッションを使う」の説明のとおり）。
+
+1. サインイン後に `/todos` で todo を 1 件追加し、ヘッダーに "Signed in as alice" が出ていることと、追加した todo と残件数（`1 remaining`）を確認します。
+2. サインイン後に "Sign out" ボタンを押し、"Sign in" リンクが表示されるのを待ってから `/settings/billing` を開いたとき、`/login` に飛んで "Sign in" リンクが見えることを確認します。
+
+詰まったらページ下部の「解答例を見る」（`todos-signed-in.e2e.ts`）を確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `INVALID_CONFIG` でパスワード | 環境変数が未設定か 6 文字未満 | 6 文字以上の値を設定する |
+| `INVALID_CONFIG`: `has no username` | `alice: undefined` なのに `E2E_USER_ALICE_USERNAME` が無い | ユーザー名とパスワードの環境変数を両方設定する |
+| `SESSION_CONTRACT` | `sessions` の宣言と `session.save` が食い違う | 宣言した名前をちょうど 1 回ずつ save する |
+| `session: 'alice'` のテストが `skipped`（`setup-failed`） | setup テストが失敗した | setup の失敗ブロックを先に直す |
+| `COLLECTION_ERROR`: setup が `describe` の中 | `test.setup` はトップレベル限定 | `describe` の外に出す |
+| `POLICY_DENIED` で `toHaveValue` | パスワード欄の値を読もうとした | 欄の値ではなく、サインインの結果を確認する |
+
+## まとめ
+
+- サインインは `test.setup` で 1 回行い、`session.save` の前に成功を確認します。
+- 使う側には `{ session: '名前' }` を付けます。ブラウザの cookie / localStorage / IndexedDB が復元されるので、最初に `app.open` します。
+- `credentials.user(name).password` と `secrets.get(name)` はハンドルです。どちらも `fill` とエージェントステップの `params` に渡せ、エンジンオプションに宣言して渡せるのは `secrets.get(name)` だけです。
+- `credentials` の値を `undefined` にすると、`E2E_USER_<NAME>_USERNAME` と `E2E_USER_<NAME>_PASSWORD` から読みます。2 つとも設定します。
+- スクリーンショットで隠れるのはパスワード欄だけです。テスト専用の値を使い、秘密の入力は setup に閉じ込めます（保存セッションを共有できないテストは例外です）。
+
+次の[第 10 章: API テスト](/chapters/10-api-testing/)では、組み込みの `request` フィクスチャと値のマッチャーで API を直接検査します。この章で作ったセッションを API 側でも使う方法も扱います。

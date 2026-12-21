@@ -1,0 +1,82 @@
+{
+  "1bemvpkm86y": {
+    "reason": "equivalent: the extra first line 'Stryker was here!' is neither a heading, an id attribute nor an import, so anchorsOf and the import scan return the same results",
+    "where": "src/lib/official-docs.ts:122:27 [] -> [\"Stryker was here!\"]"
+  },
+  "1c3mx4kmm8i": {
+    "reason": "equivalent: pageAnchors is only called with a path that docsFileOf found in docs, so docs.get(file) is never undefined and the fallback never runs",
+    "where": "src/lib/official-docs.ts:100:33 '' -> 'Stryker was here!'"
+  },
+  "1coc3p8uywh": {
+    "reason": "equivalent: replacing inline code spans with 'Stryker was here!' adds no HTML start-tag id attribute",
+    "where": "src/lib/site-guards.ts:256:50 '' -> 'Stryker was here!'"
+  },
+  "1ez63tjvfxy": {
+    "reason": "equivalent: pushing 'Stryker was here!' for an opening fence line adds no heading, markdown link, HTML link, or id attribute",
+    "where": "src/lib/site-guards.ts:147:21 '' -> 'Stryker was here!'"
+  },
+  "1g15azg5nuq": {
+    "reason": "equivalent: at cursor === line.length, indexOf returns -1 for both comment and non-comment states and exits with the same text and inComment",
+    "where": "src/lib/site-guards.ts:99:10 cursor < line.length -> cursor <= line.length"
+  },
+  "1j5k34wvi4m": {
+    "reason": "equivalent: scope.end points to ')' closing arr.map(...) while offset points to '<' of <Code>, so they can never be equal",
+    "where": "src/lib/astro-ts-snippets.ts:434:7 offset < scope.end -> offset <= scope.end"
+  },
+  "1me7ckn94s8": {
+    "reason": "equivalent: replacing markdown images with 'Stryker was here!' contains no link brackets or parentheses, so MARKDOWN_LINK extracts identical hrefs",
+    "where": "src/lib/site-guards.ts:201:62 '' -> 'Stryker was here!'"
+  },
+  "1w63adl15cs": {
+    "reason": "equivalent: scope.start points to the identifier of arr.map(...) while offset points to '<' of <Code>, so they can never be equal",
+    "where": "src/lib/astro-ts-snippets.ts:433:7 scope.start < offset -> scope.start <= offset"
+  },
+  "1xqocj81dnb": {
+    "reason": "equivalent: reScanTemplateToken isTaggedTemplate true vs false does not change TemplateMiddle vs TemplateTail boundaries",
+    "where": "src/lib/astro-ts-snippets.ts:120:41 false -> true"
+  },
+  "203n2yyurnp": {
+    "reason": "equivalent: when templateBraceDepths is empty, pop returns undefined and writing index -1 does not alter length or pop results",
+    "where": "src/lib/astro-ts-snippets.ts:111:9 templateBraceDepths.length > 0 -> true"
+  },
+  "20b272nhszj": {
+    "reason": "equivalent: an unreadable notify comment adds the fallback's elements to the notified set; report tags always match name@x.y.z (parseTag), so the string 'Stryker was here!' never equals one",
+    "where": "scripts/lib/issue-sync.mjs:41:12 [] -> [\"Stryker was here!\"]"
+  },
+  "25vr6l2mcqu": {
+    "reason": "equivalent: pushing 'Stryker was here!' for a fenced body or closing line adds no heading, markdown link, HTML link, or id attribute",
+    "where": "src/lib/site-guards.ts:162:19 '' -> 'Stryker was here!'"
+  },
+  "2gkwdg61v01": {
+    "reason": "equivalent: the fallback stands in for an import the bundled docs lack and only feeds anchorsOf; a fallback text with no heading line and no id attribute, such as 'Stryker was here!', yields no anchors either way",
+    "where": "src/lib/official-docs.ts:111:65 '' -> 'Stryker was here!'"
+  },
+  "4a33cg0r59": {
+    "reason": "equivalent: replacing inline code spans with 'Stryker was here!' adds no markdown link or HTML link",
+    "where": "src/lib/site-guards.ts:200:48 '' -> 'Stryker was here!'"
+  },
+  "k52obsy421": {
+    "reason": "equivalent: an empty catch returns undefined, which flatMap keeps as one element of the notified set; report tags are always strings, so undefined never equals one",
+    "where": "scripts/lib/issue-sync.mjs:40:11 { return []; } -> {}"
+  },
+  "lvhogdybn4": {
+    "reason": "equivalent: array length is always >= 0, and empty templateBraceDepths behaves identically as explained for 203n2yyurnp",
+    "where": "src/lib/astro-ts-snippets.ts:111:9 templateBraceDepths.length > 0 -> templateBraceDepths.length >= 0"
+  },
+  "qle5wvkwec": {
+    "reason": "equivalent: searchSeq is an opaque monotonic token compared only with !==; decrementing produces equally unique values",
+    "where": "src/lib/search-controller.ts:211:5 searchSeq += 1 -> searchSeq -= 1"
+  },
+  "tjv9ajujlh": {
+    "reason": "equivalent: ts.createScanner skipTrivia true vs false yields the same non-trivia tokens and getTokenStart offsets",
+    "where": "src/lib/astro-ts-snippets.ts:96:5 false -> true"
+  },
+  "xqcikx7u2y": {
+    "reason": "equivalent: replacing script/style/comment blocks with 'Stryker was here!' adds no id attribute, a tag, or link tag",
+    "where": "scripts/lib/dist-links.mjs:48:43 '' -> 'Stryker was here!'"
+  },
+  "y78tp5fs6k": {
+    "reason": "equivalent: a notify marker whose tags is not an array adds the fallback's elements to the notified set; report tags always match name@x.y.z (parseTag), so the string 'Stryker was here!' never equals one",
+    "where": "scripts/lib/issue-sync.mjs:39:41 [] -> [\"Stryker was here!\"]"
+  }
+}

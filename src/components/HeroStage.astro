@@ -1,0 +1,651 @@
+---
+import { Code } from 'astro-expressive-code/components';
+import { PINNED_VERSIONS } from '../lib/release-lock';
+
+type TokenKind = 'muted' | 'primary' | 'strong' | 'accent' | 'pass' | 'agent';
+
+interface OutputToken {
+  text: string;
+  kind: TokenKind;
+}
+
+type OutputLine = OutputToken[];
+
+interface StageMode {
+  id: 'locator' | 'agent' | 'replay';
+  label: string;
+  filename: string;
+  metric: string;
+  mobileMetric?: string;
+  code: string;
+  terminalTitle: string;
+  terminalLines: OutputLine[];
+  traceTitle: string;
+  traceLines: OutputLine[];
+}
+
+const runHeaderVersion = ` e2e v${PINNED_VERSIONS.e2e}`;
+
+const todoAgentCode = `import { expect, test } from 'e2e';
+
+test('adds a todo with agent', { tags: ['agent'] }, async ({ app, screen, agent }) => {
+  await app.open('/todos');
+  await agent.act('Add a todo named {title}', {
+    params: { title: 'Buy milk' },
+  });
+
+  await expect(
+    screen.getByRole('checkbox', 'Buy milk'),
+  ).toBeVisible();
+});`;
+
+const modes: StageMode[] = [
+  {
+    id: 'locator',
+    label: 'ロケータ',
+    filename: 'tests/02-locators/todo.e2e.ts',
+    metric: '0 tokens',
+    mobileMetric: '0 tokens',
+    code: `import { expect, test } from 'e2e';
+
+test('adds a todo item', async ({ app, screen }) => {
+  await app.open('/todos');
+  await screen.getByLabel('New todo').fill('Buy milk');
+  await screen.getByRole('button', 'Add').tap();
+
+  await expect(
+    screen.getByRole('checkbox', 'Buy milk'),
+  ).toBeVisible();
+});`,
+    terminalTitle: '実行結果（出力例）',
+    terminalLines: [
+      [
+        { text: '$ ', kind: 'muted' },
+        { text: 'npx e2e run tests/02-locators/todo.e2e.ts', kind: 'primary' },
+      ],
+      [
+        { text: ' RUN ', kind: 'accent' },
+        { text: runHeaderVersion, kind: 'muted' },
+      ],
+      [
+        { text: ' ✓ ', kind: 'pass' },
+        { text: '|web|', kind: 'accent' },
+        { text: ' tests/02-locators/todo.e2e.ts ', kind: 'primary' },
+        { text: '(1 test) 920ms', kind: 'muted' },
+      ],
+      [
+        { text: ' Test Files  ', kind: 'muted' },
+        { text: '1 passed', kind: 'pass' },
+        { text: ' (1)', kind: 'muted' },
+      ],
+      [
+        { text: '      Tests  ', kind: 'muted' },
+        { text: '1 passed', kind: 'pass' },
+        { text: ' (1)', kind: 'muted' },
+      ],
+    ],
+    traceTitle: 'trace.md（読み方の例）',
+    traceLines: [
+      [
+        { text: 'step 1', kind: 'muted' },
+        { text: '  app.open(\'/todos\')', kind: 'primary' },
+        { text: ' -> ', kind: 'muted' },
+        { text: '140ms', kind: 'accent' },
+      ],
+      [
+        { text: 'step 2', kind: 'muted' },
+        { text: '  getByLabel(\'New todo\').fill(\'Buy milk\')', kind: 'primary' },
+        { text: ' -> ', kind: 'muted' },
+        { text: '18ms', kind: 'accent' },
+      ],
+      [
+        { text: 'step 3', kind: 'muted' },
+        { text: '  getByRole(\'button\', \'Add\').tap()', kind: 'primary' },
+        { text: ' -> ', kind: 'muted' },
+        { text: '24ms', kind: 'accent' },
+      ],
+      [
+        { text: 'step 4', kind: 'muted' },
+        { text: '  expect(checkbox \'Buy milk\').toBeVisible()', kind: 'primary' },
+        { text: ' -> ', kind: 'muted' },
+        { text: 'pass', kind: 'pass' },
+      ],
+    ],
+  },
+  {
+    id: 'agent',
+    label: 'AI Agent',
+    filename: 'tests/07-replay-cache/todo-agent.e2e.ts',
+    metric: '初回実行時の出力例',
+    code: todoAgentCode,
+    terminalTitle: '実行結果（初回記録時の出力例）',
+    terminalLines: [
+      [
+        { text: '$ ', kind: 'muted' },
+        { text: 'npx e2e run tests/07-replay-cache/todo-agent.e2e.ts', kind: 'primary' },
+      ],
+      [
+        { text: ' RUN ', kind: 'accent' },
+        { text: runHeaderVersion, kind: 'muted' },
+      ],
+      [
+        { text: ' ✓ ', kind: 'pass' },
+        { text: '|web|', kind: 'accent' },
+        { text: ' tests/07-replay-cache/todo-agent.e2e.ts ', kind: 'primary' },
+        { text: '(1 test) 3.4s', kind: 'muted' },
+      ],
+      [
+        { text: ' Test Files  ', kind: 'muted' },
+        { text: '1 passed', kind: 'pass' },
+        { text: ' (1)', kind: 'muted' },
+      ],
+      [
+        { text: '      Tests  ', kind: 'muted' },
+        { text: '1 passed', kind: 'pass' },
+        { text: ' (1)', kind: 'muted' },
+      ],
+      [
+        { text: '         AI  ', kind: 'muted' },
+        { text: '8.2k tokens · 3 model calls', kind: 'agent' },
+      ],
+      [
+        { text: '      Cache  ', kind: 'muted' },
+        { text: '1 missed', kind: 'strong' },
+      ],
+    ],
+    traceTitle: 'trace.md（読み方の例）',
+    traceLines: [
+      [
+        { text: 'act', kind: 'agent' },
+        { text: '     fill \'New todo\' -> tap button \'Add\'', kind: 'primary' },
+      ],
+      [
+        { text: 'expect', kind: 'accent' },
+        { text: '  checkbox \'Buy milk\' toBeVisible()', kind: 'primary' },
+        { text: ' -> ', kind: 'muted' },
+        { text: 'pass', kind: 'pass' },
+      ],
+      [
+        { text: 'cache', kind: 'strong' },
+        { text: '   後続の決定論 expect で記録を確認し、試行終了時に .e2e/cache/ へ保存', kind: 'muted' },
+      ],
+    ],
+  },
+  {
+    id: 'replay',
+    label: 'リプレイ',
+    filename: 'tests/07-replay-cache/todo-agent.e2e.ts',
+    metric: 'キャッシュヒット時の出力例',
+    code: todoAgentCode,
+    terminalTitle: '実行結果（キャッシュヒット時の出力例）',
+    terminalLines: [
+      [
+        { text: '$ ', kind: 'muted' },
+        {
+          text: 'npx e2e run tests/07-replay-cache/todo-agent.e2e.ts --strict-cache',
+          kind: 'primary',
+        },
+      ],
+      [
+        { text: ' RUN ', kind: 'accent' },
+        { text: runHeaderVersion, kind: 'muted' },
+      ],
+      [
+        { text: ' ✓ ', kind: 'pass' },
+        { text: '|web|', kind: 'accent' },
+        { text: ' tests/07-replay-cache/todo-agent.e2e.ts ', kind: 'primary' },
+        { text: '(1 test) 880ms', kind: 'muted' },
+      ],
+      [
+        { text: ' Test Files  ', kind: 'muted' },
+        { text: '1 passed', kind: 'pass' },
+        { text: ' (1)', kind: 'muted' },
+      ],
+      [
+        { text: '      Tests  ', kind: 'muted' },
+        { text: '1 passed', kind: 'pass' },
+        { text: ' (1)', kind: 'muted' },
+      ],
+      [
+        { text: '      Cache  ', kind: 'muted' },
+        { text: '1 replayed', kind: 'pass' },
+      ],
+    ],
+    traceTitle: 'trace.md（読み方の例）',
+    traceLines: [
+      [
+        { text: 'replay', kind: 'accent' },
+        { text: '  同一キー一致により記録済み操作を再生 (0 tokens)', kind: 'primary' },
+      ],
+      [
+        { text: 'expect', kind: 'accent' },
+        { text: '  checkbox \'Buy milk\' toBeVisible()', kind: 'primary' },
+        { text: ' -> ', kind: 'muted' },
+        { text: 'pass', kind: 'pass' },
+      ],
+      [
+        { text: 'strict', kind: 'muted' },
+        { text: '  未記録ステップはライブ実行、古い・壊れたキャッシュは REPLAY_STALE で停止', kind: 'muted' },
+      ],
+    ],
+  },
+];
+---
+
+<section class="hero-stage" aria-label="e2e テスト実行モードのプレビュー" data-hero-stage>
+  <div class="stage-topbar">
+    <div class="stage-tabs" role="tablist" aria-label="テスト実行モード">
+      {modes.map((mode, index) => (
+        <button
+          type="button"
+          role="tab"
+          id={`stage-tab-${mode.id}`}
+          aria-controls={`stage-panel-${mode.id}`}
+          aria-selected={index === 0 ? 'true' : 'false'}
+          tabindex={index === 0 ? '0' : '-1'}
+          class="stage-tab"
+          data-stage-tab={mode.id}
+        >
+          {mode.label}
+        </button>
+      ))}
+    </div>
+
+    <div class="stage-meta tabular-nums" aria-live="polite">
+      <span class="stage-filename" data-stage-filename>{modes[0].filename}</span>
+      <span class="stage-divider" aria-hidden="true">/</span>
+      <span class="stage-metric" data-stage-metric>{modes[0].metric}</span>
+    </div>
+  </div>
+
+  <div class="stage-panels">
+    {modes.map((mode, index) => (
+      <div
+        id={`stage-panel-${mode.id}`}
+        role="tabpanel"
+        aria-labelledby={`stage-tab-${mode.id}`}
+        class="stage-grid"
+        data-stage-panel={mode.id}
+        data-filename={mode.filename}
+        data-metric={mode.metric}
+        hidden={index !== 0}
+      >
+        <div class="stage-code-pane">
+          <div class="pane-header">
+            <span class="pane-label">テストコード</span>
+            <span class="pane-file-mobile">{mode.filename}</span>
+          </div>
+          <Code code={mode.code} lang="ts" frame="none" />
+        </div>
+
+        <div class="stage-output-pane">
+          <div class="stage-terminal">
+            <div class="pane-header">
+              <span class="pane-label">{mode.terminalTitle}</span>
+              {mode.mobileMetric && (
+                <span class="pane-metric-mobile tabular-nums">{mode.mobileMetric}</span>
+              )}
+            </div>
+            <div class="stage-terminal-pre">
+              {mode.terminalLines.map((line) => (
+                <div class="output-line">{line.map((tok) => <span class={`tok-${tok.kind}`}>{tok.text}</span>)}</div>
+              ))}
+            </div>
+          </div>
+
+          <div class="stage-trace">
+            <div class="pane-header">
+              <span class="pane-label">{mode.traceTitle}</span>
+            </div>
+            <div class="stage-trace-pre">
+              {mode.traceLines.map((line) => (
+                <div class="output-line">{line.map((tok) => <span class={`tok-${tok.kind}`}>{tok.text}</span>)}</div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    ))}
+  </div>
+</section>
+
+<style>
+  .hero-stage {
+    width: 100%;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    overflow: hidden;
+    text-align: left;
+  }
+
+  .stage-topbar {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-between;
+    gap: 1rem;
+    min-height: 46px;
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .stage-tabs {
+    display: flex;
+    align-items: stretch;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .stage-tab {
+    appearance: none;
+    border: 0;
+    border-right: 1px solid var(--border-hairline);
+    background-color: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    line-height: 1.4;
+    padding: 0.625rem 0.875rem;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: 1 1 0;
+    text-align: center;
+    transition: background-color 160ms var(--ease-precision), color 160ms var(--ease-precision);
+  }
+
+  .stage-tab:last-child {
+    border-right: 0;
+  }
+
+  .stage-tab:hover {
+    color: var(--text-primary);
+  }
+
+  .stage-tab[aria-selected="true"] {
+    background-color: var(--bg-elevated);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+  }
+
+  .stage-meta {
+    display: none;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+    padding-inline-end: 1rem;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .stage-filename {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .stage-metric {
+    flex-shrink: 0;
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .stage-divider {
+    flex-shrink: 0;
+    color: var(--border-hairline);
+  }
+
+  .stage-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 430px;
+  }
+
+  .stage-grid[hidden] {
+    display: none;
+  }
+
+  .stage-code-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .stage-code-pane :global(.expressive-code) {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    --ec-brdWd: 0px;
+    --ec-brdRad: 0px;
+    --ec-codePadBlk: 1rem;
+    --ec-codePadInl: 1rem;
+  }
+
+  .stage-code-pane :global(.expressive-code .frame) {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .stage-code-pane :global(.expressive-code pre) {
+    flex: 1 1 auto;
+    border: 0;
+    border-radius: 0;
+    margin: 0;
+  }
+
+  .stage-code-pane :global(.expressive-code .copy) {
+    display: none;
+  }
+
+  .stage-code-pane :global(.expressive-code :nth-child(1 of .ec-line) .code) {
+    padding-inline-end: 1rem;
+  }
+
+  .stage-output-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .stage-terminal {
+    display: flex;
+    flex-direction: column;
+    border-bottom: 1px solid var(--border-hairline);
+    flex: 1 1 auto;
+  }
+
+  .stage-trace {
+    display: flex;
+    flex-direction: column;
+    background-color: var(--bg-surface);
+    flex: 1 1 auto;
+  }
+
+  .pane-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.5rem 1rem;
+    border-bottom: 1px solid var(--border-hairline);
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  .pane-label {
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .pane-file-mobile,
+  .pane-metric-mobile {
+    min-width: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .stage-terminal-pre,
+  .stage-trace-pre {
+    margin: 0;
+    padding: 1rem;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    line-height: 1.65;
+    color: var(--text-primary);
+    overflow-x: auto;
+    tab-size: 2;
+  }
+
+  .output-line {
+    display: block;
+    white-space: pre;
+  }
+
+  .stage-trace-pre .output-line {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .tok-muted {
+    color: var(--text-muted);
+  }
+
+  .tok-primary {
+    color: var(--text-primary);
+  }
+
+  .tok-strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .tok-accent {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .tok-pass {
+    color: var(--semantic-pass);
+    font-weight: 600;
+  }
+
+  .tok-agent {
+    color: var(--semantic-agent);
+    font-weight: 600;
+  }
+
+  @media (min-width: 768px) {
+    .stage-tabs {
+      flex: 0 0 auto;
+    }
+
+    .stage-tab {
+      flex: 0 0 auto;
+      padding: 0.625rem 1.25rem;
+    }
+
+    .stage-tab:last-child {
+      border-right: 1px solid var(--border-hairline);
+    }
+
+    .stage-grid {
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      min-height: 364px;
+    }
+
+    .stage-code-pane {
+      border-bottom: 0;
+      border-right: 1px solid var(--border-hairline);
+    }
+  }
+
+  @media (min-width: 1024px) {
+    .stage-meta {
+      display: flex;
+    }
+
+    .pane-file-mobile,
+    .pane-metric-mobile {
+      display: none;
+    }
+  }
+</style>
+
+<script>
+  const stages = document.querySelectorAll<HTMLElement>('[data-hero-stage]');
+
+  for (const stage of stages) {
+    const tabs = Array.from(stage.querySelectorAll<HTMLButtonElement>('[data-stage-tab]'));
+    const panels = Array.from(stage.querySelectorAll<HTMLElement>('[data-stage-panel]'));
+    const filenameEl = stage.querySelector<HTMLElement>('[data-stage-filename]');
+    const metricEl = stage.querySelector<HTMLElement>('[data-stage-metric]');
+
+    const activate = (modeId: string, focusTab = false) => {
+      for (const tab of tabs) {
+        const selected = tab.dataset.stageTab === modeId;
+        tab.setAttribute('aria-selected', String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected && focusTab) {
+          tab.focus();
+        }
+      }
+
+      for (const panel of panels) {
+        const active = panel.dataset.stagePanel === modeId;
+        panel.hidden = !active;
+        if (active) {
+          if (filenameEl && panel.dataset.filename) {
+            filenameEl.textContent = panel.dataset.filename;
+          }
+          if (metricEl && panel.dataset.metric) {
+            metricEl.textContent = panel.dataset.metric;
+          }
+        }
+      }
+    };
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => {
+        if (tab.dataset.stageTab) {
+          activate(tab.dataset.stageTab);
+        }
+      });
+
+      tab.addEventListener('keydown', (event) => {
+        const currentIndex = tabs.indexOf(tab);
+        if (currentIndex === -1) return;
+
+        let nextIndex = -1;
+        if (event.key === 'ArrowRight') {
+          nextIndex = (currentIndex + 1) % tabs.length;
+        } else if (event.key === 'ArrowLeft') {
+          nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+        } else if (event.key === 'Home') {
+          nextIndex = 0;
+        } else if (event.key === 'End') {
+          nextIndex = tabs.length - 1;
+        }
+
+        if (nextIndex >= 0) {
+          event.preventDefault();
+          const nextId = tabs[nextIndex].dataset.stageTab;
+          if (nextId) {
+            activate(nextId, true);
+          }
+        }
+      });
+    }
+  }
+</script>

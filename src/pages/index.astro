@@ -1,0 +1,736 @@
+---
+import HeroStage from '../components/HeroStage.astro';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { getAllChapters, toChapterMeta } from '../lib/chapters';
+
+const entries = await getAllChapters();
+const chaptersMeta = entries.map(toChapterMeta);
+const resumePayload = JSON.stringify(
+  chaptersMeta.map((c) => ({
+    slug: c.slug,
+    order: c.order,
+    chapterNumber: c.chapterNumber,
+    part: c.part,
+  })),
+);
+
+const frameworkPillars = [
+  {
+    title: 'コードと AI のハイブリッド記述',
+    body: '安定した操作はアクセシビリティ重視のロケータで高速に検証し、文言や導線が変わりやすい手順だけ agent.act などの自然言語ステップを同じテスト内で併用できます。',
+  },
+  {
+    title: '記録した操作を CI でリプレイ',
+    body: '.e2e/cache/ に保存した記録を CI で共有できます。agent.act のリプレイに成功したステップでは、モデル呼び出しは 0 回です。',
+  },
+  {
+    title: 'API テスト・自律探索・MCP まで一貫対応',
+    body: '組み込みの request フィクスチャによる API 検証から、変更差分を対象にした e2e explore、コーディングエージェント向け MCP サーバーまで標準で統合されています。',
+  },
+];
+
+const stages = [
+  {
+    range: '環境セットアップ・第 00〜05 章',
+    name: '基礎と決定論テスト',
+    model: 'モデル不要',
+    summary:
+      '環境セットアップと TypeScript の最小文法から、ロケータ優先順、expect マッチャー、フィクスチャ、ネットワーク制御までを固めます。',
+    href: '/chapters/setup/',
+  },
+  {
+    range: '第 06〜08 章',
+    name: 'AI Agent とデバッグ',
+    model: 'AI モデル使用（第 08 章は一部のみ）',
+    summary:
+      'agent.act / assert / extract の使い分け、リプレイキャッシュによるゼロトークン再生、--step と trace.md 解析を実践します。',
+    href: '/chapters/06-agent-steps/',
+  },
+  {
+    range: '第 09〜11 章',
+    name: '設計と運用パターン',
+    model: '第 11 章で一部モデル使用',
+    summary:
+      '認証セッション再利用、組み込み request フィクスチャによる API テスト、Page Object とビジュアル回帰を習得します。',
+    href: '/chapters/09-authentication/',
+  },
+  {
+    range: '第 12〜16 章・付録 A',
+    name: 'CI・自動探索・MCP・外部連携・マルチセッション',
+    model: '第 12・15・16 章はモデル不要で完走可',
+    summary:
+      'HTML レポーターと CI 並列実行、e2e explore --changed-since、MCP run_code、外部サービス連携（services）、@e2e-dev/core によるマルチセッションと単体自動化、周辺エコシステムまで網羅します。',
+    href: '/chapters/12-ci-and-reporters/',
+  },
+];
+
+const connectionModes = [
+  {
+    mode: '既定の公開 URL',
+    env: '設定不要（既定）',
+    target: 'https://testing-sandbox.rymetry.workers.dev/',
+    useCase: '第 15 章を除く各章をローカルサーバー起動なしで試したいとき',
+  },
+  {
+    mode: '別 URL へ切替',
+    env: 'APP_URL=https://...',
+    target: '任意のステージング環境やローカル起動済みサーバー',
+    useCase: '独自デプロイ先や検証環境へテストを向けたいとき',
+  },
+  {
+    mode: 'ローカル起動連携',
+    env: 'APP_DIR=../testing-sandbox',
+    target: 'e2e が app.command で自動起動するローカルプロセス',
+    useCase: 'オフライン実行やバックエンド挙動を直接確認したいとき',
+  },
+];
+---
+
+<BaseLayout isHome={true}>
+  <section class="hero-section">
+    <div class="lab-container hero-inner">
+      <div class="hero-copy">
+        <h1 class="hero-h1">
+          <span class="hero-phrase">e2eフレームワークを利用した</span><span class="hero-phrase">コードとAIで、</span><span class="hero-phrase">壊れにくいE2Eを書く</span>
+        </h1>
+        <p class="hero-sub">
+          Playwright 基盤のコードテストと自然言語の AI ステップを組み合わせる e2e の実践ハンズオンです。
+        </p>
+        <div class="hero-action">
+          <a
+            id="hero-primary-cta"
+            href="/chapters/setup/"
+            class="lab-cta"
+            data-chapters-meta={resumePayload}
+          >
+            環境セットアップから始める →
+          </a>
+        </div>
+      </div>
+
+      <HeroStage />
+    </div>
+  </section>
+
+  <!-- What & Why: e2e Framework Overview -->
+  <section class="home-section lab-container" aria-labelledby="what-is-e2e-heading">
+    <div class="framework-intro">
+      <h2 id="what-is-e2e-heading" class="lab-heading">e2e フレームワークとは</h2>
+      <p class="framework-lead">
+        <a
+          href="https://e2e.com"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="lab-link"
+        >
+          e2e（e2e.com）
+        </a>
+        は、e2e inc. が開発するオープンソースの E2E テストフレームワークです。従来のセレクタ保守の負担が大きいスクリプト一辺倒でも、毎回トークンを消費して結果がぶれやすい AI 一辺倒でもなく、コードテストの再現性と AI の柔軟さを 1 つのテストスイートに統合します。
+      </p>
+    </div>
+
+    <div class="framework-pillars">
+      {frameworkPillars.map((pillar) => (
+        <div class="framework-pillar">
+          <h3 class="framework-pillar-title">{pillar.title}</h3>
+          <p class="framework-pillar-body">{pillar.body}</p>
+        </div>
+      ))}
+    </div>
+  </section>
+
+  <!-- 5:7 Asymmetric Editorial Value Section -->
+  <section class="home-section lab-container" aria-labelledby="value-heading">
+    <div class="editorial-split">
+      <div class="editorial-lead">
+        <h2 id="value-heading" class="lab-heading">このサイトで身につくこと</h2>
+        <p class="editorial-intro">
+          決定論的なロケータ設計を土台に、必要な箇所だけ AI Agent とリプレイキャッシュを組み合わせる実務の判断軸を段階的に習得します。
+        </p>
+
+        <figure class="architecture-figure" aria-label="e2e テスト実行フローの図解">
+          <svg
+            viewBox="0 0 520 224"
+            width="520"
+            height="224"
+            class="architecture-svg"
+            role="img"
+            aria-label="ロケータ、AI Agent、リプレイキャッシュ、CI レポートの連携図"
+          >
+            <rect
+              x="0.5"
+              y="0.5"
+              width="519"
+              height="223"
+              rx="5"
+              fill="var(--bg-elevated)"
+              stroke="var(--border-hairline)"
+            />
+            <line x1="0" y1="38" x2="520" y2="38" stroke="var(--border-hairline)" />
+            <text
+              x="16"
+              y="24"
+              fill="var(--text-muted)"
+              font-family="IBM Plex Mono, monospace"
+              font-size="14"
+            >
+              e2e execution pipeline
+            </text>
+
+            <!-- Grid guides -->
+            <line x1="260" y1="38" x2="260" y2="224" stroke="var(--border-hairline)" stroke-dasharray="3 3" />
+            <line x1="0" y1="131" x2="520" y2="131" stroke="var(--border-hairline)" stroke-dasharray="3 3" />
+
+            <!-- Node 1: Locator -->
+            <circle cx="28" cy="84" r="6" fill="var(--accent)" />
+            <text x="44" y="80" fill="var(--text-primary)" font-family="IBM Plex Sans JP, sans-serif" font-size="14" font-weight="600">
+              決定論ロケータ
+            </text>
+            <text x="44" y="102" fill="var(--text-muted)" font-family="IBM Plex Mono, monospace" font-size="14">
+              0 tokens / 高速
+            </text>
+
+            <!-- Arrow 1 -> 2 -->
+            <path d="M244 84 H268" stroke="var(--text-muted)" stroke-width="1.25" />
+            <path d="M264 80 L269 84 L264 88" fill="none" stroke="var(--text-muted)" stroke-width="1.25" />
+
+            <!-- Node 2: AI Agent -->
+            <circle cx="288" cy="84" r="6" fill="var(--semantic-agent)" />
+            <text x="304" y="80" fill="var(--text-primary)" font-family="IBM Plex Sans JP, sans-serif" font-size="14" font-weight="600">
+              AI Agent ステップ
+            </text>
+            <text x="304" y="102" fill="var(--text-muted)" font-family="IBM Plex Mono, monospace" font-size="14">
+              act / assert / extract
+            </text>
+
+            <!-- Node 3: Replay Cache -->
+            <circle cx="28" cy="177" r="6" fill="var(--accent)" />
+            <text x="44" y="173" fill="var(--text-primary)" font-family="IBM Plex Sans JP, sans-serif" font-size="14" font-weight="600">
+              リプレイキャッシュ
+            </text>
+            <text x="44" y="195" fill="var(--text-muted)" font-family="IBM Plex Mono, monospace" font-size="14">
+              --strict-cache
+            </text>
+
+            <!-- Arrow 3 -> 4 -->
+            <path d="M244 177 H268" stroke="var(--text-muted)" stroke-width="1.25" />
+            <path d="M264 173 L269 177 L264 181" fill="none" stroke="var(--text-muted)" stroke-width="1.25" />
+
+            <!-- Node 4: CI & Trace -->
+            <circle cx="288" cy="177" r="6" fill="var(--text-primary)" />
+            <text x="304" y="173" fill="var(--text-primary)" font-family="IBM Plex Sans JP, sans-serif" font-size="14" font-weight="600">
+              CI 並列・HTML 報告
+            </text>
+            <text x="304" y="195" fill="var(--text-muted)" font-family="IBM Plex Mono, monospace" font-size="14">
+              trace.md / e2e report
+            </text>
+          </svg>
+        </figure>
+      </div>
+
+      <div class="editorial-points">
+        <div class="editorial-row">
+          <h3 class="editorial-row-title">コード未経験から実務レベルへ</h3>
+          <p class="editorial-row-body">
+            まず環境セットアップで最初のテストを動かし、TypeScript に不安がある方は第 00 章で async/await と型注釈の最小限を押さえてから進めます。TypeScript 経験者は第 00 章をスキップして、第 01 章から直接始められます。
+          </p>
+        </div>
+
+        <div class="editorial-row">
+          <h3 class="editorial-row-title">Testing Sandbox でローカル構築なし開始</h3>
+          <p class="editorial-row-body">
+            Todo・認証・API に加え、フォーム・UI コントロール・ファイル送信・iframe・ネットワーク遅延などの練習画面を備えた Testing Sandbox を公開しています。訪問者ごとにセッションが独立し、Reset session ボタンでいつでも初期化できます。
+          </p>
+        </div>
+
+        <div class="editorial-row">
+          <h3 class="editorial-row-title">AI モデルなしでも実務範囲まで習得</h3>
+          <p class="editorial-row-body">
+            第 00〜05 章の基礎に加えて、第 08 章のデバッグ、第 09〜10 章の認証と API、第 11 章のページオブジェクトとビジュアル比較、第 12 章の CI、第 15〜16 章の外部サービス連携とマルチセッションまで API キーなしで学べます。AI モデルを使う場合は、第 06 章から AI Agent とリプレイキャッシュへ自然に接続します（<a href="/curriculum/#no-model-path" class="lab-link">モデル不要の学習経路</a>）。
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4-Stage Curriculum Summary -->
+  <section class="home-section lab-container" aria-labelledby="stages-heading">
+    <div class="section-header-row">
+      <h2 id="stages-heading" class="lab-heading">4 つのステージで進むカリキュラム</h2>
+      <a href="/curriculum/" class="lab-link section-all-link">カリキュラム一覧を見る →</a>
+    </div>
+
+    <div class="stage-summary-list">
+      {stages.map((stage) => (
+        <div class="stage-summary-row">
+          <div class="stage-summary-meta">
+            <span class="stage-range tabular-nums">{stage.range}</span>
+            <span class="stage-model">{stage.model}</span>
+          </div>
+          <div class="stage-summary-main">
+            <h3 class="stage-summary-title">
+              <a href={stage.href} class="stage-summary-link">{stage.name}</a>
+            </h3>
+            <p class="stage-summary-desc">{stage.summary}</p>
+          </div>
+          <span class="stage-summary-arrow" aria-hidden="true">→</span>
+        </div>
+      ))}
+    </div>
+  </section>
+
+  <!-- Practice App 3-Mode Connection Table -->
+  <section class="home-section lab-container" aria-labelledby="practice-app-heading">
+    <div class="section-header-row">
+      <h2 id="practice-app-heading" class="lab-heading">練習用アプリ Testing Sandbox の 3 つの接続モード</h2>
+      <a href="/chapters/setup/" class="lab-link section-all-link">セットアップ手順を見る →</a>
+    </div>
+
+    <p class="section-note">
+      公開練習用アプリ
+      <a
+        href="https://testing-sandbox.rymetry.workers.dev/"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="lab-link"
+      >
+        Testing Sandbox
+      </a>
+      （ソースコード:
+      <a
+        href="https://github.com/rymetry/testing-sandbox"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="lab-link"
+      >
+        github.com/rymetry/testing-sandbox
+      </a>
+      ）は訪問者ごとにセッションが独立しており、画面上の Reset session ボタンや API から状態を戻せます。Todo・認証・API に加え、フォーム・UI コントロール・ファイル・iframe・ネットワーク遅延などの画面を環境変数だけで 3 通りの接続先から試せます。第 15 章の実習にはローカルの Testing Sandbox が必要です。
+    </p>
+
+    <div class="table-scroll">
+      <table class="lab-table">
+        <thead>
+          <tr>
+            <th>接続モード</th>
+            <th>環境変数・設定</th>
+            <th>接続先</th>
+            <th>主な用途</th>
+          </tr>
+        </thead>
+        <tbody>
+          {connectionModes.map((row) => (
+            <tr>
+              <td class="cell-strong">{row.mode}</td>
+              <td class="cell-mono">{row.env}</td>
+              <td class="cell-mono">{row.target}</td>
+              <td>{row.useCase}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</BaseLayout>
+
+<style>
+  .hero-section {
+    margin-top: calc(-1 * var(--header-height));
+    padding-top: calc(var(--header-height) + clamp(1.25rem, 3vw, 2rem));
+    padding-bottom: 3rem;
+    background: radial-gradient(
+      ellipse 80% 70% at 50% 0%,
+      rgba(29, 95, 214, 0.06) 0%,
+      transparent 70%
+    );
+  }
+
+  :global([data-theme="dark"]) .hero-section {
+    background: radial-gradient(
+      ellipse 80% 70% at 50% 0%,
+      rgba(96, 165, 250, 0.1) 0%,
+      transparent 70%
+    );
+  }
+
+  .hero-inner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .hero-copy {
+    width: 100%;
+    max-width: 66rem;
+    text-align: center;
+    margin-bottom: 1.75rem;
+  }
+
+  .hero-h1 {
+    margin: 0 0 0.875rem;
+    font-size: clamp(1.625rem, 3.6vw, 3.125rem);
+    font-weight: 700;
+    line-height: 1.22;
+    letter-spacing: -0.03em;
+    color: var(--text-primary);
+    text-wrap: balance;
+  }
+
+  .hero-phrase {
+    display: inline-block;
+  }
+
+  .hero-sub {
+    margin: 0 auto 1.375rem;
+    max-width: 56ch;
+    font-size: var(--text-body);
+    line-height: 1.65;
+    color: var(--text-muted);
+  }
+
+  .hero-action {
+    display: flex;
+    justify-content: center;
+  }
+
+  .home-section {
+    padding-top: 4rem;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .home-section + .home-section {
+    margin-top: 4rem;
+  }
+
+  /* What & Why: e2e Framework Overview */
+  .framework-intro {
+    margin-bottom: 2rem;
+  }
+
+  .framework-intro h2 {
+    margin: 0 0 0.875rem;
+  }
+
+  .framework-lead {
+    margin: 0;
+    max-width: 65ch;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+  }
+
+  .framework-pillars {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.75rem 2.25rem;
+  }
+
+  .framework-pillar {
+    border-top: 1px solid var(--border-hairline);
+    padding-top: 1.125rem;
+  }
+
+  .framework-pillar-title {
+    margin: 0 0 0.5rem;
+    font-size: var(--text-body);
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .framework-pillar-body {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+  }
+
+  /* 5:7 Asymmetric Editorial Split */
+  .editorial-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2.5rem;
+  }
+
+  .editorial-lead h2 {
+    margin: 0 0 0.875rem;
+  }
+
+  .editorial-intro {
+    margin: 0 0 1.5rem;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    max-width: 46ch;
+  }
+
+  .architecture-figure {
+    margin: 0;
+  }
+
+  .architecture-svg {
+    width: 100%;
+    max-width: 520px;
+    height: auto;
+    display: block;
+  }
+
+  .editorial-points {
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .editorial-row {
+    padding-block: 1.5rem;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .editorial-row-title {
+    margin: 0 0 0.5rem;
+    font-size: var(--text-body);
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .editorial-row-body {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    max-width: 60ch;
+  }
+
+  /* 4-Stage Summary (Stretched-Link Pattern) */
+  .section-header-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem 1.5rem;
+    margin-bottom: 1.5rem;
+  }
+
+  .section-header-row h2 {
+    margin: 0;
+  }
+
+  .section-all-link {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .stage-summary-list {
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .stage-summary-row {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.625rem 1.5rem;
+    padding: 1.25rem 0.75rem;
+    border-bottom: 1px solid var(--border-hairline);
+    align-items: center;
+    transition: background-color 160ms var(--ease-precision);
+  }
+
+  .stage-summary-row:hover {
+    background-color: var(--bg-surface);
+  }
+
+  .stage-summary-row:has(.stage-summary-link:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    background-color: var(--bg-surface);
+  }
+
+  .stage-summary-meta {
+    grid-column: 1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.875rem;
+    font-size: var(--text-sm);
+  }
+
+  .stage-range {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .stage-model {
+    color: var(--text-muted);
+  }
+
+  .stage-summary-main {
+    grid-column: 1;
+    min-width: 0;
+  }
+
+  .stage-summary-title {
+    margin: 0 0 0.375rem;
+    font-size: var(--text-body);
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .stage-summary-link {
+    color: inherit;
+    text-decoration: none;
+    transition: color 160ms var(--ease-precision);
+  }
+
+  .stage-summary-link::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  .stage-summary-link:focus-visible {
+    outline: none;
+  }
+
+  .stage-summary-row:hover .stage-summary-link {
+    color: var(--accent);
+  }
+
+  .stage-summary-desc {
+    margin: 0;
+    font-size: var(--text-body);
+    color: var(--text-muted);
+    max-width: 60ch;
+  }
+
+  .stage-summary-arrow {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    font-size: var(--text-body);
+    font-weight: 600;
+    color: var(--text-muted);
+    justify-self: end;
+    transition: color 160ms var(--ease-precision), transform 160ms var(--ease-precision);
+  }
+
+  .stage-summary-row:hover .stage-summary-arrow {
+    color: var(--accent);
+    transform: translateX(3px);
+  }
+
+  /* Practice App Table */
+  .section-note {
+    margin: 0 0 1.25rem;
+    max-width: 65ch;
+    color: var(--text-muted);
+  }
+
+  .table-scroll {
+    width: 100%;
+    overflow-x: auto;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .lab-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--text-sm);
+    line-height: 1.55;
+  }
+
+  .lab-table thead {
+    background-color: var(--bg-surface);
+  }
+
+  .lab-table th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--text-primary);
+    padding: 0.75rem 0.875rem;
+    border-bottom: 1px solid var(--border-hairline);
+    white-space: nowrap;
+  }
+
+  .lab-table td {
+    padding: 0.875rem;
+    border-bottom: 1px solid var(--border-hairline);
+    color: var(--text-primary);
+    vertical-align: top;
+  }
+
+  .cell-strong {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .cell-mono {
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+  }
+
+  @media (min-width: 768px) {
+    .framework-pillars {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  @media (min-width: 960px) {
+    .editorial-split {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      gap: 3.5rem;
+      align-items: start;
+    }
+
+    .editorial-lead {
+      position: sticky;
+      top: 5.5rem;
+    }
+
+    .stage-summary-row {
+      grid-template-columns: 16rem minmax(0, 1fr) 2rem;
+    }
+
+    .stage-summary-meta {
+      grid-column: 1;
+      flex-direction: column;
+    }
+
+    .stage-summary-main {
+      grid-column: 2;
+    }
+
+    .stage-summary-arrow {
+      grid-column: 3;
+      grid-row: 1;
+    }
+  }
+</style>
+
+<script>
+  import {
+    type ChapterPart,
+    formatChapterShortLabel,
+    getChapterUrl,
+    getResumeChapter,
+  } from '../lib/chapter-utils';
+  import { loadProgress } from '../lib/progress-store';
+
+  interface MinimalChapter {
+    slug: string;
+    order: number;
+    chapterNumber: string;
+    part: ChapterPart;
+  }
+
+  const cta = document.getElementById('hero-primary-cta') as HTMLAnchorElement | null;
+  if (cta && cta.dataset.chaptersMeta) {
+    try {
+      const chapters = JSON.parse(cta.dataset.chaptersMeta) as MinimalChapter[];
+      const progress = loadProgress();
+      if (progress.completed.length > 0 && chapters.length > 0) {
+        const completedSet = new Set(progress.completed);
+        const resumeTarget = getResumeChapter(chapters, completedSet);
+        if (resumeTarget) {
+          const label = formatChapterShortLabel(resumeTarget);
+          cta.href = getChapterUrl(resumeTarget.slug);
+          cta.textContent = `続きから再開（${label}） →`;
+        }
+      }
+    } catch {
+      // Fall back to default setup CTA
+    }
+  }
+</script>

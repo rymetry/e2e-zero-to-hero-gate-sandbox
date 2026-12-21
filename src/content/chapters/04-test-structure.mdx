@@ -1,0 +1,601 @@
+---
+chapterNumber: "04"
+order: 4
+part: "part-1"
+title: "テストの構造"
+summary: "describe・フック・オプション（tags/platforms/serial/parallel）・test.fixme/todo/setTimeout/slow、手順に名前を付ける test.step、そしてオンデマンド評価と厳格分割代入・worker スコープを備えた test.extend フィクスチャとその上書きを学びます。"
+modelRequirement: "none"
+estimatedMinutes: 40
+prerequisites:
+  - "第 03 章を終えていること"
+solutionFiles:
+  - filename: "ambiguous.e2e.ts"
+    lang: "ts"
+    sourcePath: "04-test-structure/ambiguous.e2e.ts"
+---
+
+## この章で分かること
+
+- `describe` でテストをまとめ、`beforeEach` / `afterEach` / `beforeAll` / `afterAll` で共通の準備と片付けをする方法。
+- テストのオプションと API: `tags`、`timeout`、`platforms`、`skip`、`fixme`、`todo`、`setTimeout` / `slow`、`serial`、`parallel`（ファイル内並列実行）。
+- `test.step` で手順に名前を付け、入れ子にしてレポートに階層を作る方法と、ステップがレポートに残る範囲。
+- `test.extend` で<strong>自分の道具（フィクスチャ）</strong>を作る方法と、オンデマンド実行、`auto: true`、厳格な分割代入、worker スコープの仕組み。
+- フィクスチャを上書きしたとき、それに依存する worker フィクスチャが拡張のチェーンごとに分かれる仕組みと、`test.extend` の第 3 型引数 `typeof config`。
+
+## 前提
+
+- [第 03 章](/chapters/03-expect/)を終えていること。
+- モデルは不要です。
+
+## 一緒にやってみる
+
+### 1. まとめる、準備する、片付ける
+
+`tests/04-test-structure/structure.e2e.ts` を作ります。
+
+```ts title="tests/04-test-structure/structure.e2e.ts"
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'e2e';
+
+beforeAll(async ({ platform }) => {
+  console.log(`suite starts on ${platform}`);
+});
+
+describe('todos page', { tags: ['todos'] }, () => {
+  beforeEach(async ({ app }) => {
+    await app.open('/todos');
+  });
+
+  afterEach(async ({ app }) => {
+    await app.screenshot('after'); // 失敗したときも撮られる
+  });
+
+  test('starts empty', { tags: ['smoke'] }, async ({ screen }) => {
+    await expect(screen.getByRole('status')).toHaveText('0 remaining');
+  });
+
+  test('adds a todo', async ({ screen }) => {
+    await screen.getByLabel('New todo').fill('Buy milk');
+    await screen.getByRole('button', 'Add').tap();
+
+    await expect(screen.getByRole('status')).toHaveText('1 remaining');
+  });
+});
+```
+
+```bash
+npx e2e run tests/04-test-structure/structure.e2e.ts
+```
+
+**観察ポイント**
+
+- `describe('todos page', ...)` でまとめると、テスト名が `todos page > starts empty` のように階層になります。
+- `beforeEach` は各テストの**前に毎回**動きます。2 つのテストから `app.open('/todos')` が消えました。
+- `afterEach` は各テストの**後に毎回**、失敗しても動きます。`app.screenshot('after')` の画像は `.e2e/results/<テスト>/attempt-1/screenshots/001-after.png` に残り、`trace.md` からリンクされます。
+- `beforeAll` / `afterAll` はスイートの開始・終了ごとに 1 回動き、**worker スコープのフィクスチャ**（組み込みの `platform` と、後述の自作 worker フィクスチャ）を受け取れます。Web ターゲットでは `app`・`screen`・`browser` はテストごとに作り直されるテストスコープなので、`beforeAll` で受け取ろうとすると `COLLECTION_ERROR` になります。UI の準備は `beforeEach` に置きます（モバイルターゲットでは `device` / `app` / `screen` も worker スコープです）。
+- `console.log` の出力は `stdout | |web| ファイル > テスト名` という見出しの下に出ます。
+
+`import` の行を見てください。`browser` を使わないファイルでは、`describe` やフックもまとめて `e2e` から借ります。次の第 2 節のように `browser` フィクスチャを型付きで使うときだけ、`test`・`describe`・フックを `@e2e-dev/web` から借ります。
+
+また、この章以降では、機能ごとにファイル先頭の 1 つの `describe` へテストとフックをまとめる書き方を基本とします。
+
+### 2. テストのオプションと制御 API
+
+`test('名前', { オプション }, 本体)` の形で、テストごとに設定を変えられます。また、実行中の条件や未実装・既知不具合を表す専用 API も揃っています。下の例では `browser` を使うテストを含めるため、`structure.e2e.ts` 先頭の `import` を `import { afterEach, beforeAll, beforeEach, describe, test } from '@e2e-dev/web';` と `import { expect } from 'e2e';` に切り替えたうえで `describe('todos page', ...)` の中に足します。
+
+```ts
+  test('a slow flow gets more time', { timeout: 30_000 }, async ({ screen }) => {
+    await expect(screen.getByRole('heading', 'Todos')).toBeVisible();
+  });
+
+  // 実行環境やブラウザ種別など確定的な条件でスキップする（待たない count() / isVisible() で分岐しない）
+  test('skips on non-webkit browsers', async ({ browser, screen }) => {
+    test.skip(browser.name !== 'webkit', 'WebKit だけで動かすテスト');
+
+    await expect(screen.getByRole('heading', 'Todos')).toBeVisible();
+  });
+
+  // Web ターゲットだけで動かすテスト（複数プラットフォーム構成で使う）
+  test('closes combobox with Escape', { platforms: ['web'] }, async ({ app, browser, screen }) => {
+    await app.open('/controls/inputs');
+    const country = screen.getByRole('combobox', 'Country');
+    await country.tap();
+    await screen.getByRole('option', 'Japan').waitFor();
+    await browser.keyboard.press('Escape');
+
+    await expect(country).not.toBeExpanded();
+  });
+
+  // 実行中に動的にタイムアウトを変更・3 倍にする
+  test('dynamic timeout adjustment', async ({ screen }) => {
+    test.slow(); // この試行のタイムアウトを 3 倍にする（条件付き test.slow(cond, reason) も可）
+    test.setTimeout(60_000); // この試行のタイムアウトを 60 秒へ上書き
+
+    await expect(screen.getByRole('heading', 'Todos')).toBeVisible();
+  });
+
+  // 既知の不具合で一時的にスキップ（レポートには skip.cause = 'fixme' と記録される）
+  test.fixme('export PDF button works', async ({ app }) => {
+    await app.open('/todos');
+  });
+
+  // これから書く予定のテスト（本体は渡さない。レポートには skip.cause = 'todo' と記録される）
+  test.todo('filter completed todos');
+```
+
+| オプション / API | 意味 | 既定・補足 |
+| --- | --- | --- |
+| `tags: ['smoke']` | 絞り込み用のラベル。`describe` に付けると中の全テストに付く | なし |
+| `timeout: 30_000` | フィクスチャのセットアップ、`beforeEach`、本体を合わせた制限時間（ミリ秒） | 120 秒 |
+| `retries: 2` | 失敗したときの再試行回数 | 0（CI では 1） |
+| `platforms: ['web']` | このテストを実行するプラットフォーム。他ターゲットではスキップ | 全ターゲット（旧 `requires` オプションは廃止され `COLLECTION_ERROR`） |
+| `skip: '理由'` / `test.skip(...)` | 登録時点または実行時にスキップ | 実行時形式は `browser.name` や環境変数など確定的な条件に使い、待たない `count()` / `isVisible()` で分岐しない |
+| `test.fixme(...)` | 既知不具合としてスキップ（`skip.cause: 'fixme'`） | 登録形式・実行時条件形式の両対応 |
+| `test.todo('タイトル')` | 未実装テストのプレースホルダ（`skip.cause: 'todo'`） | 本体は渡せない（渡すと `COLLECTION_ERROR`） |
+| `test.setTimeout(ms)` / `test.slow()` | 実行中のテスト（または `beforeEach` / `beforeAll`）のタイムアウトを変更・3 倍にする | `afterEach` や片付けからは呼べない |
+
+タグで絞って実行してみます。
+
+```bash
+npx e2e run tests/04-test-structure --tag smoke
+```
+
+```text
+ ✓ |web| tests/04-test-structure/structure.e2e.ts (1 test)
+   ✓ todos page > starts empty
+      Tests  1 passed (1)
+```
+
+`--tag` は複数指定でき（`--tag smoke,todos` はどちらか）、`--exclude-tag` で除外もできます。[第 06 章](/chapters/06-agent-steps/)以降では、モデルを使うテストに `agent` タグを付けて、CI で除外する使い方をします。
+
+### 3. 順番に続ける `serial` と、ファイル内並列の `parallel`
+
+既定では、**同じファイル内のテストは 1 つのワーカー上で宣言順に**動き、複数ファイルがあるときに別ワーカーへ並列配分されます（CI の既定は `workers: 1` なので、ファイル同士も順に動きます）。各テストは新しいブラウザコンテキストで始まるため互いに独立しています。
+
+「前のテストの続きから」画面状態を引き継ぎたいときだけ `serial: true` を使います。この節の 2 つの `describe` ブロックは、`structure.e2e.ts` の末尾（`describe('todos page', ...)` の外側）に書き足します。`describe('todos page', ...)` の中に入れると、その `beforeEach`（`app.open('/todos')`）や `afterEach` がこれらにも掛かってしまうためです。
+
+```ts
+describe('a flow across tests', { serial: true }, () => {
+  test('adds a todo', async ({ app, screen }) => {
+    await app.open('/todos');
+    await screen.getByLabel('New todo').fill('Carry over');
+    await screen.getByRole('button', 'Add').tap();
+
+    await expect(screen.getByRole('status')).toHaveText('1 remaining');
+  });
+
+  test('still sees it', async ({ screen }) => {
+    // serial グループでは前のテストの画面がそのまま残る（app.open しない）
+    const todo = screen.getByRole('checkbox', 'Carry over');
+    await todo.waitFor();
+    await todo.check();
+
+    await expect(todo).toBeEnabled();
+    await expect(todo).toBeChecked();
+    await expect(screen.getByRole('status')).toHaveText('0 remaining');
+  });
+});
+```
+
+**観察ポイント**: 2 つ目のテストは `app.open` していないのに todo が見えます。`serial` グループは 1 つのブラウザを共有し、宣言順に動き、1 つ失敗すると残りはスキップされ、再試行もグループ単位です。ただし、本来は独立して書けるテストの依存を隠す目的で `serial: true` を使ってはいけません。各テストが単独で（`ファイル:行` で 2 回続けて）通る構成を優先してください。
+
+逆に、**同じファイル内の独立したテストも複数ワーカーで並列に走らせたい**ときは、`parallel: true` を使います。
+
+```ts
+// グループ単位で並列化
+describe('independent views', { parallel: true }, () => {
+  test('opens home', async ({ app, screen }) => {
+    await app.open('/');
+    await expect(screen.getByRole('main')).toBeVisible();
+  });
+
+  test('opens todos', async ({ app, screen }) => {
+    await app.open('/todos');
+    await expect(screen.getByRole('heading', 'Todos')).toBeVisible();
+  });
+});
+
+// ファイル全体を並列化したい場合はファイル先頭で呼ぶ
+// describe.configure({ parallel: true });
+```
+
+プロジェクト全体の全ファイルを並列化したい場合は、`e2e.config.ts` に `fullyParallel: true` を設定します（その中で特定ファイルだけ順次に戻したいときは `describe.configure({ parallel: false })` を使います）。
+
+ここまで書き足したら、`structure.e2e.ts` を実行して出力を確かめます。
+
+```bash
+npx e2e run tests/04-test-structure/structure.e2e.ts
+```
+
+出力に `suite starts on web` が複数回出たことに気付きましたか。`serial` グループやリトライ、並列バッチではファイルを読み込み直すため、`beforeAll` がそのたびに動きます。`beforeAll` に「プロセス全体で 1 回しか動かしてはいけない処理」を置かない理由の 1 つです。
+
+### 4. 手順に名前を付ける: `test.step`
+
+テストが長くなると、`trace.md` の Steps に操作が平らに並び、どこからどこまでが 1 つの手順なのかを読み取りにくくなります。`test.step(タイトル, 関数)` で呼び出しをまとめると、レポートにタイトルの行ができ、中で呼んだ操作や `expect` がその下に入れ子で並びます。`tests/04-test-structure/steps.e2e.ts` を作ります。
+
+```ts title="tests/04-test-structure/steps.e2e.ts"
+import { describe, expect, test } from 'e2e';
+
+describe('todo steps', () => {
+  test('adds a todo in named steps', async ({ app, screen }) => {
+    await test.step('Open the todos page', async () => {
+      await app.open('/todos');
+      await screen.getByRole('heading', 'Todos').waitFor();
+    });
+
+    await test.step('Add a todo', async () => {
+      // ステップの中にステップを入れられる
+      await test.step('Type the title', async () => {
+        await screen.getByLabel('New todo').fill('Buy milk');
+      });
+      await screen.getByRole('button', 'Add').tap();
+    });
+
+    await expect(screen.getByRole('status')).toHaveText('1 remaining');
+  });
+});
+```
+
+```bash
+npx e2e run tests/04-test-structure/steps.e2e.ts
+```
+
+`trace.md` の Steps は次のようになります（ファイル名と行番号、各行の詳細は省いています）。
+
+```text
+1. ✓ `test.step` "Open the todos page" (671ms)
+2. ✓ ↳ `app.open` `/todos` (354ms)
+3. ✓ ↳ `locator.waitFor` `getByRole("heading", name: "Todos") → visible` (306ms)
+4. ✓ `test.step` "Add a todo" (183ms)
+5. ✓ ↳ `test.step` "Type the title" (84ms)
+6. ✓ ↳ ↳ `locator.fill` `getByLabel("New todo")` (83ms)
+7. ✓ ↳ `locator.tap` `getByRole("button", name: "Add")` (71ms)
+8. ✓ `expect.toHaveText` `getByRole("status")` (26ms)
+```
+
+**観察ポイント**
+
+- ステップのタイトルの行の下に、中で呼んだ操作や待機が `↳` 付きで並びます（末尾の `expect` をまとめる場合も同様です）。入れ子のステップの中身は `↳ ↳` と一段深くなります。`report.json` の各ステップにも、親のステップの `index` が `parent` に入るので、同じ階層を読み取れます。
+- `test.step` は関数の戻り値をそのまま返します。中で `expect` などが失敗すると、そのステップが失敗し、エラーは呼び出し元へ伝わってテストの失敗になります。`try` / `catch` で捕まえると、そのステップ自体は失敗（`✗`）のまま残りますが、テストは続き、失敗にはなりません。
+- ステップの中の `expect.soft` の失敗はステップを失敗にせず（ステップは `✓` のまま）、テストの最後に失敗として残ります。
+- `test.step` にも `await` を付けます。付け忘れたステップがテスト本体の終わった時点でまだ動いていると、`STEP_NOT_AWAITED` で失敗します。先に終わっていれば検出されずに通るので、このエラーが出ないことは `await` を付けた根拠になりません。
+
+`test.step` がレポートに残るかどうかは、呼び出した場所で決まります。
+
+| 記録の扱い | 呼び出し場所 | 補足 |
+| --- | --- | --- |
+| 記録される | テスト本体、`beforeEach` / `afterEach`、テストスコープのフィクスチャ | フックやフィクスチャ内は `(231ms in beforeEach)` のように動いた段階が付く |
+| 関数だけ実行され、記録されない | `beforeAll` / `afterAll`、worker フィクスチャ | どのレポートにも残らない（`beforeAll` の例を次の第 5 節で確かめる） |
+
+### 5. 自分の道具を作る: `test.extend`
+
+「todo が 3 件ある状態から始めたい」テストが何本もあるとします。毎回 `beforeEach` に書く代わりに、**フィクスチャ**として定義します。`tests/04-test-structure/fixtures.ts` を作ります（`.e2e.ts` ではないので、テストとしては拾われません）。
+
+ここで初めて TypeScript の<strong>型引数（ジェネリクス）</strong>と `use()` による制御の受け渡しが出てきます。読むときのポイントは 2 つだけです。
+
+- `base.extend<TodoFixtures, WorkerShared>({ ... })` の `<...>` には、自作するフィクスチャの名前と型を「1 つ目: テストごと」「2 つ目: ワーカーごと」の順で渡します。これでテスト本体の `async ({ seeded })` に自動で `string[]` の型が付きます。
+- 各フィクスチャ関数は `async ({ 既存フィクスチャ }, use) => { 準備; await use(渡す値); 後片付け; }` の形で動き、`await use(...)` で値を渡した後に後片付けへ戻ります。戻る時点はスコープごとに異なり、テストスコープ（`seeded` など）は各テストの終了後、worker スコープ（`runLabel` のような `{ scope: 'worker' }`）はワーカーの終了時（`afterAll` の後）に後片付けが動きます（公式ドキュメント [Share a fixture across a worker](https://e2e.com/docs/fixtures#share-a-fixture-across-a-worker)）。
+
+```ts title="tests/04-test-structure/fixtures.ts"
+import { test as base } from 'e2e';
+
+type TodoFixtures = {
+  seeded: string[];
+  firstSeeded: string;
+  auditLog: void;
+};
+
+type WorkerShared = {
+  runLabel: string;
+};
+
+/** 画面から todo を 3 件追加した状態で始まる test。 */
+export const seededTest = base.extend<TodoFixtures, WorkerShared>({
+  // 1. テストスコープのフィクスチャ（必要なテストでだけ動く）
+  seeded: async ({ app, screen }, use) => {
+    const titles = ['Buy milk', 'Walk the dog', 'Write the report'];
+    const newTodo = screen.getByLabel('New todo');
+    const addButton = screen.getByRole('button', 'Add');
+    // 準備をステップにまとめる（base は e2e の test なので、base.step は test.step と同じ）
+    await base.step('Seed three todos', async () => {
+      await app.open('/todos');
+      for (const title of titles) {
+        await newTodo.fill(title);
+        await addButton.tap();
+      }
+      await screen.getByRole('checkbox', titles[titles.length - 1]).waitFor();
+    });
+
+    await use(titles); // ここでテスト本体が動く。use() はステップの外で呼ぶ
+
+    await base.step('Tear down the seeded todos', async () => {
+      console.log('seeded fixture: teardown'); // 本体が失敗しても動く
+    });
+  },
+
+  // 2. 同じ extend() 内で宣言した別フィクスチャを直接参照できる（順序不問）
+  firstSeeded: async ({ seeded }, use) => {
+    await use(seeded[0]);
+  },
+
+  // 3. 引数に書かれなくても毎回動かしたい副作用フィクスチャは auto: true を付ける
+  auditLog: [
+    async ({}, use) => {
+      console.log('test attempt starting');
+      await use();
+    },
+    { auto: true },
+  ],
+
+  // 4. ワーカー×ターゲットごとに 1 回だけ準備し、ワーカー終了時に片付ける worker フィクスチャ
+  runLabel: [
+    async ({ platform }, use) => {
+      const label = `worker-${platform}-${Date.now()}`;
+      await use(label);
+    },
+    { scope: 'worker' },
+  ],
+});
+```
+
+[第 00 章](/chapters/00-typescript-basics/)で触れた「型を書く」場面がここです。`base.extend<TestFixtures, WorkerFixtures>` の第 1 型引数がテストスコープ、第 2 型引数が worker スコープの型宣言です（第 3 型引数は第 6 節で扱います）。
+
+使う側は `tests/04-test-structure/fixtures.e2e.ts` です。
+
+```ts title="tests/04-test-structure/fixtures.e2e.ts"
+import { expect } from 'e2e';
+import { seededTest as test } from './fixtures';
+
+test.describe('seeded todos', () => {
+  // beforeAll は worker スコープの自作フィクスチャ（runLabel）を受け取れる
+  test.beforeAll(async ({ runLabel }) => {
+    // 動作確認用: beforeAll の中のステップは関数だけ動き、レポートには残らない
+    await test.step('Log the worker label', async () => {
+      console.log('using worker fixture:', runLabel);
+    });
+  });
+
+  test('completes one of the seeded todos', async ({ screen, seeded }) => {
+    const target = screen.getByRole('checkbox', seeded[1]);
+    await target.check();
+
+    await expect(target).toBeEnabled();
+    await expect(target).toBeChecked();
+    await expect(screen.getByRole('checkbox', seeded[0])).not.toBeChecked();
+    await expect(screen.getByRole('status')).toHaveText('2 remaining');
+  });
+
+  test('checks the first seeded todo', async ({ screen, firstSeeded }) => {
+    await expect(screen.getByRole('checkbox', firstSeeded)).toBeVisible();
+  });
+
+  // seeded を引数に書いていないため、このテストでは seeded のセットアップは一切走らない
+  test('does not run seeded when unused', async ({ app, screen }) => {
+    await app.open('/todos');
+
+    await expect(screen.getByRole('status')).toHaveText('0 remaining');
+  });
+});
+```
+
+```bash
+npx e2e run tests/04-test-structure/fixtures.e2e.ts
+```
+
+`completes one of the seeded todos` の `trace.md` の Steps は次のようになります（ファイル名と行番号、各行の詳細、3〜8 の行は省いています）。
+
+```text
+1. ✓ `test.step` "Seed three todos" (1.7s in beforeEach)
+2. ✓ ↳ `app.open` `/todos` (655ms in beforeEach)
+9. ✓ ↳ `locator.waitFor` `getByRole("checkbox", name: "Write the report") → visible` (25ms in beforeEach)
+10. ✓ `locator.check` `getByRole("checkbox", name: "Walk the dog")` (319ms)
+11. ✓ `expect.toBeEnabled` `getByRole("checkbox", name: "Walk the dog")` (18ms)
+12. ✓ `expect.toBeChecked` `getByRole("checkbox", name: "Walk the dog")` (12ms)
+13. ✓ `expect.not.toBeChecked` `getByRole("checkbox", name: "Buy milk")` (10ms)
+14. ✓ `expect.toHaveText` `getByRole("status")` (15ms)
+15. ✓ `test.step` "Tear down the seeded todos" (0ms in afterEach)
+```
+
+**観察ポイント（重要なルール）**
+
+1. **オンデマンド（遅延）実行**: フィクスチャは、テスト本体・`beforeEach` / `afterEach`・他のフィクスチャのいずれかが**引数に明示したものだけ**が実行されます。`does not run seeded when unused` では `seeded` が動かないため、1 つの `fixtures.ts` にスイート全体のフィクスチャを安心して集約できます。
+2. **`auto: true` による常時実行**: テストが値を参照しないけれど毎回動かしたい処理（ログ記録やデータリセットなど）は、`[fn, { auto: true }]` で登録します。`{ scope: 'worker', auto: true }` と組み合わせればワーカーごとに 1 回自動実行されます。
+3. **厳格な分割代入（Strict destructuring）**: e2e は関数のソースコードから第 1 引数の分割代入を読み取って「どのフィクスチャが必要か」を判定します。そのため `async (fixtures) => {}`、`async (_, use) => {}`、レスト構文 `async ({ app, ...rest }) => {}` はファイル収集時に **`COLLECTION_ERROR`** になります。他のフィクスチャを 1 つも使わない定義は `async ({}, use) => {}` と空の分割代入で書きます。
+4. **同一 `extend()` 内の相互参照**: `firstSeeded` が同じ `extend()` 内の `seeded` を参照しているように、同じ `test.extend()` で並べたフィクスチャ同士を順序を問わず参照できます（依存順にセットアップされ、逆順に片付けられます）。
+5. **worker スコープの分離**: `{ scope: 'worker' }` のフィクスチャはワーカー×ターゲットごとに 1 回だけ準備され、ワーカー終了時に片付けられます。`beforeAll` / `afterAll` からも受け取れます。テストスコープのフィクスチャ（Web の `app` / `screen` / `browser` など）を worker フィクスチャや `beforeAll` で参照すると `COLLECTION_ERROR` になります。また、worker フィクスチャはテストファイル本体ではなく `fixtures.ts` のような共有モジュールに定義してください。
+6. **既存フィクスチャの拡張**: `app` や `browser` など既存のフィクスチャ名で上書き定義すると、既存の前後をラップできます。ただし**元の `scope` や `auto` は引き継がれません**（オプションを省くと、`auto` なしのテストスコープのフィクスチャになります）。worker スコープのまま拡張したい場合は `{ scope: 'worker' }` を明示してください。
+
+[第 09 章](/chapters/09-authentication/)では、ログイン済みの状態を「セッション」として保存して使い回す、もっと速い方法を学びます。画面を通してデータを作るフィクスチャは、API やセッション保存が使えないときの手段です。
+
+#### フィクスチャや `beforeAll` で `test.step` を使うときの注意
+
+上の `trace.md` の Steps では、`fixtures.e2e.ts` に `beforeEach` や `afterEach` を書いていないのに、`seeded` の準備に `in beforeEach`、片付けに `in afterEach` が付いています。テストスコープのフィクスチャの準備は `beforeEach` 段階、片付けは `afterEach` 段階として記録されるため、テスト本体の操作と検証（10〜14）の前後に "Seed three todos" と "Tear down the seeded todos" が並びます。
+
+フィクスチャの中でステップを使うときは、準備と片付けを別々のステップにし、`use()` はステップの外で呼びます。`use()` をステップの中に入れると、テスト本体へ処理が移ったあともそのステップが終わらず、テスト本体の終了時点で未完了のまま残るため `STEP_NOT_AWAITED` で失敗します。
+
+誤った書き方と、そのときのエラーです。
+
+```ts
+// 誤り: use() をステップで囲んでいる
+seeded: async ({ app, screen }, use) => {
+  await base.step('Seed and run the test', async () => {
+    // ...準備...
+    await use(titles);
+  });
+},
+```
+
+```text
+STEP_NOT_AWAITED: the fixture "seeded" setup returned before test.step "Seed and run the test" finished; put `await` in front of test.step(); a fixture can't call use() inside one
+```
+
+また、第 4 節の表のとおり、`beforeAll` で呼んだ "Log the worker label" は関数が動いて `using worker fixture: …` を出力する一方、`trace.md` にも `report.json` にもステップは残りません。
+
+### 6. 上書きしたフィクスチャに依存する worker フィクスチャ
+
+一般会員向けの `memberTest` から、アカウント名だけを差し替えた管理者向けの `adminTest` を作るように、既存の worker フィクスチャを上書きしたい場面があります（同じ名前で定義すると上書きできる点は、第 5 節の観察ポイント 6 のとおりです）。このとき、上書きした値に直接・間接に依存する worker フィクスチャは互いに混ざらないよう、拡張のチェーン（`memberTest` の系統と、そこから `extend()` した `adminTest` の系統）ごとに別のインスタンスになります。
+
+`tests/04-test-structure/accounts.ts` を作ります。テストスコープのフィクスチャを追加しないため `base.extend` の第 1 型引数は `{}` にしており、`import type` と第 3 型引数 `typeof config` は下の小見出しで説明します。
+
+```ts title="tests/04-test-structure/accounts.ts"
+import { test as base } from 'e2e';
+import type config from '../../e2e.config.ts';
+
+type AccountWorker = {
+  accountName: string;
+  accountLabel: string;
+  accountReport: string;
+};
+
+// 第 3 型引数の typeof config で、config のターゲットから組み込みフィクスチャの型を付ける
+export const memberTest = base.extend<{}, AccountWorker, typeof config>({
+  accountName: [
+    async ({}, use) => {
+      await use('member');
+    },
+    { scope: 'worker' },
+  ],
+  // accountName に直接依存する
+  accountLabel: [
+    async ({ accountName, platform }, use) => {
+      console.log(`set up accountLabel for ${accountName}`);
+      await use(`${accountName} on ${platform}`);
+    },
+    { scope: 'worker' },
+  ],
+  // accountLabel を通して accountName に間接に依存する
+  accountReport: [
+    async ({ accountLabel }, use) => {
+      console.log(`set up accountReport for ${accountLabel}`);
+      await use(`report: ${accountLabel}`);
+    },
+    { scope: 'worker' },
+  ],
+});
+
+// accountName だけを上書きした拡張のチェーン
+export const adminTest = memberTest.extend({
+  accountName: [
+    async ({}, use) => {
+      await use('admin');
+    },
+    { scope: 'worker' },
+  ],
+});
+```
+
+使う側は `tests/04-test-structure/accounts.e2e.ts` です。
+
+```ts title="tests/04-test-structure/accounts.e2e.ts"
+import { describe, expect } from 'e2e';
+import { adminTest, memberTest } from './accounts';
+
+describe('account worker fixtures', () => {
+  memberTest('labels the member', async ({ accountLabel, accountReport }) => {
+    expect(accountLabel).toBe('member on web');
+    expect(accountReport).toBe('report: member on web');
+  });
+
+  adminTest('labels the admin', async ({ accountLabel, accountReport }) => {
+    expect(accountLabel).toBe('admin on web');
+    expect(accountReport).toBe('report: admin on web');
+  });
+
+  memberTest('reuses the member label', async ({ accountLabel }) => {
+    expect(accountLabel).toBe('member on web');
+  });
+});
+```
+
+```bash
+npx e2e run tests/04-test-structure/accounts.e2e.ts
+```
+
+```text
+stdout | |web| tests/04-test-structure/accounts.e2e.ts > account worker fixtures > labels the member
+set up accountLabel for member
+set up accountReport for member on web
+   ✓ |web| tests/04-test-structure/accounts.e2e.ts > account worker fixtures > labels the member
+stdout | |web| tests/04-test-structure/accounts.e2e.ts > account worker fixtures > labels the admin
+set up accountLabel for admin
+set up accountReport for admin on web
+   ✓ |web| tests/04-test-structure/accounts.e2e.ts > account worker fixtures > labels the admin
+   ✓ |web| tests/04-test-structure/accounts.e2e.ts > account worker fixtures > reuses the member label
+```
+
+**観察ポイント**
+
+- `adminTest` で上書きしたのは `accountName` だけですが、それに直接依存する `accountLabel` と、`accountLabel` を通して間接に依存する `accountReport` も、admin 用に別に準備されました。同じワーカーの中で、`memberTest` と `adminTest` のテストは、それぞれのチェーンの `accountName` から作った値を受け取ります。
+- 3 つ目の `reuses the member label` では `set up` の行が出ません。同じチェーン（`memberTest`）のテストは、最初に準備したインスタンスを使い回します。
+- 上書きにも `{ scope: 'worker' }` を付けています。付けないとテストスコープのフィクスチャになります。worker フィクスチャ（`accountLabel`）はテストスコープのフィクスチャに依存できないので、`COLLECTION_ERROR` で失敗します。
+
+#### config のターゲットから型を付ける: `typeof config`
+
+`memberTest` を作るときの `base.extend<{}, AccountWorker, typeof config>` の第 3 型引数は、config の型です。`accounts.ts` 先頭の `import type config from '../../e2e.config.ts'` は、config を実行時には読み込まず型を書く場所でだけ参照する記法で、`typeof config` によってその値から型を取り出します。`e2e` から借りた `base` に第 3 型引数 `typeof config` を渡すだけで、config のターゲット定義から組み込みフィクスチャの型（`platform` は単なる `string` ではなく `'web'`、Web ターゲットがあれば `browser` も型付き）が付きます。Web とモバイルを並べた複数ターゲット構成でも同じ書き方で扱えます。
+
+環境セットアップどおり `e2e.config.ts` を `defineConfig({ ... })` で書いていれば、`typeof config` でそのままターゲットの型を取り出せます。`defineConfig` を使わない場合の書き方が `{ ... } as const satisfies E2EConfig` です。一方、`const config: E2EConfig = { ... }` のように型注釈を付けるとターゲットの型が失われ、`typeof config` を渡した行がエディタで次の型エラーになります。
+
+```text
+The config's targets don't have inferred types because of a type annotation. Write the config with `as const satisfies E2EConfig` or `defineConfig` instead.
+```
+
+### 完成形
+
+```bash
+npx e2e run tests/04-test-structure
+```
+
+```text
+ ✓ |web| tests/04-test-structure/accounts.e2e.ts (3 tests)
+ ✓ |web| tests/04-test-structure/steps.e2e.ts (1 test)
+ ✓ |web| tests/04-test-structure/fixtures.e2e.ts (3 tests)
+ ✓ |web| tests/04-test-structure/structure.e2e.ts (12 tests | 3 skipped)
+ Test Files  4 passed (4)
+      Tests  16 passed | 3 skipped (19)
+```
+
+ファイルは別々のワーカーで並列に動くので、ファイルの行の順番は実行ごとに入れ替わることがあります。
+
+## 参考ドキュメント
+
+- [test リファレンス](https://e2e.com/docs/reference/test): 「Members」（`test.step` を含む）「Hooks」「Options」「Fixtures」「Your own fixtures」「Worker fixtures」「Engine fixtures across targets」「Extending a fixture」の節。
+- [Writing fixtures ガイド](https://e2e.com/docs/fixtures): フィクスチャの設計パターン全般（「Extend a built-in fixture」「Run one test on web and mobile」の節を含む）。
+- オフライン参照・CLI 補足: `node_modules/e2e/docs/reference/test.mdx`、`node_modules/e2e/docs/fixtures.mdx`、`npx e2e guide writing-tests` の「Registration」「Fixtures」の節も参照できます。
+
+## 自分でやってみる
+
+`tests/04-test-structure/ambiguous.e2e.ts` を作り、次を満たすテストを書いてください。
+
+1. `describe('ambiguous page', { tags: ['ambiguous'] }, ...)` でまとめ、`beforeEach` で `/ambiguous` を開きます。
+2. テスト 1: Drafts 側の Delete を押し、`status` が "Deleted the draft" になることを確かめます。
+3. テスト 2: Published 側の Delete を押し、`status` が "Deleted the published post" になることを確かめます。
+4. `afterEach` でスクリーンショットを撮ります。
+
+`npx e2e run tests/04-test-structure --tag ambiguous` で 2 つだけ走れば合格です。詰まったらページ下部の「解答例を見る」を開いて確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `COLLECTION_ERROR`（分割代入エラー） | `async (fixtures) => {}`、`(_, use)`、`{ app, ...rest }` と書いた | 必ず分割代入で書く。引数不要なら `async ({}, use) => {}` |
+| `COLLECTION_ERROR`（`describe` の本体） | `describe(..., async () => {})` と書いた | `describe` の本体は同期。`async` を外す |
+| `COLLECTION_ERROR`（`beforeAll` や worker フィクスチャ） | Web でテストスコープの `app` / `screen` / `browser` を `beforeAll` に書いた | UI 準備は `beforeEach` かテストスコープのフィクスチャに移す |
+| `COLLECTION_ERROR`（未知のオプションキー `requires`） | 旧バージョンの `{ requires: ['browser'] }` を書いた | `{ platforms: ['web'] }` に書き換える |
+| 自作フィクスチャが動かない | テストの引数で分割代入しておらず、`auto: true` も付いていない | テスト引数に書くか、`[fn, { auto: true }]` にする |
+| `TEST_SETUP_FAILED`: `use()` が呼ばれていない | フィクスチャ関数が `await use(...)` を通らずに終わった | 必ず 1 回だけ `await use(...)` を呼ぶ |
+| `STEP_NOT_AWAITED`（`await` の付け忘れ） | `test.step(...)` の前に `await` が無い | `await test.step(...)` と書く |
+| `STEP_NOT_AWAITED`（フィクスチャ） | テストスコープのフィクスチャで、`use()` を `test.step` の中で呼んだ | 準備と片付けを別々のステップにし、`use()` はステップの外で呼ぶ |
+| `beforeAll` の `test.step` がレポートに無い | `beforeAll` / `afterAll` と worker フィクスチャのステップは、関数は動くがレポートに残らない | 仕様どおり。レポートで見たい手順は `beforeEach` かテストスコープのフィクスチャに置く |
+| worker フィクスチャの準備が 1 ワーカーで何度も動く | 依存先のフィクスチャを上書きした `test` ごとに、別のインスタンスが準備される | 仕様どおり。共有したいなら、同じ `test` から使うか、上書きした値に依存させない |
+| 上書きした worker フィクスチャに依存する側が `COLLECTION_ERROR` | 上書きに `{ scope: 'worker' }` を付けず、テストスコープのフィクスチャになった | 上書きにも `{ scope: 'worker' }` を付ける |
+| `typeof config` を渡した行が型エラー | config を `const config: E2EConfig = ...` と型注釈付きで書いた | `defineConfig({ ... })` か `as const satisfies E2EConfig` で書く |
+| `serial` の 2 つ目以降が `skipped` | 前のメンバーが失敗した | 最初の失敗を直す。再試行はグループ単位 |
+
+## まとめ
+
+- `describe` でまとめ、`beforeEach` / `afterEach` で毎回の準備と片付けをします。`beforeAll` / `afterAll` は `platform` や worker フィクスチャを受け取ります。
+- `tags`、`platforms`、`timeout`、`test.skip` / `test.fixme` / `test.todo`、`test.setTimeout` / `test.slow`、`serial` / `parallel` を使い分けます。
+- `await test.step(タイトル, 関数)` で手順に名前を付けると、中の呼び出しがレポートで入れ子に並びます。フィクスチャでは準備と片付けを別々のステップにし、`use()` はステップの外で呼びます。`beforeAll` / `afterAll` と worker フィクスチャのステップはレポートに残りません。
+- `test.extend` のフィクスチャは**オンデマンド実行**で、**厳格な分割代入**が必須です。常時実行は `{ auto: true }`、ワーカー共有は `{ scope: 'worker' }`、引数が要らないときは `({}, use)` と書きます。
+- 上書きしたフィクスチャに直接・間接に依存する worker フィクスチャは、拡張のチェーンごとに別のインスタンスになります。config のターゲットから型を付けるときは、`defineConfig` か `as const satisfies E2EConfig` で書いた config を `typeof config` として第 3 型引数に渡します。
+
+次の[第 05 章: app と browser](/chapters/05-app-and-browser/)では、`app` と `browser` という 2 つのフィクスチャを掘り下げ、ブラウザの設定と、アプリを「どこで動かすか」の切り替えを扱います。

@@ -1,15 +1,18 @@
 import {
+  compareStrictIso,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   extractRealCfDeploymentMeta,
   parseDeploymentPayload,
   parseStrictIsoMs,
+  parseStructuredKeyValues,
+  topLevelMarkdownLines,
 } from './release-shared.mjs';
 
 export { DEPLOY_RECORD_ENVIRONMENT, DEPLOY_RECORD_SCHEMA };
 
 /**
- * @typedef {'forward' | 'early-deploy' | 'rollback'} DeployMode
+ * @typedef {'forward' | 'catch-up' | 'early-deploy' | 'rollback'} DeployMode
  * @typedef {'success' | 'failure' | 'aborted' | 'in_progress' | 'missing' | 'unknown'} DeployStatus
  * @typedef {'公開可能' | '公開保留'} PreReleaseDecision
  * @typedef {'公開可能' | '公開保留' | '未確認'} ReminderPreReleaseDecision
@@ -22,6 +25,7 @@ export { DEPLOY_RECORD_ENVIRONMENT, DEPLOY_RECORD_SCHEMA };
  *   deployEventId?: string | null,
  *   deployRequestId?: string | null,
  *   deployMode?: string | null,
+ *   targetSha?: string | null,
  *   baseDeployedSha?: string | null,
  *   preReleaseDecision?: string | null,
  *   notifyPostDeploy?: boolean | null,
@@ -68,9 +72,11 @@ export { DEPLOY_RECORD_ENVIRONMENT, DEPLOY_RECORD_SCHEMA };
  *   cloudflareDeploymentId: string | null,
  *   githubDeploymentId: number | null,
  *   deployedAt: string | null,
+ *   initialLiveProbeStatus?: 'match' | 'mismatch' | 'unknown' | null,
  *   rollbackFromSha: string | null,
  *   rollbackToVersionId: string | null,
  *   reason: string,
+ *   metadataWarning?: string,
  * }} DeploymentReminderTarget
  *
  * @typedef {{
@@ -124,13 +130,14 @@ export { DEPLOY_RECORD_ENVIRONMENT, DEPLOY_RECORD_SCHEMA };
  *   kind: 'create-tracking-issue',
  *   title: string,
  *   body: string,
- *   notifications: readonly { deployEventId: string, targetSha: string, body: string }[],
+ *   notifications: readonly { deployEventId: string, targetSha: string, body: string, metadataWarning?: string }[],
  * } | {
  *   kind: 'comment-tracking-issue',
  *   issueNumber: number,
  *   deployEventId: string,
  *   targetSha: string,
  *   body: string,
+ *   metadataWarning?: string,
  * } | {
  *   kind: 'fail',
  *   message: string,
@@ -183,11 +190,6 @@ const LIVE_MATCH_PENDING_CLASSIFICATIONS = {
     historyPreserved: false,
   },
 };
-
-/** @param {string | null | undefined} text */
-function firstLine(text) {
-  return text?.split(/\r?\n/, 1)[0];
-}
 
 /** @param {unknown} value */
 function isPlainObject(value) {
@@ -242,7 +244,8 @@ export function parseDeployStatusDescription(description) {
  * @returns {DeployMode}
  */
 function normalizeDeployMode(raw) {
-  if (raw === 'early-deploy' || raw === 'rollback') return raw;
+  if (raw === 'catch-up' || raw === 'early-deploy' || raw === 'rollback')
+    return raw;
   return 'forward';
 }
 
@@ -268,10 +271,13 @@ export function formatReminderMarker(deployEventId, sha) {
  * @returns {{ deployEventId: string, sha: string } | null}
  */
 export function parseReminderMarker(text) {
-  const line = firstLine(text);
-  if (!line) return null;
-  const match = REMINDER_MARKER_V2_LINE.exec(line);
-  if (!match) return null;
+  const lines = topLevelMarkdownLines(text?.split(/\r?\n/) ?? []);
+  const markers = lines.flatMap((line) => {
+    const match = REMINDER_MARKER_V2_LINE.exec(line.trimEnd());
+    return match ? [match] : [];
+  });
+  if (markers.length !== 1) return null;
+  const [match] = markers;
   try {
     const parsed = JSON.parse(match[1]);
     if (!isPlainObject(parsed)) return null;
@@ -315,10 +321,73 @@ export function collectAlreadyNotifiedKeys(
 }
 
 /**
- * GitHub Deployments（`production-release`・`deploy-record-v2`）から、
+ * @param {string | null | undefined} latestDescription
+ * @param {string | null} cfDeployedAt
+ * @returns {string | null}
+ */
+function detectDeploymentMetadataWarning(latestDescription, cfDeployedAt) {
+  if (cfDeployedAt !== null) return null;
+  const rawDesc =
+    typeof latestDescription === 'string'
+      ? latestDescription
+      : latestDescription == null
+        ? ''
+        : String(latestDescription);
+  const hasNonEmptyDesc = rawDesc.trim().length > 0;
+  const parsedDesc = parseStructuredKeyValues(rawDesc);
+  if (hasNonEmptyDesc && !parsedDesc.ok) {
+    return 'DeploymentStatus の description を解析できず Cloudflare 実配信日時（cfDeployedAt）を取得できませんでした';
+  }
+  if (parsedDesc.ok && Object.hasOwn(parsedDesc.fields, 'at')) {
+    return 'DeploymentStatus の Cloudflare 実配信日時（cfDeployedAt）が不正な形式です';
+  }
+  return 'DeploymentStatus に Cloudflare 実配信日時（cfDeployedAt）が記録されていません';
+}
+
+/**
+ * 同一 deployEventId の重複統合で新しい配信レコードを優先する（CREATED_AT DESC 入力でも古い後続要素で上書きしない）。
+ * @param {DeploymentReminderTarget} candidate
+ * @param {DeploymentReminderTarget} existing
+ * @returns {boolean}
+ */
+function isNewerTargetCandidate(candidate, existing) {
+  const candMs = candidate.deployedAt
+    ? parseStrictIsoMs(candidate.deployedAt)
+    : null;
+  const existMs = existing.deployedAt
+    ? parseStrictIsoMs(existing.deployedAt)
+    : null;
+  if (candMs !== null && existMs === null) return true;
+  if (candMs === null && existMs !== null) return false;
+  if (candMs !== null && existMs !== null) {
+    const order = compareStrictIso(candidate.deployedAt, existing.deployedAt);
+    if (order !== 0 && order !== null) return order > 0;
+  }
+  return (
+    (candidate.githubDeploymentId ?? 0) > (existing.githubDeploymentId ?? 0)
+  );
+}
+
+/** @param {DeploymentReminderTarget} target */
+function resolveTargetMetadataAnomaly(target) {
+  if (
+    typeof target.metadataWarning === 'string' &&
+    target.metadataWarning.trim().length > 0
+  ) {
+    return target.metadataWarning.trim();
+  }
+  if (target.deployedAt === null) {
+    return 'Cloudflare 実配信日時（cfDeployedAt）が欠損または不正です';
+  }
+  return null;
+}
+
+/**
+ * GitHub Deployments（`sandbox-release-3207501`・`deploy-record-v2`）から、
  * 観点 18 リマインドの対象となる実配信成功イベント一覧を決定論的に構築する。
  * 成功以外の状態（in_progress / queued / pending / failure / error 等）、
- * `deployMode === 'baseline'`、`notifyPostDeploy === false` はすべて除外する。
+ * `deployMode === 'baseline'`、`notifyPostDeploy === false`、
+ * `payload.targetSha` の欠損・不正・`dep.sha` 不一致はすべて除外する。
  * @param {{
  *   githubDeployments?: readonly ProductionReleaseDeployment[],
  * }} [input]
@@ -345,6 +414,8 @@ export function collectActualDeploymentTargets({
     if (!payload || payload.schema !== DEPLOY_RECORD_SCHEMA) continue;
     if (payload.deployMode === 'baseline') continue;
     if (payload.notifyPostDeploy === false) continue;
+    const payloadTargetSha = normalizeSha40(payload.targetSha);
+    if (payloadTargetSha !== targetSha) continue;
 
     const deployEventId =
       nonEmptyString(payload.deployEventId) ??
@@ -357,11 +428,16 @@ export function collectActualDeploymentTargets({
       latestDescription: dep.latestDescription ?? null,
       payload,
     });
+    const metadataWarning = detectDeploymentMetadataWarning(
+      dep.latestDescription ?? null,
+      cfMeta.cfDeployedAt,
+    );
 
     const githubDeploymentId =
       Number.isInteger(dep.id) && dep.id > 0 ? dep.id : null;
 
-    byEventId.set(deployEventId, {
+    /** @type {DeploymentReminderTarget} */
+    const candidate = {
       deployEventId,
       targetSha,
       baseDeployedSha: normalizeSha40(payload.baseDeployedSha),
@@ -374,16 +450,27 @@ export function collectActualDeploymentTargets({
       cloudflareDeploymentId: cfMeta.cfDeploymentId,
       githubDeploymentId,
       deployedAt: cfMeta.cfDeployedAt,
+      initialLiveProbeStatus: cfMeta.liveProbeStatus,
       rollbackFromSha: normalizeSha40(payload.rollbackFromSha),
       rollbackToVersionId: nonEmptyString(payload.rollbackToVersionId),
       reason: typeof payload.reason === 'string' ? payload.reason : '',
-    });
+      ...(metadataWarning ? { metadataWarning } : {}),
+    };
+
+    const existing = byEventId.get(deployEventId);
+    if (!existing || isNewerTargetCandidate(candidate, existing)) {
+      byEventId.set(deployEventId, candidate);
+    }
   }
 
   return [...byEventId.values()].sort((a, b) => {
     const ta = a.deployedAt ? (parseStrictIsoMs(a.deployedAt) ?? 0) : 0;
     const tb = b.deployedAt ? (parseStrictIsoMs(b.deployedAt) ?? 0) : 0;
     if (ta !== tb) return ta - tb;
+    if (a.deployedAt && b.deployedAt) {
+      const order = compareStrictIso(a.deployedAt, b.deployedAt);
+      if (order !== null && order !== 0) return order;
+    }
     const ga = a.githubDeploymentId ?? 0;
     const gb = b.githubDeploymentId ?? 0;
     if (ga !== gb) return ga - gb;
@@ -393,6 +480,26 @@ export function collectActualDeploymentTargets({
         ? 1
         : 0;
   });
+}
+
+/**
+ * @param {GitHubIssue} issue
+ * @param {readonly string[]} allowedAuthors
+ */
+export function isAllowedTrackingIssue(issue, allowedAuthors) {
+  if (issue.pull_request || typeof issue.user?.login !== 'string') return false;
+  const login = issue.user.login.trim().toLowerCase();
+  return (
+    login.length > 0 &&
+    allowedAuthors.some((author) => author.trim().toLowerCase() === login)
+  );
+}
+
+/** @param {number} number */
+export function invalidTrackingIssue(number) {
+  return new Error(
+    `追跡 Issue #${number} の識別行を確認してください。本文の先頭に ${TRACKING_ISSUE_MARKER} を一つだけ置き、直後の見出しを「# ${TRACKING_ISSUE_TITLE}」に戻してください。`,
+  );
 }
 
 /**
@@ -406,16 +513,32 @@ export function findTrackingIssueCandidates(
   issues,
   allowedAuthors = [POST_DEPLOY_BOT_LOGIN],
 ) {
-  const allowed = new Set(
-    allowedAuthors.map((login) => login.trim().toLowerCase()).filter(Boolean),
-  );
-  return issues.filter(
-    (issue) =>
-      !issue.pull_request &&
-      firstLine(issue.body) === TRACKING_ISSUE_MARKER &&
-      typeof issue.user?.login === 'string' &&
-      allowed.has(issue.user.login.trim().toLowerCase()),
-  );
+  return issues.filter((issue) => {
+    if (!isAllowedTrackingIssue(issue, allowedAuthors)) return false;
+
+    const source = (issue.body ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd());
+    const lines = topLevelMarkdownLines(source);
+    const marker = lines.indexOf(TRACKING_ISSUE_MARKER);
+    const first = source.findIndex((line) => line !== '');
+    const heading = `# ${TRACKING_ISSUE_TITLE}`;
+    const originalTitle = issue.title === TRACKING_ISSUE_TITLE;
+    const atStart = marker >= 0 && marker === first;
+    if (atStart) {
+      if (!originalTitle && lines[marker + 1] !== heading) return false;
+    } else if (!originalTitle || !lines.includes(heading)) {
+      return false;
+    }
+    if (
+      marker < 0 ||
+      marker !== lines.lastIndexOf(TRACKING_ISSUE_MARKER) ||
+      (!atStart && lines[marker + 1] !== heading)
+    ) {
+      throw invalidTrackingIssue(issue.number);
+    }
+    return true;
+  });
 }
 
 /**
@@ -542,9 +665,9 @@ export function classifyPostDeployObservation(observation) {
  */
 export function renderReminderComment(target, extra = {}) {
   const marker = formatReminderMarker(target.deployEventId, target.targetSha);
-  const siteUrl =
-    extra.siteUrl || 'https://e2e-zero-to-hero.rymetry.workers.dev';
-  const buildInfoUrl = `${siteUrl.replace(/\/$/, '')}/build-info.json`;
+  const buildInfoUrl = extra.siteUrl
+    ? `${extra.siteUrl.replace(/\/$/, '')}/build-info.json`
+    : '/build-info.json（SITE_URL 未設定）';
   const pullRequests = extra.includedPullRequests ?? [];
   const lookupFailedCount =
     typeof extra.lookupFailedCount === 'number' && extra.lookupFailedCount > 0
@@ -565,6 +688,13 @@ export function renderReminderComment(target, extra = {}) {
     (pr) => pr.authorLogin === 'dependabot[bot]',
   ).length;
   const deployLabel = DEPLOY_STATUS_LABELS[target.deployStatus];
+  const observation = classifyPostDeployObservation({
+    targetSha: target.targetSha,
+    preReleaseDecision: target.preReleaseDecision,
+    deployStatus: target.deployStatus,
+    liveRunningSha: extra.liveRunningSha ?? null,
+    viewpoint18Result: 'not_started',
+  });
 
   const tableRows = [
     '| 項目 | 値 |',
@@ -585,11 +715,18 @@ export function renderReminderComment(target, extra = {}) {
   tableRows.push(
     `| 配信時の公開前判定 | \`${target.preReleaseDecision}\` |`,
     `| 配信ステータス | ${deployLabel} |`,
+    `| 通知時の判定 | ${observation.postDeployStatus} |`,
     `| Cloudflare 配信日時 | ${target.deployedAt ? `\`${target.deployedAt}\`` : '未記録'} |`,
     `| Cloudflare Version / Deployment ID | \`${target.cloudflareVersionId ?? '未記録'}\` / \`${target.cloudflareDeploymentId ?? '未記録'}\` |`,
     `| GitHub Deployment ID | ${target.githubDeploymentId !== null ? `\`#${target.githubDeploymentId}\`` : '未記録'} |`,
     `| 観測した公開 URL 稼働 SHA | ${extra.liveRunningSha ? `\`${extra.liveRunningSha}\`` : '未取得（確認時に照合）'} |`,
   );
+
+  if (target.initialLiveProbeStatus === 'mismatch') {
+    tableRows.push('| 配信直後の公開 SHA 観測 | 不一致（`probe=mismatch`） |');
+  } else if (target.initialLiveProbeStatus === 'unknown') {
+    tableRows.push('| 配信直後の公開 SHA 観測 | 未取得（`probe=unknown`） |');
+  }
 
   const lines = [
     marker,
@@ -599,6 +736,33 @@ export function renderReminderComment(target, extra = {}) {
     '',
     ...tableRows,
   ];
+
+  const metadataAnomaly = resolveTargetMetadataAnomaly(target);
+  if (metadataAnomaly) {
+    lines.push(
+      '',
+      `> **警告（配信メタデータ異常）**: ${metadataAnomaly}。GitHub の登録時刻での代用は行っていないため、並び順や稼働版（Cloudflare Version / Deployment ID）を直接確認してください。`,
+    );
+  }
+
+  if (target.initialLiveProbeStatus === 'mismatch') {
+    lines.push(
+      '',
+      '> **警告（配信直後の公開 SHA 不一致）**: 配信（切り戻し）直後の公開 URL `/build-info.json` 観測で対象 SHA との不一致（`probe=mismatch`）が検出されました。現在の観測で一致していても、切り戻し直後の反映遅延やキャッシュ残留、稼働バージョンの不整合がなかったか観点 18 で必ず確認してください。',
+    );
+  } else if (target.initialLiveProbeStatus === 'unknown') {
+    lines.push(
+      '',
+      '> **注意（配信直後の公開 SHA 未取得）**: 配信（切り戻し）直後の公開 URL `/build-info.json` 観測に失敗しました（`probe=unknown`）。現在の観測で一致していても、切り戻し後の公開サイト反映状況と稼働 SHA を観点 18 で必ず確認してください。',
+    );
+  }
+
+  if (extra.liveRunningSha && extra.liveRunningSha !== target.targetSha) {
+    lines.push(
+      '',
+      '> **警告（公開 SHA 不一致）**: 観測した公開 URL の稼働 SHA がこの配信の対象 SHA と一致していません。後続配信がある場合も、最新の実配信記録と現在の稼働 SHA を照合し、対象版の観点 18 の確認結果を区別して記録してください。',
+    );
+  }
 
   if (target.deployMode === 'rollback') {
     const versionNote = target.rollbackToVersionId
@@ -663,7 +827,7 @@ export function renderReminderComment(target, extra = {}) {
 export function renderTrackingIssueBody() {
   return [
     TRACKING_ISSUE_MARKER,
-    '# 配信後確認（観点 18）: 本番配信版の追跡',
+    `# ${TRACKING_ISSUE_TITLE}`,
     '',
     'この Issue は実際の本番配信（通常配信・先行配信・再配信・切り戻し）1 回につき 1 件の観点 18 確認リマインドを集約して追跡します。',
     '未配信の `main` マージ（公開保留中の Dependabot 自動マージ等）に対しては通知を発行しません。',
@@ -763,7 +927,7 @@ export function planPostDeployReminders({
     alreadyNotified.add(key);
   }
 
-  /** @type {Array<{ deployEventId: string, targetSha: string, body: string }>} */
+  /** @type {Array<{ deployEventId: string, targetSha: string, body: string, metadataWarning?: string }>} */
   const pending = [];
   for (const target of targets) {
     const key = `${target.deployEventId}:${target.targetSha}`;
@@ -772,6 +936,7 @@ export function planPostDeployReminders({
     const includedPrs = normalizeIncludedPrsEntry(
       includedPrsByEventId[target.deployEventId],
     );
+    const metadataAnomaly = resolveTargetMetadataAnomaly(target);
     pending.push({
       deployEventId: target.deployEventId,
       targetSha: target.targetSha,
@@ -783,6 +948,7 @@ export function planPostDeployReminders({
         historyError: includedPrs.historyError,
         liveRunningSha,
       }),
+      ...(metadataAnomaly ? { metadataWarning: metadataAnomaly } : {}),
     });
   }
 
@@ -806,5 +972,6 @@ export function planPostDeployReminders({
     deployEventId: item.deployEventId,
     targetSha: item.targetSha,
     body: item.body,
+    ...(item.metadataWarning ? { metadataWarning: item.metadataWarning } : {}),
   }));
 }

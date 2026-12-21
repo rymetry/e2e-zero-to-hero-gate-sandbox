@@ -8,6 +8,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmdirSync,
   symlinkSync,
   unlinkSync,
@@ -15,6 +16,7 @@ import {
 } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import {
   buildSkillSyncSummaryLines,
   DEFAULT_REQUIRED_CHECK_NAME,
@@ -69,23 +71,236 @@ function lstatOrNull(targetPath) {
   }
 }
 
-function assertNoSymlinkAncestors(rootDir, relPosixPath) {
+/**
+ * @param {string} rootDir
+ * @param {string} relPosixPath
+ * @param {ReadonlySet<string>} [plannedDeletesSet]
+ * @param {ReadonlySet<string>} [plannedWritePaths]
+ * @returns {{ ancestorScheduledForDelete: boolean }}
+ */
+function assertNoSymlinkAncestors(
+  rootDir,
+  relPosixPath,
+  plannedDeletesSet = new Set(),
+  plannedWritePaths = new Set(),
+) {
   const segments = relPosixPath.split('/');
   let current = rootDir;
+  let ancestorScheduledForDelete = false;
   for (let i = 0; i < segments.length - 1; i += 1) {
     current = resolve(current, segments[i]);
     assertInsideRoot(rootDir, current);
-    const stat = lstatOrNull(current);
-    if (!stat) continue;
+    const ancestorRel = segments.slice(0, i + 1).join('/');
+    if (!ancestorScheduledForDelete) {
+      const stat = lstatOrNull(current);
+      if (stat) {
+        if (stat.isSymbolicLink()) {
+          throw new Error(
+            `中間ディレクトリがシンボリックリンクのため反映を中止しました: ${ancestorRel}`,
+          );
+        }
+        if (!stat.isDirectory()) {
+          if (stat.isFile() && plannedDeletesSet.has(ancestorRel)) {
+            ancestorScheduledForDelete = true;
+          } else {
+            throw new Error(
+              `中間パスがディレクトリではありません: ${ancestorRel}`,
+            );
+          }
+        }
+      }
+    }
+    if (plannedWritePaths.has(ancestorRel)) {
+      throw new Error(`中間パスがディレクトリではありません: ${ancestorRel}`);
+    }
+  }
+  return { ancestorScheduledForDelete };
+}
+
+/**
+ * @param {string} rootDir
+ * @param {string} dirFullPath
+ * @param {string} dirRelPosix
+ * @param {ReadonlySet<string>} plannedDeletesSet
+ * @returns {boolean}
+ */
+function isDirectoryFullyCoveredByDeletes(
+  rootDir,
+  dirFullPath,
+  dirRelPosix,
+  plannedDeletesSet,
+) {
+  const entries = readdirSync(dirFullPath);
+  if (entries.length === 0) {
+    return false;
+  }
+  for (const name of entries) {
+    const childFullPath = resolve(dirFullPath, name);
+    assertInsideRoot(rootDir, childFullPath);
+    const childRelPosix = `${dirRelPosix}/${name}`;
+    const childStat = lstatSync(childFullPath);
+    if (childStat.isSymbolicLink()) {
+      return false;
+    }
+    if (childStat.isDirectory()) {
+      if (
+        !isDirectoryFullyCoveredByDeletes(
+          rootDir,
+          childFullPath,
+          childRelPosix,
+          plannedDeletesSet,
+        )
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (!childStat.isFile() || !plannedDeletesSet.has(childRelPosix)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @param {string} rootDir
+ * @param {import('./lib/skill-sync-guard.mjs').NormalizedSkillEntry} entry
+ * @param {ReadonlySet<string>} [plannedDeletesSet]
+ */
+function assertWriteTargetSafe(rootDir, entry, plannedDeletesSet = new Set()) {
+  const fullPath = resolve(rootDir, entry.path);
+  assertInsideRoot(rootDir, fullPath);
+  const stat = lstatOrNull(fullPath);
+  if (!stat) return;
+  if (entry.kind === 'file') {
     if (stat.isSymbolicLink()) {
       throw new Error(
-        `中間ディレクトリがシンボリックリンクのため反映を中止しました: ${segments.slice(0, i + 1).join('/')}`,
+        `既存エントリがシンボリックリンクのため上書きを中止しました: ${entry.path}`,
       );
     }
-    if (!stat.isDirectory()) {
+    if (stat.isDirectory()) {
+      if (
+        !isDirectoryFullyCoveredByDeletes(
+          rootDir,
+          fullPath,
+          entry.path,
+          plannedDeletesSet,
+        )
+      ) {
+        throw new Error(
+          `既存ディレクトリに削除対象外のファイルが残っているため上書きできません: ${entry.path}`,
+        );
+      }
+      return;
+    }
+    if (!stat.isFile()) {
       throw new Error(
-        `中間パスがディレクトリではありません: ${segments.slice(0, i + 1).join('/')}`,
+        `既存エントリが通常ファイルではないため上書きを中止しました: ${entry.path}`,
       );
+    }
+    return;
+  }
+  if (!stat.isSymbolicLink()) {
+    throw new Error(
+      `シンボリックリンク配置先に通常ファイルまたはディレクトリが存在します: ${entry.path}`,
+    );
+  }
+}
+
+/**
+ * @param {{
+ *   rootDir: string,
+ *   normalizedFiles: readonly import('./lib/skill-sync-guard.mjs').NormalizedSkillEntry[],
+ *   normalizedDeletes: readonly string[],
+ *   dryRun?: boolean,
+ * }} plan
+ */
+export function validateAndApplySkillSyncPlan({
+  rootDir,
+  normalizedFiles,
+  normalizedDeletes,
+  dryRun = false,
+}) {
+  const plannedDeletesSet = new Set(normalizedDeletes);
+  const plannedWritePaths = new Set(normalizedFiles.map((entry) => entry.path));
+
+  for (const relPath of normalizedDeletes) {
+    const fullPath = resolve(rootDir, relPath);
+    assertInsideRoot(rootDir, fullPath);
+    assertNoSymlinkAncestors(rootDir, relPath);
+    const stat = lstatOrNull(fullPath);
+    if (stat?.isDirectory()) {
+      throw new Error(`ディレクトリは削除対象にできません: ${relPath}`);
+    }
+  }
+
+  for (const entry of normalizedFiles) {
+    const { ancestorScheduledForDelete } = assertNoSymlinkAncestors(
+      rootDir,
+      entry.path,
+      plannedDeletesSet,
+      plannedWritePaths,
+    );
+    if (!ancestorScheduledForDelete) {
+      assertWriteTargetSafe(rootDir, entry, plannedDeletesSet);
+    }
+  }
+
+  for (const relPath of normalizedDeletes) {
+    const fullPath = resolve(rootDir, relPath);
+    const stat = lstatOrNull(fullPath);
+    if (stat?.isSymbolicLink()) {
+      throw new Error(`シンボリックリンクは削除対象にできません: ${relPath}`);
+    }
+  }
+
+  if (dryRun) {
+    return;
+  }
+
+  for (const relPath of normalizedDeletes) {
+    const fullPath = resolve(rootDir, relPath);
+    assertInsideRoot(rootDir, fullPath);
+    const stat = lstatOrNull(fullPath);
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) {
+      throw new Error(`シンボリックリンクは削除対象にできません: ${relPath}`);
+    }
+    if (stat.isDirectory()) {
+      throw new Error(`ディレクトリは削除対象にできません: ${relPath}`);
+    }
+    unlinkSync(fullPath);
+    pruneEmptySkillDirs(rootDir, relPath);
+  }
+
+  for (const entry of normalizedFiles) {
+    const fullPath = resolve(rootDir, entry.path);
+    assertInsideRoot(rootDir, fullPath);
+    assertNoSymlinkAncestors(rootDir, entry.path);
+    mkdirSync(dirname(fullPath), { recursive: true });
+    assertNoSymlinkAncestors(rootDir, entry.path);
+
+    if (entry.kind === 'file') {
+      const stat = lstatOrNull(fullPath);
+      if (stat && !stat.isFile()) {
+        throw new Error(
+          `既存エントリが通常ファイルではないため上書きを中止しました: ${entry.path}`,
+        );
+      }
+      const content = Buffer.from(entry.contentBase64, 'base64');
+      writeFileSync(fullPath, content, { mode: 0o644 });
+      chmodSync(fullPath, 0o644);
+    } else {
+      const stat = lstatOrNull(fullPath);
+      if (stat) {
+        if (!stat.isSymbolicLink()) {
+          throw new Error(
+            `シンボリックリンク配置先に通常ファイルまたはディレクトリが存在します: ${entry.path}`,
+          );
+        }
+        unlinkSync(fullPath);
+      }
+      symlinkSync(entry.target, fullPath);
     }
   }
 }
@@ -192,61 +407,18 @@ async function main(argv) {
     );
   }
 
-  for (const relPath of validation.normalizedDeletes) {
-    assertNoSymlinkAncestors(prDir, relPath);
-  }
-  for (const entry of validation.normalizedFiles) {
-    assertNoSymlinkAncestors(prDir, entry.path);
-  }
+  validateAndApplySkillSyncPlan({
+    rootDir: prDir,
+    normalizedFiles: validation.normalizedFiles,
+    normalizedDeletes: validation.normalizedDeletes,
+    dryRun,
+  });
 
   if (dryRun) {
     console.log(
       `[dry-run] 検証成功: targetPackages=${validation.normalizedTargetPackages.join(',')} files=${validation.normalizedFiles.length} deletes=${validation.normalizedDeletes.length} totalBytes=${validation.totalBytes}`,
     );
     return;
-  }
-
-  for (const relPath of validation.normalizedDeletes) {
-    const fullPath = resolve(prDir, relPath);
-    assertInsideRoot(prDir, fullPath);
-    const stat = lstatOrNull(fullPath);
-    if (!stat) continue;
-    if (stat.isDirectory()) {
-      throw new Error(`ディレクトリは削除対象にできません: ${relPath}`);
-    }
-    unlinkSync(fullPath);
-    pruneEmptySkillDirs(prDir, relPath);
-  }
-
-  for (const entry of validation.normalizedFiles) {
-    const fullPath = resolve(prDir, entry.path);
-    assertInsideRoot(prDir, fullPath);
-    assertNoSymlinkAncestors(prDir, entry.path);
-    mkdirSync(dirname(fullPath), { recursive: true });
-    assertNoSymlinkAncestors(prDir, entry.path);
-
-    if (entry.kind === 'file') {
-      const stat = lstatOrNull(fullPath);
-      if (stat && !stat.isFile()) {
-        throw new Error(
-          `既存エントリが通常ファイルではないため上書きを中止しました: ${entry.path}`,
-        );
-      }
-      const content = Buffer.from(entry.contentBase64, 'base64');
-      writeFileSync(fullPath, content, { mode: 0o644 });
-      chmodSync(fullPath, 0o644);
-    } else {
-      const stat = lstatOrNull(fullPath);
-      if (stat) {
-        if (!stat.isSymbolicLink()) {
-          throw new Error(
-            `シンボリックリンク配置先に通常ファイルまたはディレクトリが存在します: ${entry.path}`,
-          );
-        }
-        unlinkSync(fullPath);
-      }
-      symlinkSync(entry.target, fullPath);
-    }
   }
 
   const touchedPaths = [
@@ -319,7 +491,21 @@ async function main(argv) {
   writeSummary(summaryPath, summaryLines);
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      realpathSync(process.argv[1]) ===
+      realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  });
+}
