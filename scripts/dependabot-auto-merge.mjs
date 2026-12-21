@@ -3,7 +3,10 @@
 import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { fetchCompleteActionsList } from './actions-list.mjs';
+import {
+  fetchCompleteActionsList,
+  InvalidActionsListError,
+} from './actions-list.mjs';
 import {
   fetchLiveDependabotPrContext as defaultFetchLiveDependabotPrContext,
   ghJson as defaultGhJson,
@@ -15,10 +18,7 @@ import {
   isDependabotRestAuthor,
 } from './lib/dependabot-policy.mjs';
 import { apiFailure, resolveNextGraphqlCursor } from './lib/release-shared.mjs';
-import {
-  DEFAULT_REQUIRED_CHECK_NAME,
-  GITHUB_ACTIONS_APP_ID,
-} from './lib/skill-sync-guard.mjs';
+import { checkRequiredCiPassed } from './release-github.mjs';
 
 const GITHUB_ACTIONS_BOT_LOGIN = 'github-actions[bot]';
 const WORKFLOW_FILE = 'dependabot-auto-merge.yml';
@@ -569,56 +569,6 @@ export function runDependabotAutoMerge(deps = {}) {
       );
       appendFileSync(outPath, `${lines.join('\n')}\n`, 'utf8');
     });
-
-  /**
-   * @param {string} repo
-   * @param {string} headSha
-   */
-  function fetchAllCheckRuns(repo, headSha) {
-    const runs = [];
-    for (let page = 1; ; page += 1) {
-      const response = ghJson([
-        'api',
-        `repos/${repo}/commits/${headSha}/check-runs?per_page=100&page=${page}`,
-      ]);
-      if (!Array.isArray(response?.check_runs)) {
-        throw new Error(
-          `check-runs 応答が配列ではありません (${headSha}, page=${page})`,
-        );
-      }
-      runs.push(...response.check_runs);
-      if (response.check_runs.length < 100) return runs;
-    }
-  }
-
-  /**
-   * 必須チェック `check`（GitHub Actions app_id=15368）が headSha で成功済みか検証する。
-   * @param {{ repo: string, headSha: string }} input
-   * @returns {{ ok: boolean, message: string }}
-   */
-  function verifyRequiredChecksGreen({ repo, headSha }) {
-    const checkRuns = fetchAllCheckRuns(repo, headSha);
-    const matchingCiRuns = checkRuns
-      .filter(
-        (run) =>
-          run?.name === DEFAULT_REQUIRED_CHECK_NAME &&
-          run?.app?.id === GITHUB_ACTIONS_APP_ID &&
-          run?.head_sha === headSha,
-      )
-      .sort((a, b) => Number(b.id ?? 0) - Number(a.id ?? 0));
-    const latestCi = matchingCiRuns[0];
-    if (latestCi?.status !== 'completed' || latestCi.conclusion !== 'success') {
-      return {
-        ok: false,
-        message: `必須チェック ${DEFAULT_REQUIRED_CHECK_NAME} (app_id=${GITHUB_ACTIONS_APP_ID}) が success ではありません`,
-      };
-    }
-
-    return {
-      ok: true,
-      message: `必須チェック ${DEFAULT_REQUIRED_CHECK_NAME} (app_id=${GITHUB_ACTIONS_APP_ID}) が success です`,
-    };
-  }
 
   /**
    * @param {string} repo
@@ -1348,13 +1298,16 @@ export function runDependabotAutoMerge(deps = {}) {
     };
   }
 
-  const checks = verifyRequiredChecksGreen({
-    repo,
-    headSha,
-  });
-  if (!checks.ok) {
+  let green = false;
+  try {
+    green = checkRequiredCiPassed(repo, headSha, ghJson);
+  } catch (error) {
+    if (!(error instanceof InvalidActionsListError)) throw error;
+    warn(error.message);
+  }
+  if (!green) {
     log(
-      `[skip] 直接マージ前の必須チェック確認を満たさなかったため中止しました: ${checks.message}`,
+      '[skip] 直接マージ前に最新 head の必須 CI 成功を確認できないため中止しました',
     );
     return {
       action: 'aborted_checks_not_green',

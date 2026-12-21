@@ -2099,7 +2099,6 @@ export function decideNextCloudflarePage({
     if (fetchedCount === total) return done;
     return fetchedCount === 0 || fetchedCount > total ? mismatch : advance;
   }
-  // 総数を返さない一覧は、満杯なら次のページが空であることまで確認する。
   if (!nonnegative(pageItemCount)) return stop('INVALID_PAGINATION_INPUT');
   return pageItemCount < (resultInfo?.perPage ?? 10) ? done : advance;
 }

@@ -923,7 +923,6 @@ export function createDeployProductionCli(overrides = {}) {
           missingId = true;
           continue;
         }
-        // 境界の重複だけを許容し、同じ ID に矛盾する配信証跡があれば停止する。
         if (byId.has(id) && !isDeepStrictEqual(byId.get(id), item))
           throw fail('CONFLICTING_ID');
         byId.set(id, item);

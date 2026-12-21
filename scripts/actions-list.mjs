@@ -1,6 +1,8 @@
+export class InvalidActionsListError extends Error {}
+
 /**
  * @param {(page: number) => any} fetchPage
- * @param {'workflow_runs' | 'jobs'} key
+ * @param {'workflow_runs' | 'jobs' | 'check_runs'} key
  * @param {string} label
  */
 export function fetchCompleteActionsList(fetchPage, key, label) {
@@ -11,7 +13,9 @@ export function fetchCompleteActionsList(fetchPage, key, label) {
     const response = fetchPage(page);
     const entries = response?.[key];
     if (!Array.isArray(entries)) {
-      throw new Error(`${label}応答が配列ではありません (page=${page})`);
+      throw new InvalidActionsListError(
+        `${label}応答が配列ではありません (page=${page})`,
+      );
     }
     if (Object.hasOwn(response, 'total_count')) {
       const count = response.total_count;
@@ -20,13 +24,15 @@ export function fetchCompleteActionsList(fetchPage, key, label) {
         count < 0 ||
         (totalCount !== null && count !== totalCount)
       ) {
-        throw new Error(`${label}の total_count が不正です (page=${page})`);
+        throw new InvalidActionsListError(
+          `${label}の total_count が不正です (page=${page})`,
+        );
       }
       totalCount = count;
     }
     for (const item of entries) {
       if (!Number.isSafeInteger(item?.id) || item.id < 1 || ids.has(item.id)) {
-        throw new Error(
+        throw new InvalidActionsListError(
           `${label}の ID が不正または重複しています (page=${page})`,
         );
       }
@@ -34,11 +40,15 @@ export function fetchCompleteActionsList(fetchPage, key, label) {
       items.push(item);
     }
     if (totalCount !== null && items.length > totalCount) {
-      throw new Error(`${label}の取得件数が total_count を超えています`);
+      throw new InvalidActionsListError(
+        `${label}の取得件数が total_count を超えています`,
+      );
     }
     if (entries.length < 100) {
       if (totalCount !== null && items.length !== totalCount) {
-        throw new Error(`${label}の取得件数が total_count と一致しません`);
+        throw new InvalidActionsListError(
+          `${label}の取得件数が total_count と一致しません`,
+        );
       }
       return items;
     }

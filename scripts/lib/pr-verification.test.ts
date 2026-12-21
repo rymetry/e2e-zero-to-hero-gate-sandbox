@@ -3154,6 +3154,41 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     expect(passed(1)).toBe(true);
     expect(passed(undefined)).toBe(false);
     expect(passed(0)).toBe(false);
+    expect(passed(2)).toBe(false);
+  });
+
+  it('rejects a later failed check and truncated pages when auditing the current head', () => {
+    const check = {
+      name: 'check',
+      app: { id: 15368 },
+      head_sha: HEAD_1,
+      status: 'completed',
+      conclusion: 'success',
+    };
+    const first = Array.from({ length: 100 }, (_, i) => ({
+      ...check,
+      id: i + 1,
+    }));
+    const audit = (conclusion: string, total_count: number) => {
+      const pages: number[] = [];
+      const result = checkCurrentHead(HEAD_1, 'owner/site', (args) => {
+        const page = Number(
+          new URL(`https://api.github.com/${args[1]}`).searchParams.get(
+            'page',
+          ) ?? 1,
+        );
+        pages.push(page);
+        return {
+          total_count,
+          check_runs: page === 1 ? first : [{ ...check, id: 101, conclusion }],
+        };
+      });
+      expect(pages).toEqual([1, 2]);
+      return result;
+    };
+    expect(audit('success', 101)).toBe(true);
+    expect(audit('failure', 101)).toBe(false);
+    expect(audit('success', 102)).toBe(false);
   });
 
   it('looks up all undeployed commits beyond twenty and keeps missing lookup errors explicit', () => {

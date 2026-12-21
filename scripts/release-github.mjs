@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { fetchCompleteActionsList } from './actions-list.mjs';
 import {
   GITHUB_ACTIONS_APP_ID,
   REQUIRED_CHECK_NAME,
@@ -162,21 +163,23 @@ export function contentHistory(node) {
  * @param {typeof ghJson} gh
  */
 export function checkRequiredCiPassed(repo, headSha, gh) {
-  const result = gh([
-    'api',
-    `repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(REQUIRED_CHECK_NAME)}&per_page=100`,
-  ]);
-  if (!Array.isArray(result?.check_runs)) return false;
+  const checks = fetchCompleteActionsList(
+    (page) =>
+      gh([
+        'api',
+        `repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(REQUIRED_CHECK_NAME)}&per_page=100&page=${page}`,
+      ]),
+    'check_runs',
+    '必須 CI',
+  );
   let latest;
-  for (const run of result.check_runs) {
-    if (!run) return false;
+  for (const run of checks) {
     if (
       run.name !== REQUIRED_CHECK_NAME ||
       run.app?.id !== GITHUB_ACTIONS_APP_ID ||
       run.head_sha !== headSha
     )
       continue;
-    if (!Number.isSafeInteger(run.id) || run.id < 1) return false;
     if (!latest || run.id > latest.id) latest = run;
   }
   return latest?.status === 'completed' && latest.conclusion === 'success';
