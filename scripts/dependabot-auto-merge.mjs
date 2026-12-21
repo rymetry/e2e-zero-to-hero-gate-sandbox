@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 
-import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchCompleteActionsList } from './actions-list.mjs';
-import { fetchLiveDependabotPrContext as defaultFetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
+import {
+  fetchLiveDependabotPrContext as defaultFetchLiveDependabotPrContext,
+  ghJson as defaultGhJson,
+  parseDependabotArgs,
+} from './dependabot-fetch.mjs';
 import {
   DEPENDABOT_LOGIN,
   evaluateDependabotPolicy,
+  isDependabotRestAuthor,
 } from './lib/dependabot-policy.mjs';
 import { apiFailure, resolveNextGraphqlCursor } from './lib/release-shared.mjs';
 import {
@@ -16,7 +20,6 @@ import {
   GITHUB_ACTIONS_APP_ID,
 } from './lib/skill-sync-guard.mjs';
 
-const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const GITHUB_ACTIONS_BOT_LOGIN = 'github-actions[bot]';
 const WORKFLOW_FILE = 'dependabot-auto-merge.yml';
 const PAUSED_VAR_NAME = 'DEPENDABOT_AUTO_MERGE_PAUSED';
@@ -136,24 +139,26 @@ function requireKnownPauseStatus(status) {
 }
 
 /**
- * @param {string[]} args
- * @param {string} [input]
+ * gh は -F で数値を変換する。ID・SHA・カーソルは -f で文字列のまま渡す。
+ * @param {typeof defaultGhJson} ghJson
+ * @param {string} query
+ * @param {Record<string, string | number | null>} variables
+ * @param {string} failure
  */
-function defaultGhRaw(args, input) {
-  return execFileSync('gh', args, {
-    encoding: 'utf8',
-    input,
-    maxBuffer: MAX_BUFFER_BYTES,
-    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-  });
-}
-
-/**
- * @param {string[]} args
- * @param {string} [input]
- */
-function defaultGhJson(args, input) {
-  return JSON.parse(defaultGhRaw(args, input));
+function graphql(ghJson, query, variables, failure) {
+  const args = ['api', 'graphql', '-f', `query=${query}`];
+  for (const [key, value] of Object.entries(variables)) {
+    if (value !== null)
+      args.push(typeof value === 'number' ? '-F' : '-f', `${key}=${value}`);
+  }
+  const response = ghJson(args);
+  if (Array.isArray(response?.errors) && response.errors.length > 0) {
+    const messages = response.errors
+      .map((error) => error?.message ?? '')
+      .join('; ');
+    throw new Error(`${failure}: ${messages}`);
+  }
+  return response?.data;
 }
 
 /** @param {unknown} error */
@@ -170,52 +175,14 @@ function extractErrorText(error) {
   return `${stderr}\n${stdout}\n${message}`;
 }
 
-/** @param {string} text */
-function isAutoMergeNotEnabledMessage(text) {
-  return /auto[\s-]?merge is not enabled/i.test(text);
-}
-
-/** @param {unknown} user */
-export function isDependabotRestAuthor(user) {
-  if (!user || typeof user !== 'object') return false;
-  const record = /** @type {Record<string, unknown>} */ (user);
-  return record.login === DEPENDABOT_LOGIN && record.type === 'Bot';
-}
-
 /** @param {unknown} author */
 export function isDependabotGraphqlAuthor(author) {
   if (!author || typeof author !== 'object') return false;
   const record = /** @type {Record<string, unknown>} */ (author);
-  const login = typeof record.login === 'string' ? record.login : '';
-  const typeName =
-    typeof record.__typename === 'string' ? record.__typename : '';
   return (
-    typeName === 'Bot' && (login === 'dependabot' || login === DEPENDABOT_LOGIN)
+    record.__typename === 'Bot' &&
+    (record.login === 'dependabot' || record.login === DEPENDABOT_LOGIN)
   );
-}
-
-/** @param {string[]} argv */
-function parseArgs(argv) {
-  /** @type {Record<string, string | boolean>} */
-  const flags = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (!token.startsWith('--')) continue;
-    const stripped = token.slice(2);
-    const eqIndex = stripped.indexOf('=');
-    if (eqIndex !== -1) {
-      flags[stripped.slice(0, eqIndex)] = stripped.slice(eqIndex + 1);
-      continue;
-    }
-    const next = argv[i + 1];
-    if (next !== undefined && !next.startsWith('--')) {
-      flags[stripped] = next;
-      i += 1;
-    } else {
-      flags[stripped] = true;
-    }
-  }
-  return flags;
 }
 
 /**
@@ -516,53 +483,24 @@ export function ensureAutoMergeDisabled({
   }
 
   try {
-    const mutationResult = ghJson([
-      'api',
-      'graphql',
-      '-f',
-      `query=${DISABLE_AUTO_MERGE_MUTATION}`,
-      '-f',
-      `pullRequestId=${nodeId}`,
-    ]);
-    if (
-      Array.isArray(mutationResult?.errors) &&
-      mutationResult.errors.length > 0
-    ) {
-      const messages = mutationResult.errors
-        .map((entry) => entry?.message ?? '')
-        .join('; ');
-      if (!isAutoMergeNotEnabledMessage(messages)) {
-        throw new Error(`disablePullRequestAutoMerge failed: ${messages}`);
-      }
-    }
+    graphql(
+      ghJson,
+      DISABLE_AUTO_MERGE_MUTATION,
+      { pullRequestId: nodeId },
+      'disablePullRequestAutoMerge failed',
+    );
   } catch (error) {
-    const errorText = extractErrorText(error);
-    if (!isAutoMergeNotEnabledMessage(errorText)) {
+    if (!/auto[\s-]?merge is not enabled/i.test(extractErrorText(error)))
       throw error;
-    }
   }
 
-  const readBack = ghJson([
-    'api',
-    'graphql',
-    '-f',
-    `query=${READ_AUTO_MERGE_STATE_QUERY}`,
-    '-f',
-    `owner=${owner}`,
-    '-f',
-    `name=${name}`,
-    '-F',
-    `prNumber=${prNumber}`,
-  ]);
-  if (Array.isArray(readBack?.errors) && readBack.errors.length > 0) {
-    const messages = readBack.errors
-      .map((entry) => entry?.message ?? '')
-      .join('; ');
-    throw new Error(
-      `PR #${prNumber} の autoMergeRequest read-back に失敗しました: ${messages}`,
-    );
-  }
-  const prNode = readBack?.data?.repository?.pullRequest;
+  const data = graphql(
+    ghJson,
+    READ_AUTO_MERGE_STATE_QUERY,
+    { owner, name, prNumber },
+    `PR #${prNumber} の autoMergeRequest read-back に失敗しました`,
+  );
+  const prNode = data?.repository?.pullRequest;
   if (!prNode) {
     throw new Error(
       `PR #${prNumber} の autoMergeRequest read-back 結果を取得できませんでした`,
@@ -732,25 +670,13 @@ export function runDependabotAutoMerge(deps = {}) {
     if (!owner || !name) {
       throw new Error(`リポジトリ指定が不正です: ${targetRepo}`);
     }
-    const res = ghJson([
-      'api',
-      'graphql',
-      '-f',
-      `query=${READ_LIGHTWEIGHT_PR_META_QUERY}`,
-      '-f',
-      `owner=${owner}`,
-      '-f',
-      `name=${name}`,
-      '-F',
-      `prNumber=${targetPrNumber}`,
-    ]);
-    if (Array.isArray(res?.errors) && res.errors.length > 0) {
-      const messages = res.errors.map((e) => e?.message ?? '').join('; ');
-      throw new Error(
-        `PR #${targetPrNumber} の軽量メタデータ取得に失敗しました: ${messages}`,
-      );
-    }
-    const prNode = res?.data?.repository?.pullRequest;
+    const data = graphql(
+      ghJson,
+      READ_LIGHTWEIGHT_PR_META_QUERY,
+      { owner, name, prNumber: targetPrNumber },
+      `PR #${targetPrNumber} の軽量メタデータ取得に失敗しました`,
+    );
+    const prNode = data?.repository?.pullRequest;
     if (!prNode) {
       throw new Error(
         `PR #${targetPrNumber} の軽量メタデータを取得できませんでした`,
@@ -797,24 +723,14 @@ export function runDependabotAutoMerge(deps = {}) {
     let cursor = null;
     /** @type {Set<string>} */
     const seenCursors = new Set();
-    for (;;) {
-      const args = [
-        'api',
-        'graphql',
-        '-f',
-        `query=${LIST_OPEN_PULL_REQUESTS_QUERY}`,
-        '-f',
-        `owner=${owner}`,
-        '-f',
-        `name=${name}`,
-      ];
-      if (cursor) args.push('-f', `cursor=${cursor}`);
-      const res = ghJson(args);
-      if (Array.isArray(res?.errors) && res.errors.length > 0) {
-        const messages = res.errors.map((e) => e?.message ?? '').join('; ');
-        throw new Error(`オープン PR 一覧の取得に失敗しました: ${messages}`);
-      }
-      const conn = res?.data?.repository?.pullRequests;
+    do {
+      const data = graphql(
+        ghJson,
+        LIST_OPEN_PULL_REQUESTS_QUERY,
+        { owner, name, cursor },
+        'オープン PR 一覧の取得に失敗しました',
+      );
+      const conn = data?.repository?.pullRequests;
       if (!conn || !Array.isArray(conn.nodes)) {
         throw new Error('オープン PR 一覧の GraphQL 応答形式が不正です');
       }
@@ -828,34 +744,26 @@ export function runDependabotAutoMerge(deps = {}) {
           incomplete = true;
           continue;
         }
-        if (isDependabotGraphqlAuthor(node.author)) {
-          if (
-            typeof node.id !== 'string' ||
-            !node.id.trim() ||
-            !Number.isSafeInteger(node.number) ||
-            node.number <= 0
-          ) {
-            incomplete = true;
-            continue;
-          }
-          const pr = {
-            id: node.id,
-            number: node.number,
-            autoMergeRequest: node.autoMergeRequest,
-          };
-          prs.push(pr);
-          // 途中のページが取得できなくても、確認できた予約を解除対象に残す。
-          observedPrs.set(pr.number, pr);
+        if (!isDependabotGraphqlAuthor(node.author)) continue;
+        if (
+          typeof node.id !== 'string' ||
+          !node.id.trim() ||
+          !Number.isSafeInteger(node.number) ||
+          node.number <= 0
+        ) {
+          incomplete = true;
+          continue;
         }
+        prs.push(node);
+        // 途中のページが取得できなくても、確認できた予約を解除対象に残す。
+        observedPrs.set(node.number, node);
       }
-      const nextCursor = resolveNextGraphqlCursor(
+      cursor = resolveNextGraphqlCursor(
         conn.pageInfo,
         seenCursors,
         'オープン PR 一覧',
       );
-      if (nextCursor === null) break;
-      cursor = nextCursor;
-    }
+    } while (cursor !== null);
     if (incomplete)
       throw new Error('オープン PR の識別情報または予約状態を取得できません');
     return prs;
@@ -893,7 +801,7 @@ export function runDependabotAutoMerge(deps = {}) {
     return [...found.values()];
   }
 
-  const flags = parseArgs(argv);
+  const flags = parseDependabotArgs(argv);
   const dryRun = flags['dry-run'] === true;
   const repo =
     (typeof flags.repo === 'string' ? flags.repo : '') ||
@@ -1282,16 +1190,7 @@ export function runDependabotAutoMerge(deps = {}) {
   let policy;
   try {
     context = fetchLiveDependabotPrContext(repo, prNumber);
-    policy = evaluateDependabotPolicy({
-      pr: context.pr,
-      commits: context.commits,
-      changedFiles: context.changedFiles,
-      diffTruncated: context.diffTruncated,
-      repoFullName: context.repoFullName,
-      ecosystemData: context.ecosystemData,
-      resolvedTagShas: context.resolvedTagShas,
-      paused: false,
-    });
+    policy = evaluateDependabotPolicy(context);
   } catch (error) {
     if (!dryRun) {
       try {
@@ -1391,36 +1290,16 @@ export function runDependabotAutoMerge(deps = {}) {
 
   let cleanStatusFallback = false;
   try {
-    const graphqlResult = ghJson([
-      'api',
-      'graphql',
-      '-f',
-      `query=${ENABLE_AUTO_MERGE_MUTATION}`,
-      '-f',
-      `pullRequestId=${context.pr.nodeId}`,
-      '-f',
-      `expectedHeadOid=${headSha}`,
-    ]);
-    if (
-      Array.isArray(graphqlResult?.errors) &&
-      graphqlResult.errors.length > 0
-    ) {
-      const messages = graphqlResult.errors
-        .map((entry) => entry?.message ?? '')
-        .join('; ');
-      if (/Pull request is in clean status/i.test(messages)) {
-        cleanStatusFallback = true;
-      } else {
-        throw new Error(`enablePullRequestAutoMerge failed: ${messages}`);
-      }
-    }
+    graphql(
+      ghJson,
+      ENABLE_AUTO_MERGE_MUTATION,
+      { pullRequestId: context.pr.nodeId, expectedHeadOid: headSha },
+      'enablePullRequestAutoMerge failed',
+    );
   } catch (error) {
-    const errorText = extractErrorText(error);
-    if (/Pull request is in clean status/i.test(errorText)) {
-      cleanStatusFallback = true;
-    } else {
+    if (!/Pull request is in clean status/i.test(extractErrorText(error)))
       throw error;
-    }
+    cleanStatusFallback = true;
   }
 
   if (!cleanStatusFallback) {

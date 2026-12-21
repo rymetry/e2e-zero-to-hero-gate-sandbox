@@ -467,7 +467,14 @@ describe('ensureAutoMergeDisabled', () => {
         }
         if (joined.includes('ReadDependabotAutoMergeState')) {
           calls.push('read-back');
-          expect(joined).toContain('prNumber=101');
+          expect(args.slice(4)).toEqual([
+            '-f',
+            'owner=rymetry',
+            '-f',
+            'name=e2e-zero-to-hero',
+            '-F',
+            'prNumber=101',
+          ]);
           return {
             data: {
               repository: {
@@ -537,6 +544,42 @@ describe('ensureAutoMergeDisabled', () => {
               },
       }),
     ).toThrow(/PR #101.*read-back.*識別情報/);
+  });
+
+  it.each([
+    ['mutation', 'disablePullRequestAutoMerge failed: denied'],
+    [
+      'read-back',
+      'PR #101 の autoMergeRequest read-back に失敗しました: denied',
+    ],
+  ])('rejects partial GraphQL data on %s', (failure, expected) => {
+    const calls: string[] = [];
+    expect(() =>
+      ensureAutoMergeDisabled({
+        repo: REPO,
+        prNumber: 101,
+        nodeId: PR_NODE_ID,
+        ghJson: (args) => {
+          const operation = args
+            .join(' ')
+            .includes('disablePullRequestAutoMerge')
+            ? 'mutation'
+            : 'read-back';
+          calls.push(operation);
+          return {
+            errors: operation === failure ? [{ message: 'denied' }] : [],
+            data: {
+              repository: {
+                pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+              },
+            },
+          };
+        },
+      }),
+    ).toThrow(expected);
+    expect(calls).toEqual(
+      failure === 'mutation' ? ['mutation'] : ['mutation', 'read-back'],
+    );
   });
 
   it('succeeds idempotently when mutation reports auto-merge is not enabled and read-back confirms null', () => {
@@ -1491,6 +1534,12 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
         }
         if (joined.includes('enablePullRequestAutoMerge')) {
           calls.push('enable');
+          expect(args.slice(4)).toEqual([
+            '-f',
+            'pullRequestId=PR_RACE_104',
+            '-f',
+            `expectedHeadOid=${HEAD_SHA}`,
+          ]);
           return {
             data: {
               enablePullRequestAutoMerge: {
@@ -2140,6 +2189,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
     const summary: string[] = [];
     const warnings: string[] = [];
     let listCalls = 0;
+    const listRequests: string[][] = [];
 
     const result = runDependabotAutoMerge({
       argv: ['--emergency-stop'],
@@ -2164,6 +2214,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           throw makeHttpError(403, 'Resource not accessible by integration');
         }
         if (joined.includes('ListOpenPullRequestsAutoMerge')) {
+          listRequests.push(args);
           const hasCursor = joined.includes('cursor=CUR_2');
           if (!hasCursor) {
             listCalls += 1;
@@ -2302,6 +2353,20 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
     });
 
     expect(disabledNodes).toEqual(['PR_DEP_11', 'PR_DEP_13']);
+    const firstPage = [
+      'api',
+      'graphql',
+      '-f',
+      expect.stringMatching(
+        /query=.*pullRequests\(states: \[OPEN\], first: 100, after: \$cursor\)/s,
+      ),
+      '-f',
+      'owner=rymetry',
+      '-f',
+      'name=e2e-zero-to-hero',
+    ];
+    const nextPage = [...firstPage, '-f', 'cursor=CUR_2'];
+    expect(listRequests).toEqual([firstPage, nextPage, firstPage, nextPage]);
     expect(scannedRunStatuses).toEqual([
       'in_progress',
       'queued',
@@ -3141,6 +3206,10 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
     'final-prs',
     'final-null-node',
     'final-no-reservation-field',
+    'final-graphql-errors',
+    'final-missing-cursor',
+    'final-unsafe-number',
+    'final-missing-author',
   ] as const)(
     'continues possible emergency-stop checks after %s fails without exposing the error',
     (failure) => {
@@ -3193,18 +3262,30 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 (failure === 'final-prs' && prScans === 2)
               )
                 throw new Error(secret);
+              const invalidNodes: Record<string, unknown[]> = {
+                'final-null-node': [null],
+                'final-no-reservation-field': [
+                  { id: node.id, number: 10, author: node.author },
+                ],
+                'final-unsafe-number': [
+                  { ...node, number: Number.MAX_SAFE_INTEGER + 1 },
+                ],
+                'final-missing-author': [{ ...node, author: null }],
+              };
               return {
+                errors:
+                  disabled && failure === 'final-graphql-errors'
+                    ? [{ message: secret }]
+                    : [],
                 data: {
                   repository: {
                     pullRequests: {
-                      pageInfo: { hasNextPage: false, endCursor: null },
-                      nodes: !disabled
-                        ? [node]
-                        : failure === 'final-null-node'
-                          ? [null]
-                          : failure === 'final-no-reservation-field'
-                            ? [{ id: node.id, number: 10, author: node.author }]
-                            : [],
+                      pageInfo: {
+                        hasNextPage:
+                          disabled && failure === 'final-missing-cursor',
+                        endCursor: null,
+                      },
+                      nodes: disabled ? (invalidNodes[failure] ?? []) : [node],
                     },
                   },
                 },

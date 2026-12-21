@@ -1788,6 +1788,38 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
     };
   }
 
+  it.each([0, -1, 1.5, '601', Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid deployment ID %j before posting status or invoking Wrangler',
+    async (id) => {
+      const effects: string[] = [];
+      const cli = createDeployProductionCli({
+        env: {
+          GH_REPO: REPO,
+          CLOUDFLARE_ACCOUNT_ID: 'acc-1',
+          CLOUDFLARE_API_TOKEN: 'tok-1',
+          RELEASE_HOLD_ISSUE_NUMBER: '99',
+          TARGET_SHA: SHA_PREV,
+          ROLLBACK_VERSION_ID: CF_VER_PREV,
+          DEPLOY_REASON: 'Rollback test',
+          GITHUB_RUN_ID: '850',
+          SELF_JOB_NAME: 'rollback',
+        },
+        ghJson: makeRollbackBaseGhJson(),
+        ghSend: (method, path) => {
+          effects.push(`${method} ${path}`);
+          return { id, sha: SHA_PREV };
+        },
+        fetchCloudflareState: async () => ({
+          cfDeployments: [],
+          cfVersions: [{ id: CF_VER_PREV, tag: 'fwd-101' }],
+        }),
+        execWrangler: () => effects.push('rollback'),
+      });
+      await expect(cli.cmdRollback()).rejects.toThrow(/INVALID_DEPLOYMENT_ID/);
+      expect(effects).toEqual([`POST repos/${REPO}/deployments`]);
+    },
+  );
+
   it('aborts rollback if a new hold begins after the stop check', async () => {
     const gh = makeRollbackBaseGhJson();
     const effects: string[] = [];
@@ -3526,6 +3558,7 @@ describe('strict artifact manifest, hold-status, and cmdDeploy fail-closed guard
       'scripts/deploy-production.mjs',
       'scripts/actions-list.mjs',
       'scripts/deployment-history.mjs',
+      'scripts/release-github.mjs',
       'scripts/lib/deploy-gate.mjs',
       'scripts/lib/release-hold.mjs',
       'scripts/lib/release-shared.mjs',
@@ -7005,6 +7038,98 @@ describe('Cloudflare pagination without totals', () => {
     apiToken: 'tok-1',
     workerName: 'e2e-zero-to-hero',
   };
+
+  it('reads the observed deployment and version envelopes with different totals', async () => {
+    // 隔離 Worker で観測した一覧の違い。Versions には total_pages がない。
+    const ids = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ id: String(i + 1) }));
+    const requests: string[] = [];
+    const cli = createDeployProductionCli({
+      fetchImpl: async (url) => {
+        const { pathname, search } = new URL(String(url));
+        requests.push(pathname.split('/').at(-1) + search);
+        return makeJsonResponse(
+          pathname.endsWith('/deployments')
+            ? {
+                success: true,
+                result: { deployments: ids(8) },
+                result_info: {
+                  page: 1,
+                  per_page: 10,
+                  count: 8,
+                  total_count: 8,
+                  total_pages: 1,
+                },
+              }
+            : {
+                success: true,
+                result: { items: ids(5) },
+                result_info: {
+                  page: 1,
+                  per_page: 10,
+                  count: 5,
+                  total_count: 5,
+                },
+              },
+        );
+      },
+    });
+    const { cfDeployments, cfVersions } = await cli.fetchCloudflareState(cf);
+    expect(requests.sort()).toEqual(['deployments', 'versions']);
+    expect(cfDeployments.map((x) => x.id)).toEqual([
+      '1',
+      '2',
+      '3',
+      '4',
+      '5',
+      '6',
+      '7',
+      '8',
+    ]);
+    expect(cfVersions.map((x) => x.id)).toEqual(['1', '2', '3', '4', '5']);
+  });
+
+  it.each(['items', 'deployments'])(
+    'refuses conflicting copies of the same %s ID',
+    async (field) => {
+      const cli = createDeployProductionCli({
+        fetchImpl: async (url) => {
+          const href = new URL(String(url));
+          const name = href.pathname.endsWith('/versions')
+            ? 'items'
+            : 'deployments';
+          const page = Number(href.searchParams.get('page') ?? 1);
+          return makeJsonResponse(
+            name === field
+              ? {
+                  success: true,
+                  result: {
+                    [field]: [
+                      {
+                        id: 'repeat',
+                        annotations: {
+                          'workers/tag': `v${page}`,
+                          'workers/message': `m${page}`,
+                        },
+                      },
+                    ],
+                  },
+                  result_info: {
+                    page,
+                    total_pages: 2,
+                    count: 1,
+                    total_count: 1,
+                  },
+                }
+              : { success: true, result: { [name]: [] } },
+          );
+        },
+      });
+      await expect(cli.fetchCloudflareState(cf)).rejects.toThrow(
+        /CLOUDFLARE_PAGINATION_INCOMPLETE.*CONFLICTING_ID/,
+      );
+    },
+  );
 
   it.each([
     { length: 9, pages: [1] },

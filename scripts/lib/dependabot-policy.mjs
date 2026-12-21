@@ -134,6 +134,28 @@ const ACTION_USES_LINE_PATTERN =
 const BLOCK_SCALAR_START_PATTERN =
   /^([ \t]*)(?![ \t]*#)(?:(-[ \t]+)?.*:[ \t]*|-[ \t]+)(?:[!&][^ \t]+[ \t]+)*[|>](?:[1-9]?[+-]?|[+-][1-9]?)(?:[ \t]+#.*)?[ \t]*$/;
 
+/** @param {unknown} user */
+export function isDependabotRestAuthor(user) {
+  if (!user || typeof user !== 'object') return false;
+  const record = /** @type {Record<string, unknown>} */ (user);
+  return record.login === DEPENDABOT_LOGIN && record.type === 'Bot';
+}
+
+/**
+ * @param {readonly string[]} files
+ * @returns {'npm' | 'github-actions' | 'unknown'}
+ */
+export function classifyDependabotFiles(files) {
+  if (!files.length) return 'unknown';
+  if (
+    files.every((file) => file === 'package.json' || file === 'pnpm-lock.yaml')
+  )
+    return 'npm';
+  if (files.every((file) => WORKFLOW_FILE_PATTERN.test(file)))
+    return 'github-actions';
+  return 'unknown';
+}
+
 /** @param {unknown} value */
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -1002,7 +1024,7 @@ export function evaluateDependabotPolicy({
       '同一リポジトリ以外のヘッドからの PR は自動マージ対象外です',
     );
   }
-  if (pr.user?.login !== DEPENDABOT_LOGIN || pr.user?.type !== 'Bot') {
+  if (!isDependabotRestAuthor(pr.user)) {
     return ineligible(
       'PR_AUTHOR_NOT_DEPENDABOT',
       'PR 作成者が dependabot[bot] ではありません',
@@ -1066,10 +1088,8 @@ export function evaluateDependabotPolicy({
     );
   }
 
-  const isAllNpm = changedFiles.every(
-    (file) => file === 'package.json' || file === 'pnpm-lock.yaml',
-  );
-  if (isAllNpm) {
+  const ecosystem = classifyDependabotFiles(changedFiles);
+  if (ecosystem === 'npm') {
     if (!isPlainObject(ecosystemData)) {
       return ineligible(
         'MISSING_ECOSYSTEM_DATA',
@@ -1077,29 +1097,18 @@ export function evaluateDependabotPolicy({
         { ecosystem: 'npm' },
       );
     }
-    const npm = detectUpdatedNpmPackages({
-      basePackageJson: ecosystemData.basePackageJson,
-      headPackageJson: ecosystemData.headPackageJson,
-      baseLockfile: ecosystemData.baseLockfile,
-      headLockfile: ecosystemData.headLockfile,
-      manualOverrides,
-    });
-    if (!npm.ok) {
-      return ineligible(npm.code, npm.message, {
-        ecosystem: 'npm',
-        updatedPackages: npm.updatedPackages,
-        syncedPackages: npm.syncedPackages,
-      });
-    }
+    const npm = detectUpdatedNpmPackages({ ...ecosystemData, manualOverrides });
+    const details = {
+      ecosystem,
+      updatedPackages: npm.updatedPackages,
+      syncedPackages: npm.syncedPackages,
+    };
+    if (!npm.ok) return ineligible(npm.code, npm.message, details);
     if (npm.hasManualPackage) {
       return ineligible(
         'MANUAL_REVIEW_PACKAGE',
         '手動レビュー対象パッケージが含まれるため自動マージ対象外です',
-        {
-          ecosystem: 'npm',
-          updatedPackages: npm.updatedPackages,
-          syncedPackages: npm.syncedPackages,
-        },
+        details,
       );
     }
     if (npm.updatedPackages.length === 0) {
@@ -1113,28 +1122,19 @@ export function evaluateDependabotPolicy({
       return ineligible(
         'MAJOR_NPM_UPDATE',
         'npm のメジャー更新は手動レビューが必要です',
-        {
-          ecosystem: 'npm',
-          updatedPackages: npm.updatedPackages,
-          syncedPackages: npm.syncedPackages,
-        },
+        details,
       );
     }
     return {
       eligible: true,
       reasonCode: 'ELIGIBLE_NPM',
       message: '許可された npm 非メジャー更新のため自動マージ対象です',
-      ecosystem: 'npm',
-      updatedPackages: npm.updatedPackages,
-      syncedPackages: npm.syncedPackages,
+      ...details,
       requiresManualReview: false,
     };
   }
 
-  const isAllWorkflows = changedFiles.every((file) =>
-    WORKFLOW_FILE_PATTERN.test(file),
-  );
-  if (isAllWorkflows) {
+  if (ecosystem === 'github-actions') {
     if (
       !isPlainObject(ecosystemData) ||
       !Array.isArray(ecosystemData.workflowFiles)
