@@ -18,7 +18,7 @@
     "@biomejs/biome": "^2.6.10",
     "@e2e-dev/core": "0.26.1",
     "@e2e-dev/web": "0.17.2",
-    "@mizchi/mutator": "0.5.7",
+    "@mizchi/mutator": "0.5.9",
     "@types/node": "^26",
     "e2e": "0.26.1",
     "pagefind": "^1.6.0",
