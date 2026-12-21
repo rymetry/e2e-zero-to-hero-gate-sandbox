@@ -556,7 +556,7 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /**
-   * GraphQL ページネーションで sandbox-release-3207501 の全 GitHub Deployments を 100 件単位で取得する。
+   * GraphQL ページネーションで sandbox-legacy-10 の全 GitHub Deployments を 100 件単位で取得する。
    * @param {string} repo
    */
   function fetchReleaseDeployments(repo) {
@@ -2869,7 +2869,7 @@ export function createDeployProductionCli(overrides = {}) {
       historyError !== null
         ? [
             `### Reconcile: ${historyError}`,
-            '- `sandbox-release-3207501` Deployment の履歴に不正な記録が存在するため、通常配信はフェイルクローズで停止中です。該当 Deployment の記録内容を確認してください。',
+            '- `sandbox-legacy-10` Deployment の履歴に不正な記録が存在するため、通常配信はフェイルクローズで停止中です。該当 Deployment の記録内容を確認してください。',
           ]
         : null;
     if (liveState.unresolved.length === 0) {
@@ -3199,7 +3199,7 @@ export function createDeployProductionCli(overrides = {}) {
     ];
     if (historyError !== null) {
       lines.push(
-        `> 警告: ${historyError} があるため通常配信は自動停止中です。\`sandbox-release-3207501\` Deployment の記録内容を確認してください。`,
+        `> 警告: ${historyError} があるため通常配信は自動停止中です。\`sandbox-legacy-10\` Deployment の記録内容を確認してください。`,
       );
     }
     const liveShaDrift = Boolean(
@@ -3318,7 +3318,7 @@ export function createDeployProductionCli(overrides = {}) {
         bodyLines.push(
           '### 停止確認済み (STOP_CONFIRMED)',
           `- 確認時刻: \`${nowIso}\``,
-          '- 正しい保留管理 Issue が `OPEN` であり、両デプロイワークフローに実行中の `deploy` / `rollback` ジョブおよび未確定の `sandbox-release-3207501` Deployment が 0 件であることを確認しました。',
+          '- 正しい保留管理 Issue が `OPEN` であり、両デプロイワークフローに実行中の `deploy` / `rollback` ジョブおよび未確定の `sandbox-legacy-10` Deployment が 0 件であることを確認しました。',
         );
       } else if (stop.status === 'STOP_PENDING_IN_FLIGHT') {
         bodyLines.push(
@@ -3347,7 +3347,7 @@ export function createDeployProductionCli(overrides = {}) {
           `- 確認時刻: \`${nowIso}\``,
           `- 理由: \`${stop.reason}\``,
           deploymentsError
-            ? `- 配信履歴を取得・検証できません。取得権限と \`sandbox-release-3207501\` の履歴を確認します。旧形式の失敗記録が原因なら、${recoveryGuide}`
+            ? `- 配信履歴を取得・検証できません。取得権限と \`sandbox-legacy-10\` の履歴を確認します。旧形式の失敗記録が原因なら、${recoveryGuide}`
             : '- 保留状態と実行中の処理を確認し、停止確認を再実行してください。',
         );
       }
