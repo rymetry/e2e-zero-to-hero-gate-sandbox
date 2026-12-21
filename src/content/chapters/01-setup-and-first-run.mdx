@@ -39,7 +39,7 @@ solutionFiles:
 ```bash
 node --version        # v24.8 以上（Node.js 22 なら 22.22.3 以上）
 # Bun を使う場合は bun --version で 1.4.3 以上を確認します
-npx e2e --version     # 0.26.1
+npx e2e --version     # 0.26.0
 ```
 
 `package.json` を開くと、`devDependencies` に 3 つの依存が入っています。環境セットアップで版を固定したので、どれも `^` の付かない完全一致の指定です。テストを書くときに使う核は、`e2e` と `@e2e-dev/web` の 2 つです。
@@ -47,9 +47,9 @@ npx e2e --version     # 0.26.1
 ```json
 {
   "devDependencies": {
-    "@e2e-dev/core": "0.26.1",
+    "@e2e-dev/core": "0.26.0",
     "@e2e-dev/web": "0.17.2",
-    "e2e": "0.26.1"
+    "e2e": "0.26.0"
   }
 }
 ```
@@ -125,7 +125,7 @@ npx e2e run tests/01-setup-and-first-run
 初回実行時にブラウザが無ければ e2e が自動でダウンロードします。出力は次のようになります（時間などは環境で変わります）。
 
 ```text
- RUN  e2e v0.26.1 /Users/.../my-e2e-hands-on
+ RUN  e2e v0.26.0 /Users/.../my-e2e-hands-on
       run 01a185cd-… · targets: web
 
  ✓ |web| tests/01-setup-and-first-run/example.e2e.ts (1 test) 954ms

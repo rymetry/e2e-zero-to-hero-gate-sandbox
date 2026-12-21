@@ -157,7 +157,7 @@ case "$2" in
   */pulls\\?state=open*) printf '%s\\n' '${JSON.stringify(targets)}' ;;
   ${targets.map((pr) => `*/pulls/${pr.number}) printf '%s\\n' '${JSON.stringify(pr)}' ;;`).join('\n  ')}
   */comments*) echo '[]' ;;
-  */pulls/*/commits*) echo '[{"author":{"login":"dependabot[bot]","type":"Bot"},"committer":{"login":"web-flow"},"commit":{"verification":{"verified":true,"reason":"valid"}}}]' ;;
+  */pulls/*/commits*) echo '[{"sha":"${prs[2].head.sha}","author":{"login":"dependabot[bot]","type":"Bot"},"committer":{"login":"web-flow"},"commit":{"verification":{"verified":true,"reason":"valid"}}}]' ;;
   */pulls/3/files*) echo '[{"filename":".github/wrangler/package.json","status":"modified"}]' ;;
   */files*) echo '[{"filename":"README.md","status":"modified"}]' ;;
   */compare/${shared}...${firstBase})

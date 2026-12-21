@@ -313,6 +313,16 @@ describe('checkLivePausedStatus', () => {
     ['malformed body', '{', denied],
     ['missing message', '{"status":"403"}', denied],
     [
+      'missing status and diagnostic',
+      JSON.stringify({ message: forbidden }),
+      '',
+    ],
+    [
+      'conflicting status in response',
+      JSON.stringify({ message: forbidden, status: 500 }),
+      denied,
+    ],
+    [
       'rate limit in JSON',
       '{"status":"403","message":"API rate limit exceeded"}',
       denied,
@@ -711,14 +721,18 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
   );
 
   it.each([
-    ['initial', 1],
-    ['pre-enable', 2],
-    ['post-approval', 3],
-    ['post-enable', 3],
-    ['pre-merge', 3],
+    ['initial', 1, true],
+    ['pre-enable', 2, true],
+    ['pre-enable', 2, false],
+    ['post-approval', 3, true],
+    ['post-approval', 3, false],
+    ['post-enable', 3, true],
+    ['post-enable', 3, false],
+    ['pre-merge', 3, true],
+    ['pre-merge', 3, false],
   ] as const)(
-    'preserves the pause failure when the subsequent API call also fails at %s',
-    (phase, failure) => {
+    'reports the pause failure at %s (pause checks=%i, cleanup fails=%j)',
+    (phase, failure, cleanupFails) => {
       let checks = 0;
       const events: string[] = [];
       const summary: string[] = [];
@@ -787,16 +801,30 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
                   },
                 ],
               };
-            if (
-              query.includes('ReadDependabotPrLightweightMeta') ||
-              query.includes('disablePullRequestAutoMerge')
-            ) {
-              events.push(
-                query.includes('disablePullRequestAutoMerge')
-                  ? 'disable'
-                  : 'read',
-              );
+            if (query.includes('ReadDependabotPrLightweightMeta')) {
+              events.push('read');
               throw makeHttpError(503, 'Service Unavailable');
+            }
+            if (query.includes('disablePullRequestAutoMerge')) {
+              events.push('disable');
+              if (cleanupFails) throw makeHttpError(503, 'Service Unavailable');
+              return {
+                data: {
+                  disablePullRequestAutoMerge: {
+                    pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+                  },
+                },
+              };
+            }
+            if (query.includes('ReadDependabotAutoMergeState')) {
+              events.push('read-back');
+              return {
+                data: {
+                  repository: {
+                    pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+                  },
+                },
+              };
             }
             throw new Error(`Unexpected request: ${query}`);
           },
@@ -807,10 +835,12 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           warn: (...args) => events.push(args.join(' ')),
           appendStepSummary: (lines) => summary.push(...lines),
         }),
-      ).toThrow(/503/);
+      ).toThrow(cleanupFails ? /503/ : /PAUSE_STATUS_UNKNOWN.*502/);
       expect(events).toEqual([
         expect.stringContaining('PAUSE_STATUS_UNKNOWN'),
-        phase === 'initial' ? 'read' : 'disable',
+        ...(phase === 'initial' ? ['read'] : []),
+        ...(phase !== 'initial' ? ['disable'] : []),
+        ...(!cleanupFails ? ['read-back'] : []),
       ]);
       expect(events[0]).toContain('502');
       expect(events[0]).toContain('PR #101');
@@ -820,10 +850,14 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
       expect(report).toContain(phase);
       expect(report).toContain('PAUSE_STATUS_UNKNOWN');
       expect(report).toContain('HTTP 502');
-      expect(report).toContain(
-        '自動マージ予約の解除を確認できませんでした（HTTP 503）',
-      );
-      expect(report).not.toContain('解除済み');
+      if (cleanupFails) {
+        expect(report).toContain(
+          '自動マージ予約の解除を確認できませんでした（HTTP 503）',
+        );
+        expect(report).not.toContain('解除済み');
+      } else {
+        expect(report).toContain('解除済み');
+      }
     },
   );
 
@@ -1757,14 +1791,27 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
     },
   );
 
-  it('aborts with aborted_pr_changed before PUT /merge when livePr.base.ref changes to release or is undefined', () => {
+  it('aborts before PUT /merge if the live PR state, draft, base, or head changed', () => {
     const cases: Array<{
       label: string;
-      base: { ref?: string } | undefined;
+      overrides: Record<string, unknown>;
     }> = [
-      { label: 'base.ref changed to release', base: { ref: 'release' } },
-      { label: 'base.ref is undefined', base: { ref: undefined } },
-      { label: 'base object is missing', base: undefined },
+      {
+        label: 'base.ref changed to release',
+        overrides: { base: { ref: 'release' } },
+      },
+      {
+        label: 'base.ref is undefined',
+        overrides: { base: { ref: undefined } },
+      },
+      { label: 'base object is missing', overrides: { base: undefined } },
+      { label: 'PR closed', overrides: { state: 'closed' } },
+      { label: 'PR reports merged=true', overrides: { merged: true } },
+      { label: 'PR converted to draft', overrides: { draft: true } },
+      {
+        label: 'head SHA changed',
+        overrides: { head: { sha: 'c'.repeat(40) } },
+      },
     ];
 
     for (const testCase of cases) {
@@ -1804,10 +1851,11 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
               state: 'open',
               merged: false,
               draft: false,
-              base: testCase.base,
+              base: { ref: 'main' },
               head: { sha: HEAD_SHA },
               user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
               auto_merge: null,
+              ...testCase.overrides,
             };
           }
           if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {

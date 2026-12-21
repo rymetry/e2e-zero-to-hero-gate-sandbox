@@ -21,20 +21,20 @@ prerequisites:
 ```bash title="ターミナル"
 mkdir my-e2e-hands-on
 cd my-e2e-hands-on
-npx e2e@0.26.1 init
+npx e2e@0.26.0 init
 ```
 
 ウィザードに答えずに作るには、次のようにフラグで指定します。`--yes` は残りの項目を既定にし、`--gateway none` はモデルを設定しません。`--yes` では依存関係をインストールしないので、あとで `npm install` を実行してください。
 
 ```bash title="ターミナル"
-npx e2e@0.26.1 init --yes --engine web --gateway none
+npx e2e@0.26.0 init --yes --engine web --gateway none
 npm install
 ```
 
-どちらの方法でも、初期化の後に次のコマンドで 3 つのパッケージをこの教材と同じ版に固定します。`init` は `package.json` に `^0.26.1` のような `^` 付きの範囲を書くため、そのままでは `npm install` がその範囲の新しい版を入れ、教材の説明と動きが食い違うことがあります。
+どちらの方法でも、初期化の後に次のコマンドで 3 つのパッケージをこの教材と同じ版に固定します。`init` は `package.json` に `^0.26.0` のような `^` 付きの範囲を書くため、そのままでは `npm install` がその範囲の新しい版を入れ、教材の説明と動きが食い違うことがあります。
 
 ```bash title="ターミナル"
-npm install --save-dev --save-exact e2e@0.26.1 @e2e-dev/web@0.17.2 @e2e-dev/core@0.26.1
+npm install --save-dev --save-exact e2e@0.26.0 @e2e-dev/web@0.17.2 @e2e-dev/core@0.26.0
 ```
 
 `e2e init` 直後は `tsconfig.json` を自動生成しません（テスト実行には不要ですが、初期化時に `No tsconfig.json; add one for editor completions on e2e.config.ts and tests/` と案内が出ます）。VS Code などのエディタで型補完や型チェックを有効にしたい場合は、任意で `@types/node`（CLI で `npx tsc --noEmit` も実行するなら `typescript` も合わせて `npm install -D typescript @types/node`）を導入し、最小限の `tsconfig.json` をプロジェクト直下へ置いておきます。
@@ -142,7 +142,7 @@ APP_DIR=../testing-sandbox npx e2e run tests/smoke.e2e.ts
 次のように `1 passed` が表示され、最初のテストが成功すれば初期セットアップは完了です。
 
 ```text title="期待される出力"
- RUN  e2e v0.26.1 /path/to/my-e2e-hands-on
+ RUN  e2e v0.26.0 /path/to/my-e2e-hands-on
       run 01a185cd-... · targets: web
 
  ✓ |web| tests/smoke.e2e.ts (1 test) 954ms

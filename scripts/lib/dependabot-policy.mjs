@@ -1,3 +1,4 @@
+import { isSha40 } from './release-shared.mjs';
 import {
   isSyncedPackage,
   SYNCED_PACKAGE_NAMES,
@@ -65,10 +66,11 @@ import {
  *   headRepoFullName: string,
  *   user: { login: string, type: string } | null,
  *   commitsCount: number,
+ *   headSha: string,
  * }} DependabotPrMeta
  *
  * @typedef {{
- *   sha?: string,
+ *   sha: string,
  *   authorLogin: string,
  *   authorType: string,
  *   committerLogin: string,
@@ -1060,10 +1062,22 @@ export function evaluateDependabotPolicy({
     }
   }
 
+  const commitShas = new Set(commits.map((commit) => commit.sha));
+  if (
+    commitShas.size !== commits.length ||
+    !commitShas.has(pr.headSha) ||
+    !commits.every((commit) => isSha40(commit.sha))
+  ) {
+    return ineligible(
+      'COMMIT_LIST_MISMATCH',
+      'PR のコミット SHA に欠落・重複があるか、対象 head を確認できません',
+    );
+  }
+
   if (diffTruncated === true) {
     return ineligible(
       'DIFF_TRUNCATED',
-      '変更ファイル一覧が途中で切り詰められたため自動マージを中止します',
+      '変更ファイル一覧の完全性を確認できないため自動マージを中止します',
     );
   }
 

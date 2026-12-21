@@ -2318,8 +2318,10 @@ describe('fetchActiveDeployJobs pagination and fail-closed cmdHoldStatus', () =>
   it.each([
     { run: { path: undefined } },
     { run: { path: ' ' } },
+    { run: { path: '.github/workflows/deploy-production.yml ' } },
     { job: { name: undefined } },
     { job: { name: ' ' } },
+    { job: { name: 'deploy ', status: 'in_progress' } },
     { job: { status: undefined } },
     { job: { status: 'unknown' } },
     { record: { databaseId: 0 } },
@@ -9438,6 +9440,7 @@ describe('approved single-record recovery', () => {
       missingPublic: false,
       changed: false,
       closed: false,
+      fenceClosed: false,
       dropWrite: false,
       publicSha: SHA_LIVE,
       createdOn: deployedAt,
@@ -9488,13 +9491,20 @@ describe('approved single-record recovery', () => {
     };
     const wrangler: string[][] = [];
     let reads = 0;
+    let holdReads = 0;
     const cli = createDeployProductionCli({
       env,
       now: () => '2026-12-19T02:00:00Z',
       ghJson: (args) => {
         const url = args[1];
-        if (args.join(' ').includes('issue(number:'))
-          return makeHoldIssueResponse(options.closed ? 'RELEASED' : 'OPEN');
+        if (args.join(' ').includes('issue(number:')) {
+          holdReads += 1;
+          return makeHoldIssueResponse(
+            options.closed || (options.fenceClosed && holdReads > 1)
+              ? 'RELEASED'
+              : 'OPEN',
+          );
+        }
         if (url === 'graphql') {
           reads += 1;
           return makeDeploymentsGraphqlResponse(
@@ -9668,6 +9678,24 @@ describe('approved single-record recovery', () => {
     expect(selectPendingBaseline(cli.fetchReleaseDeployments(REPO))).toBeNull();
     await cli.cmdReconcile();
     expect(sent).toHaveLength(1);
+  });
+
+  it('keeps the recovery claim when hold is released after the initial observation', async () => {
+    const { cli, options, sent } = scenario();
+    options.fenceClosed = true;
+    await expect(cli.run('reconcile')).rejects.toThrow('RECOVERY_HOLD');
+    expect(sent).toEqual([]);
+  });
+
+  it('requires a completed source run when recovering a duplicate deployment', async () => {
+    const { cli, options, sent } = scenario('duplicate', [
+      pending(),
+      { ...pending(), databaseId: 202 },
+      live(),
+    ]);
+    options.sourceStatus = 'in_progress';
+    await expect(cli.run('reconcile')).rejects.toThrow('RECOVERY_SOURCE_RUN');
+    expect(sent).toEqual([]);
   });
 
   it('removes only the named duplicate and leaves its unfinished twin pending', async () => {
@@ -9990,4 +10018,129 @@ describe('approved single-record recovery', () => {
       },
     });
   });
+});
+
+describe('deployment command refuses unsafe state before dispatch', () => {
+  it.each([
+    ['valid', null],
+    ['manifest-mismatch', 'ARTIFACT_SHA256_MISMATCH'],
+    ['pending-deployment', '未確定の配信が残っているため新規配信を中止します'],
+    ['wrong-record-sha', 'GitHub Deployment 登録 SHA 不一致'],
+    [
+      'wrong-job-name',
+      '自ジョブ (deploy, run=1210) を一意に特定できません (matches=0)',
+    ],
+    [
+      'wrong-job-status',
+      '自ジョブ (deploy, run=1210) を一意に特定できません (matches=0)',
+    ],
+  ])(
+    'validates %s at the actual delivery entry point',
+    async (scenario, reason) => {
+      const requestId = 'catchup-1210-1-333333333333';
+      const { bundleDir, gateDir, manifestSha256 } = prepareBundleAndGateDirs({
+        deployMode: 'catch-up',
+        deployRequestId: requestId,
+      });
+      const sent: Array<{ path: string; payload: unknown }> = [];
+      const wrangler: string[][] = [];
+      const outputs: Record<string, string> = {};
+      const cli = createDeployProductionCli({
+        env: {
+          GH_REPO: REPO,
+          RELEASE_HOLD_ISSUE_NUMBER: '99',
+          RELEASE_OWNERS: 'rymetry',
+          CLOUDFLARE_ACCOUNT_ID: 'acc-1',
+          CLOUDFLARE_API_TOKEN: 'tok-1',
+          TARGET_SHA: SHA_NEW,
+          DEPLOY_MODE: 'catch-up',
+          DEPLOY_REQUEST_ID: requestId,
+          BASE_DEPLOYED_SHA: SHA_LIVE,
+          BASE_DEPLOYMENT_ID: '100',
+          EXPECTED_HOLD_EVENT_ID: 'CE_HOLD_10',
+          EXPECTED_MANIFEST_SHA256:
+            scenario === 'manifest-mismatch' ? 'f'.repeat(64) : manifestSha256,
+          GITHUB_RUN_ID: '1210',
+          BUNDLE_DIR: bundleDir,
+          GATE_DIR: gateDir,
+        },
+        ghJson: (args) => {
+          if (args.join(' ').includes('issue(number:'))
+            return makeHoldIssueResponse('RELEASED');
+          if (args.join(' ').includes('deployments(')) {
+            const live = makeGraphqlDeploymentNode({
+              databaseId: 100,
+              sha: SHA_LIVE,
+            });
+            const pending = makeGraphqlDeploymentNode({
+              databaseId: 101,
+              sha: SHA_OTHER,
+              latestState: 'IN_PROGRESS',
+              latestDescription: 'v1 phase=cf-dispatch-started',
+            });
+            return makeDeploymentsGraphqlResponse(
+              scenario === 'pending-deployment' ? [live, pending] : [live],
+            );
+          }
+          if (
+            args[1] ===
+            `repos/${REPO}/actions/runs/1210/jobs?per_page=100&page=1`
+          )
+            return {
+              jobs: [
+                {
+                  id: 12101,
+                  name: scenario === 'wrong-job-name' ? 'build' : 'deploy',
+                  status:
+                    scenario === 'wrong-job-status'
+                      ? 'completed'
+                      : 'in_progress',
+                },
+              ],
+            };
+          throw new Error(`Unexpected ghJson: ${args.join(' ')}`);
+        },
+        ghSend: (_method, path, payload) => {
+          sent.push({ path, payload });
+          if (path === `repos/${REPO}/deployments`)
+            return {
+              id: 1215,
+              sha: scenario === 'wrong-record-sha' ? SHA_OTHER : SHA_NEW,
+            };
+          return {};
+        },
+        git: () => SHA_NEW,
+        checkIsAncestor: (a, b) => a === SHA_LIVE && b === SHA_NEW,
+        execWrangler: (args) => wrangler.push(args),
+        fetchCloudflareState: async () => ({
+          cfDeployments: [
+            {
+              id: CF_DEP_NEW,
+              createdOn: '2026-12-19T03:01:00Z',
+              message: `deployRequestId=${requestId} mode=catch-up targetSha=${SHA_NEW}`,
+              versions: [{ versionId: CF_VER_NEW, percentage: 100 }],
+            },
+          ],
+          cfVersions: [{ id: CF_VER_NEW, tag: requestId }],
+        }),
+        writeOutputs: (out) => Object.assign(outputs, out),
+        appendSummary: () => {},
+        now: () => '2026-12-19T03:00:00Z',
+      });
+
+      if (reason === null) {
+        await cli.run('deploy');
+        expect(wrangler).toHaveLength(1);
+        expect(outputs.outcome).toBe('success');
+        return;
+      }
+
+      await expect(cli.run('deploy')).rejects.toThrow(reason);
+      expect(wrangler).toEqual([]);
+      expect(outputs).toEqual({});
+      expect(sent.map(({ path }) => path)).toEqual(
+        scenario === 'wrong-record-sha' ? [`repos/${REPO}/deployments`] : [],
+      );
+    },
+  );
 });
