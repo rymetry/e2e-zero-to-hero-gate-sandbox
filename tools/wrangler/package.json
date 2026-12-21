@@ -3,6 +3,6 @@
   "private": true,
   "description": "Isolated pinned Wrangler CLI used exclusively by production deploy workflows.",
   "devDependencies": {
-    "wrangler": "4.171.0"
+    "wrangler": "4.173.1"
   }
 }
