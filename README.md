@@ -2,7 +2,7 @@
 
 **e2e inc.** が提供するエージェント型 E2E テストフレームワーク `e2e` をゼロから実務レベルまで学べる日本語ハンズオンサイト（`rymetry/e2e-zero-to-hero`）。
 
-- **対象バージョン**: `e2e@0.26.0` / `@e2e-dev/web@0.17.2` / `@e2e-dev/core@0.26.0`
+- **対象バージョン**: `e2e@0.26.1` / `@e2e-dev/web@0.17.2` / `@e2e-dev/core@0.26.1`
 - **練習用アプリ**: Testing Sandbox（公開 URL: `https://testing-sandbox.rymetry.workers.dev/` / リポジトリ: `https://github.com/rymetry/testing-sandbox`）に対して手元からすぐテストを実行可能。第 15 章の実習にはローカルの Testing Sandbox が必要です。
 - **構成**: 環境セットアップ + Part 1（第 00〜16 章）+ 付録 A、エラーコード逆引き、リファレンス。Part 2（モバイル、第 17〜19 章）は準備中
 
