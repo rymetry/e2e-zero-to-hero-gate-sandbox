@@ -9,8 +9,9 @@ updates:
   # @mizchi/mutator と e2e の更新では、.agents/skills/ の写しが更新 PR の中で自動で直る(マージは手動)。
   - package-ecosystem: npm
     directory: /
+    open-pull-requests-limit: 8
     schedule:
-      interval: monthly
+      interval: daily
     groups:
       e2e:
         patterns:

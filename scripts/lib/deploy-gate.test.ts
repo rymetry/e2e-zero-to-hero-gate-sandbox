@@ -8795,6 +8795,89 @@ describe('recovery of an interrupted first rollout', () => {
     ).toThrow('RECOVERY_CONFLICT');
   });
 
+  it('requires a real peer with the same target and a valid surrounding history for duplicate recovery', () => {
+    const unrelated = {
+      ...target,
+      databaseId: 3,
+      sha: SHA_C,
+      payload: { ...target.payload, targetSha: SHA_C },
+    };
+    expect(() =>
+      planDeploymentRecovery([target, unrelated, baseline], 2, 'duplicate'),
+    ).toThrow('RECOVERY_CONFLICT');
+    expect(() =>
+      planDeploymentRecovery([target, baseline], 2, 'duplicate'),
+    ).toThrow('RECOVERY_CONFLICT');
+    const peer = { ...target, databaseId: 3 };
+    const corrupt = {
+      ...target,
+      databaseId: 4,
+      latestState: 'FAILURE',
+      payload: { ...target.payload, schema: 'old' },
+    };
+    expect(() =>
+      planDeploymentRecovery([target, peer, baseline, corrupt], 2, 'duplicate'),
+    ).toThrow('配信と停止確認に必要な sandbox-audit-15 の配信記録が不正です');
+  });
+
+  it.each([
+    ['same-live-deployment', null],
+    ['different-public-sha', 'RECOVERY_CF_CONFLICT'],
+    ['different-live-deployment', 'RECOVERY_CF_CONFLICT'],
+  ])(
+    'requires the duplicate claim to identify the live Cloudflare deployment (%s)',
+    (scenario, reason) => {
+      const peer = { ...target, databaseId: 3 };
+      const plan = planDeploymentRecovery(
+        [target, peer, baseline],
+        2,
+        'duplicate',
+      );
+      if (!plan) throw new Error('復旧対象がありません');
+      const deployedOn = '2026-12-19T00:00:01Z';
+      const matched = {
+        id: 'd2',
+        createdOn: deployedOn,
+        message: `deployRequestId=req-2 mode=forward targetSha=${SHA_B}`,
+        versions: [{ versionId: 'v2', percentage: 100 }],
+      };
+      const latest =
+        scenario === 'different-live-deployment'
+          ? {
+              ...matched,
+              id: 'd3',
+              createdOn: '2026-12-19T00:00:02Z',
+              message: 'deployRequestId=unrelated',
+            }
+          : matched;
+      const actualSha = scenario === 'different-public-sha' ? SHA_C : SHA_B;
+      const current = {
+        current: { id: latest.id, createdOn: latest.createdOn },
+        version: { versionId: 'v2' },
+        publicBuild: { sha: actualSha, legacy: null },
+        cfVersions: [{ id: 'v2', tag: 'req-2' }],
+        cfDeployments: latest === matched ? [matched] : [latest, matched],
+      };
+      const approval = {
+        sha: actualSha,
+        deploymentId: latest.id,
+        versionId: 'v2',
+        deployedAt: latest.createdOn,
+        confirm: false,
+        legacyBuildId: '',
+      };
+      if (reason === null) {
+        expect(
+          assertRecoveryObservation(plan, current, approval),
+        ).toBeUndefined();
+      } else {
+        expect(() =>
+          assertRecoveryObservation(plan, current, approval),
+        ).toThrow(reason);
+      }
+    },
+  );
+
   it.each([
     { sourceRunId: 0 },
     { sourceJobId: 0 },

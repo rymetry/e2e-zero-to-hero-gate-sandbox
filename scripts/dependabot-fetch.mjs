@@ -141,22 +141,35 @@ function fetchPrPages(path, limit) {
  * @param {number} expectedCount
  */
 function collectChangedFiles(rawFiles, expectedCount) {
-  const diffTruncated =
-    rawFiles.length < expectedCount ||
-    rawFiles.length >= MAX_CHANGED_FILES_UNTRUNCATED ||
-    expectedCount >= MAX_CHANGED_FILES_UNTRUNCATED;
-
   const paths = new Set();
+  const filenames = new Set();
+  const incomplete = { changedFiles: [], diffTruncated: true };
+  if (
+    rawFiles.length !== expectedCount ||
+    rawFiles.length >= MAX_CHANGED_FILES_UNTRUNCATED
+  )
+    return incomplete;
   for (const file of rawFiles) {
-    if (typeof file?.filename === 'string') paths.add(file.filename);
+    const name = file?.filename;
     if (
-      file?.status === 'renamed' &&
-      typeof file.previous_filename === 'string'
-    ) {
+      typeof name !== 'string' ||
+      !name ||
+      filenames.has(name) ||
+      typeof file.status !== 'string' ||
+      !file.status
+    )
+      return incomplete;
+    filenames.add(name);
+    paths.add(name);
+    if (file.status === 'renamed') {
+      if (typeof file.previous_filename !== 'string' || !file.previous_filename)
+        return incomplete;
       paths.add(file.previous_filename);
+    } else if (file.previous_filename !== undefined) {
+      return incomplete;
     }
   }
-  return { changedFiles: [...paths], diffTruncated };
+  return { changedFiles: [...paths], diffTruncated: false };
 }
 
 /**
@@ -210,8 +223,8 @@ export function fetchLiveDependabotPrContext(
           type: stringOrEmpty(rawPr.user.type),
         }
       : null,
-    commitsCount: Number(rawPr.commits ?? 0),
-    changedFilesCount: Number(rawPr.changed_files ?? 0),
+    commitsCount: rawPr.commits,
+    changedFilesCount: rawPr.changed_files,
     autoMerge: rawPr.auto_merge ?? null,
     mergeableState:
       typeof rawPr.mergeable_state === 'string' ? rawPr.mergeable_state : null,

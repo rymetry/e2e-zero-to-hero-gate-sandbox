@@ -109,8 +109,8 @@
       "docs/snippets/video.jsx"
     ],
     "15-services": [
+      "docs/integrations/index.mdx",
       "docs/services.mdx",
-      "docs/integrations/emulate.mdx",
       "docs/reference/config.mdx",
       "docs/reference/test.mdx"
     ],
@@ -136,9 +136,6 @@
       "docs/self-healing.mdx",
       "docs/electron.mdx",
       "docs/reference/electron.mdx",
-      "docs/integrations/agentmail.mdx",
-      "docs/integrations/resend.mdx",
-      "docs/integrations/emulate.mdx",
       "docs/integrations/index.mdx",
       "docs/executors.mdx",
       "docs/writing-an-engine.mdx",
