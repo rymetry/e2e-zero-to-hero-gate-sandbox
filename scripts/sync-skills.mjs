@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   lstatSync,
@@ -16,6 +17,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSafeRelativePosixPath } from './lib/skill-sync-guard.mjs';
 import { SKILL_SYNC_MANIFEST } from './lib/skill-sync-manifest.mjs';
 
 /**
@@ -127,6 +129,11 @@ function collectBundledFiles(
   for (const name of names) {
     const fullPath = join(dirPath, name);
     const relPosixPath = relPrefix ? `${relPrefix}/${name}` : name;
+    if (!isSafeRelativePosixPath(relPosixPath)) {
+      fail(
+        `${pkgName}: 同梱スキル内に許可されていないパスがあります: ${displayPrefix}/${relPosixPath}`,
+      );
+    }
     const stat = lstatSync(fullPath);
     if (stat.isSymbolicLink()) {
       fail(
@@ -181,6 +188,11 @@ function collectActualTarget(
       continue;
     }
     if (stat.isFile()) {
+      if ((stat.mode & 0o111) !== 0) {
+        fail(
+          `${displayPrefix}/${relPosixPath} に実行ビットが設定されています。`,
+        );
+      }
       acc.files.set(relPosixPath, readFileSync(fullPath));
       continue;
     }
@@ -239,6 +251,32 @@ function collectExpectedDirs(expectedFiles) {
     }
   }
   return dirs;
+}
+
+/**
+ * @param {string} rootDir
+ * @param {string[]} paths
+ */
+function assertNotGitIgnored(rootDir, paths) {
+  if (!lstatOrNull(join(rootDir, '.git'))) return;
+  const result = spawnSync(
+    'git',
+    ['check-ignore', '--no-index', '-z', '--stdin'],
+    {
+      cwd: rootDir,
+      input: `${paths.join('\0')}\0`,
+      encoding: 'utf8',
+    },
+  );
+  if (result.error) throw result.error;
+  if (result.status === 0) {
+    fail(
+      `Git の除外対象が同期先にあります: ${result.stdout.split('\0').filter(Boolean).join(', ')}`,
+    );
+  }
+  if (result.status !== 1) {
+    fail(`Git の除外対象を確認できませんでした: ${result.stderr}`);
+  }
 }
 
 /**
@@ -344,6 +382,11 @@ export function syncSkills({
       const linkRelPath = `.claude/skills/${skill}`;
       const linkPath = join(resolvedRoot, '.claude', 'skills', skill);
       const expectedLinkTarget = `../../.agents/skills/${skill}`;
+
+      assertNotGitIgnored(resolvedRoot, [
+        ...[...expectedFiles.keys()].map((path) => `${copyRelPath}/${path}`),
+        linkRelPath,
+      ]);
 
       if (checkOnly) {
         const copyStat = lstatOrNull(copyDir);

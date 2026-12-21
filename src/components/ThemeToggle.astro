@@ -1,0 +1,124 @@
+---
+---
+
+<button
+  type="button"
+  class="theme-toggle"
+  data-theme-toggle
+  aria-label="ダークモードへ切り替え"
+  aria-pressed="false"
+>
+  <svg
+    class="theme-icon theme-icon-sun"
+    width="18"
+    height="18"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.75"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <circle cx="12" cy="12" r="4"></circle>
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+  </svg>
+  <svg
+    class="theme-icon theme-icon-moon"
+    width="18"
+    height="18"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.75"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+  </svg>
+</button>
+
+<style>
+  .theme-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border: 1px solid var(--border-control);
+    border-radius: 4px;
+    background-color: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: color 160ms var(--ease-precision), border-color 160ms var(--ease-precision), background-color 160ms var(--ease-precision);
+  }
+
+  .theme-toggle:hover {
+    color: var(--text-primary);
+    border-color: var(--accent);
+    background-color: var(--bg-surface);
+  }
+
+  .theme-icon-sun {
+    display: none;
+  }
+
+  .theme-icon-moon {
+    display: block;
+  }
+
+  :global([data-theme="dark"]) .theme-icon-sun {
+    display: block;
+  }
+
+  :global([data-theme="dark"]) .theme-icon-moon {
+    display: none;
+  }
+</style>
+
+<script>
+  const THEME_KEY = 'e2e-zero-to-hero:theme';
+
+  function syncThemeColorMeta(theme: string) {
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (meta) {
+      meta.content = theme === 'dark' ? '#0d121a' : '#f7f9fc';
+    }
+  }
+
+  function syncThemeButtons(theme: string) {
+    const isDark = theme === 'dark';
+    syncThemeColorMeta(theme);
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-theme-toggle]');
+    for (const button of buttons) {
+      button.setAttribute('aria-pressed', String(isDark));
+      button.setAttribute(
+        'aria-label',
+        isDark ? 'ライトモードへ切り替え' : 'ダークモードへ切り替え',
+      );
+    }
+  }
+
+  function initThemeToggle() {
+    const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    syncThemeButtons(current);
+
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-theme-toggle]');
+    for (const button of buttons) {
+      button.addEventListener('click', () => {
+        const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+        document.documentElement.dataset.theme = next;
+        try {
+          localStorage.setItem(THEME_KEY, next);
+        } catch {
+          // Ignore storage quota or private mode errors
+        }
+        syncThemeButtons(next);
+      });
+    }
+  }
+
+  initThemeToggle();
+</script>

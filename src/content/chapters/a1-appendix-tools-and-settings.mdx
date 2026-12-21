@@ -1,0 +1,359 @@
+---
+chapterNumber: "A"
+order: 17
+part: "appendix"
+title: "プロジェクトツール、設定、runner API、エコシステム"
+summary: "プロジェクトツール（defineTool）、decision model、環境変数、telemetry、e2e/runner API、および @e2e-dev/desktop・@e2e-dev/electron・ホステッド環境など発展ドキュメントを整理します。"
+modelRequirement: "partial"
+estimatedMinutes: 35
+prerequisites:
+  - "第 16 章までを終えていること（ローカルの Testing Sandbox を用意しない場合は第 15 章の実習のみスキップ可能。一部モデルが必要）"
+solutionFiles:
+  - filename: "reset-tool.e2e.ts"
+    lang: "ts"
+    sourcePath: "a1-appendix-tools-and-settings/reset-tool.e2e.ts"
+  - filename: "run-from-code.mjs"
+    lang: "js"
+    sourcePath: "a1-appendix-tools-and-settings/run-from-code.mjs"
+---
+
+## この章で分かること
+
+- 第 01〜16 章で触れなかった機能とエコシステムの補足。
+  - **プロジェクトツール**（`defineTool`）: agent が goal の途中で呼べる自前の関数（データ準備やテスト用 API の呼び出し、計算済みスタイルの読み取り）。**手を動かす**
+  - **環境変数**: 認証情報の差し替え、キャッシュの置き場、CI モードなど。**手を動かす**
+  - **telemetry**: CLI が何を送るか、止め方。**手を動かす**
+  - **runner API**（`e2e/runner`）: CLI を通さずコードから実行・探索する仕組み。**手を動かす**
+  - **decision model**（`@e2e-dev/decision`）: フル LLM の代わりに小さな判断モデルで `act` と `assert` を回す仕組み。API キーが要るので**読むだけ**
+- `@e2e-dev/core`、`@e2e-dev/desktop`、`@e2e-dev/electron`、Next.js 連携、自己修復（self-healing）、ホステッド端末、メールと API エミュレータの連携ガイド、移行ガイドなど発展ドキュメントの案内。
+
+## 前提
+
+- [第 16 章](/chapters/16-core-and-multi-session/)までを終えていること（ローカルの Testing Sandbox を用意しない場合は、[第 15 章](/chapters/15-services/)は読むだけにして進めます）。
+- 第 1 節のハンズオン（および第 5 節で `explore()` を試す場合）でモデルを使います。
+
+## 一緒にやってみる
+
+### 1. プロジェクトツール
+
+第 06 章の agent は、画面を見て操作することしかできません。「todo を 3 件用意してから」のような準備も、画面から 1 件ずつ入力します。**プロジェクトツール**は、agent に自前の関数を持たせる仕組みです。練習用アプリの API を叩く関数を渡せば、agent は画面を触らずにデータを作れます。
+
+ツールはテストファイルを作る前に `e2e.config.ts` へ書きます。ここでは `agents.tooled` という**名前付き agent** に 3 つのツール（`seed_todos`、`list_todos`、`reset_session`）を登録します。
+
+- 第 06 章で AI SDK の `model` を設定済みの場合は、`default` をそのまま残し、`tooled` に同じ `model` を渡します。`ai` と `zod` が入っていなければ `npm install -D ai zod` を実行します。
+- 第 06 章で `@e2e-dev/acp`（`executor: claudeCode()` など）を選んだ場合は、`default` はそのまま保ちつつ、`tools` を持つ `tooled` 向けに AI SDK の `model` を別途用意します（`executor` と `tools` は同じエントリに置けないためです）。[第 06 章](/chapters/06-agent-steps/)の「前提」・第 1 節と同様に、Vercel AI Gateway だけを使うなら `npm install -D ai zod` と `AI_GATEWAY_API_KEY` の設定後に `gateway('...')` を渡します。ChatGPT サブスクリプション経由の `chatgpt()` を使う場合は、内部で静的に読み込む `@ai-sdk/openai` も必要なため、次を実行してから `chatgpt('...')` を定義して `tooled` に渡します（他の直結プロバイダも対応する `@ai-sdk/*` パッケージを追加します）。
+
+```bash
+npm install -D ai zod @ai-sdk/openai
+npx e2e login openai
+```
+
+```ts
+// e2e.config.ts（抜粋。default と model は第 06 章の構成に合わせる）
+import { tool } from 'ai';
+import { defineTool } from 'e2e/agent';
+import { z } from 'zod';
+
+const seedTodos = defineTool(
+  tool({
+    description:
+      'Add todos to a testing-sandbox session through its API. sessionId is the value of the sid cookie.',
+    inputSchema: z.object({ sessionId: z.string(), titles: z.array(z.string()).min(1) }),
+    execute: async ({ sessionId, titles }) => {
+      const created: unknown[] = [];
+      for (const title of titles) {
+        const response = await fetch(new URL('/api/todos', app.url), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-session-id': sessionId },
+          body: JSON.stringify({ title }),
+        });
+        if (!response.ok) throw new Error(`POST /api/todos failed: HTTP ${response.status}`);
+        created.push(await response.json());
+      }
+      return created;
+    },
+  }),
+  { mutates: true }, // 状態を変える
+);
+
+const listTodos = defineTool(
+  tool({
+    description: 'List the todos of a testing-sandbox session through its API. sessionId is the value of the sid cookie.',
+    inputSchema: z.object({ sessionId: z.string() }),
+    execute: async ({ sessionId }) => {
+      const response = await fetch(new URL('/api/todos', app.url), { headers: { 'x-session-id': sessionId } });
+      if (!response.ok) throw new Error(`GET /api/todos failed: HTTP ${response.status}`);
+      return response.json();
+    },
+  }),
+  { mutates: false }, // 読むだけ
+);
+
+const resetSession = defineTool(
+  tool({
+    description:
+      'Reset a testing-sandbox session (todos, sign-in, plan, registered users, forms, uploaded files, contacts, board cards, flaky attempts) through its API. sessionId is the value of the sid cookie.',
+    inputSchema: z.object({ sessionId: z.string() }),
+    execute: async ({ sessionId }) => {
+      const response = await fetch(new URL('/api/reset', app.url), {
+        method: 'POST',
+        headers: { 'x-session-id': sessionId },
+      });
+      if (!response.ok) throw new Error(`POST /api/reset failed: HTTP ${response.status}`);
+      return { reset: true };
+    },
+  }),
+  { mutates: true },
+);
+
+export default defineConfig({
+  // ...
+  agents: {
+    default: { model, system: '...' }, // ACP 経路なら { executor: claudeCode() } のまま残す
+    tooled: {
+      model,
+      system: 'You are a thorough QA agent. Prefer the project tools for data setup and for checking data.',
+      tools: { seed_todos: seedTodos, list_todos: listTodos, reset_session: resetSession },
+    },
+  },
+});
+```
+
+3 つの部品でできています。
+
+| 部品 | 役割 |
+| --- | --- |
+| `tool({ description, inputSchema, execute })`（`ai` パッケージ） | モデルに見せる説明、引数の形（Zod）、実際に動く関数 |
+| `defineTool(..., { mutates, platforms? })`（`e2e/agent`） | e2e に「状態を変えるか」や対象プラットフォームを宣言する。`mutates: true` はアクション予算を 1 つ使い、**リプレイキャッシュで再生できない**。`false` は予算を使わず、画面観察やスタイル読み取りができる |
+| `agents.<name>.tools` | ツール名 → ツール。この名前がモデルから見える名前になる |
+
+`description` は人向けではなく**モデル向け**の文です。「何をするか」「引数に何を渡すか」を書きます。ここでは「`sessionId` は `sid` cookie の値」と書いて、モデルが推測せずに済むようにしています。
+
+`e2e.config.ts` に `agents.tooled` を定義できたら、テストファイル `tests/a1-appendix-tools-and-settings/tools.e2e.ts` を作ります。テストは `agent: 'tooled'` でこの agent を選び、`params` で cookie の値を渡します。なお、`agents.tooled` を定義しないまま `agent: 'tooled'` のテストファイルだけ `tests/` 配下へ置くと、収集段階で全ファイルの agent 名が検証されるため、`--exclude-tag agent` や別ディレクトリの指定を付けても `COLLECTION_ERROR` で失敗します。テストを置く前に `e2e.config.ts` へ `agents.tooled` を追加してください。
+
+```ts title="tests/a1-appendix-tools-and-settings/tools.e2e.ts"
+import { describe, test } from '@e2e-dev/web';
+import { expect } from 'e2e';
+
+describe('project tools', { tags: ['agent'], agent: 'tooled' }, () => {
+  test('the agent seeds todos through a project tool', async ({ app, screen, browser, agent }) => {
+    const status = screen.getByRole('status');
+
+    await app.open('/todos');
+    // sid cookie はページが最初に API を呼んだ後に付く。status が出るまで待ってから読む（第 11 章と同じ）。
+    await status.filter({ hasText: /^0 remaining$/ }).waitFor();
+    const sid = (await browser.cookies('/api/todos')).find((cookie) => cookie.name === 'sid')?.value;
+    if (!sid) throw new Error('sid cookie is missing');
+
+    await agent.act(
+      'Using the seed_todos tool, add the todos {titles} to the session {sid}. Then confirm with the list_todos tool that the session has exactly 3 todos. Do not touch the page.',
+      { params: { sid, titles: 'Milk, Eggs, Bread' } },
+    );
+
+    // ツールは API に書いただけなので、画面は開き直して確かめる。
+    await app.open('/todos');
+
+    await expect(screen.getByRole('list', 'Todos').getByRole('listitem')).toHaveCount(3);
+    await expect(status).toHaveText('3 remaining');
+  });
+});
+```
+
+```bash
+npx e2e run tests/a1-appendix-tools-and-settings
+```
+
+```text
+   ✓ project tools > the agent seeds todos through a project tool [tooled] > agent.act "Using the seed_todos tool, …" 6.35s · 3 model calls
+ ✓ |web| tests/a1-appendix-tools-and-settings/tools.e2e.ts (1 test) 8.21s ai 15.6k tokens
+         AI  15.6k tokens · 3 model calls · chatgpt.responses/gpt-6-luna
+      Cache  1 missed · 1 not saved
+```
+
+**観察ポイント**
+
+- `[tooled]` がテスト名に付きます。`agent:` で選んだ agent の名前です。
+- 画面を 1 件ずつ入力すると 10 回前後のモデル呼び出しになる作業が、**3 回**で終わりました。ツール 1 回、確認 1 回、完了の判断 1 回です。
+- もう一度走らせても `Cache 1 missed · 1 not saved` のままです。この例で `1 not saved` になるのは、指示どおり画面もルートも変化しないためです（`no-change`）。画面操作と組み合わせたステップでも、`mutates: true` のツール呼び出しはトレース内に `gap` として記録されリプレイできないため、その地点からは**毎回ライブ**実行になります。ツールで準備する部分は短く保ち、画面の操作は別の `act` に分けると、画面操作のステップはリプレイできます。
+- ツール名には予約名（文法の動詞 `tap`・`screenshot` など、および `complete_step`、`locate`、`test_lines`、`run_code`、`start_recording`、`stop_recording`、`report_finding`）は使えません（`INVALID_CONFIG`）。
+- ツールの中では `getToolContext(executionOptions)` で画面観察（`observe()`）、証拠スクショ添付（`attachScreenshot()`）、Web 要素の計算済み CSS プロパティ読み取り（`context.read({ id }, { style: ['color', 'opacity'] })`）が使えます。このうち `observe()` と `read()` は読むだけのツール（`mutates: false`）専用で、`mutates: true` のツールから呼ぶと `POLICY_DENIED` になります。`attachScreenshot()` はどちらのツールからでも呼べます。
+- `params` に渡した値は、指示と一緒にモデルへのプロンプトに入ります。ここでは `sid`（HttpOnly cookie の値）をそのまま渡していますが、練習アプリのセッションなので許容しています。実務では、セッションを特定する値をモデルに渡さないようにしてください。ツールの入力には、操作に必要なデータだけを渡すのが安全です。
+
+### 2. decision model（読むだけ）
+
+第 06 章の agent は、毎回 LLM に画面を渡して「次に何をするか」を自由文で考えさせます。`@e2e-dev/decision` の **decision model** は、代わりに「操作は tap / type / select / … のどれか」「対象はこの要素のどれか」を**選択肢から確率付きで選ばせ**、自由記述が要る部分だけを小さなテキストモデル（`textModel`）に任せます。テキストモデルが担当するのは、`type` の入力値生成、`upload` のファイルパス列挙、`agent.waitFor` と `agent.extract` の応答、および `vision: true` 指定時にツリーに無い要素を指す `tap_at` / `type_at` の対象名や値の特定です。操作選択を自由文にしないため、安くて速く、出力がセレクタや URL になることもありません。
+
+```ts
+// e2e.config.ts（公式 docs の例）
+import { decisionExecutor } from '@e2e-dev/decision';
+import { openai } from '@ai-sdk/openai';
+
+agents: {
+  default: {
+    executor: decisionExecutor({
+      model: openai.decisionModel('gpt-6-luna'),
+      textModel: openai('gpt-6-luna-fast'),
+      vision: true,
+    }),
+  },
+},
+```
+
+テストの書き方は第 06 章と同じ `agent.act` / `agent.assert` で、変わるのは config だけです。decision model には OpenAI や TypeSafe などの provider の **API キー**（AI Gateway 経由でも可）が必要で、サブスクリプションログインでは使えません。
+
+知っておく制限は次のとおりです。
+
+| 制限 | 意味 |
+| --- | --- |
+| `navigate` が無い | URL はテストコード側（`app.open`）。画面内の移動はリンクの `tap` |
+| `minProbability` / `minConfidence` | 既定は無効。弱い判断を止めるしきい値。自分のテストで精度を測ってから設定する |
+| 3 回続けて失敗するか、何も変わらない | ステップが `blocked` として止まる |
+| `maxModelCalls` | 判断の 1 問 1 問も、テキストモデル呼び出しも回数に数えられる |
+
+同じパッケージの `decisionFilter()` は、PR の変更に関係するテストだけを選ぶフィルタです（第 12 章の 8 で触れました）。
+
+### 3. 環境変数
+
+e2e が読む環境変数は [Environment リファレンス](https://e2e.com/docs/reference/environment) に全部載っています。よく使うのはこの 6 つです。
+
+| 変数 | 効果 | 章 |
+| --- | --- | --- |
+| `CI` | CI モード（再試行 1、並列 1、キャッシュ `read-only`、`.only` 禁止） | 12 |
+| `E2E_USER_<NAME>_USERNAME` / `_PASSWORD` | config の `credentials.<name>` を差し替える | 09 |
+| `E2E_SECRET_<NAME>` | config の `secrets.<name>` を差し替える | 09 |
+| `E2E_CACHE_DIR` | `.e2e/cache/` の代わりの置き場 | 07 |
+| `AI_GATEWAY_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY` | モデル provider のキー。`gateway()` / `openai()` / `openrouter()` が読む | 06 |
+| `E2E_TELEMETRY_DISABLED` / `DO_NOT_TRACK` | telemetry と更新チェックを止める | この章 |
+
+認証情報の差し替えを確かめます。config の値より環境変数が優先されます。
+
+```bash
+E2E_USER_ALICE_PASSWORD=wrongpass1 npx e2e run tests/09-authentication/billing.e2e.ts
+```
+
+名前の変換規則は「大文字にして、英数字以外を `_`」です（`power-user` → `E2E_USER_POWER_USER_PASSWORD`）。6 文字未満のパスワードや秘密は `INVALID_CONFIG` になります。
+
+アプリの起動コマンド（`app.command`）には環境変数が**そのままは渡りません**。渡るのは `PATH`、`HOME`、`TMPDIR` などの最小限と、`command.env` に書いたもの、`command.inheritEnv` に一致するものだけです。
+
+### 4. telemetry
+
+CLI は匿名の利用データ（コマンド名、版、OS、実行件数と失敗コード）を送ります。テスト名、アプリの内容、認証情報は送りません。
+
+```bash
+npx e2e telemetry
+```
+
+何が送られるかは、送らずに印字して確かめられます。
+
+```bash
+E2E_TELEMETRY_DEBUG=1 npx e2e list tests/01-setup-and-first-run
+```
+
+```text
+[telemetry] {"event":"e2e_cli_session","properties":{"os":"darwin","arch":"arm64","ci":false,"coding_agent":"claude-code","e2e_version":"0.26.1","command":"list","flags":[],"exit_code":0,"error_code":null,"duration_ms":311,"distinct_id":"07c4…","project_id":"bef4…",…}}
+```
+
+止めるなら、どれか 1 つで足ります。
+
+```bash
+npx e2e telemetry disable        # ~/.config/e2e/telemetry.json に保存
+export E2E_TELEMETRY_DISABLED=1  # シェルや CI ジョブで
+export DO_NOT_TRACK=1            # ツール横断の慣習
+```
+
+環境変数は保存した設定より優先されます。CI で止められるのは環境変数だけなので、`E2E_TELEMETRY_DISABLED=1` をジョブの `env:` に書きます。
+
+### 5. runner API（`e2e/runner`）
+
+`e2e/runner` を使うと、CLI を通さずにコードから実行・探索・選択・ホスト起動ができます（`run`、`explore`、`list`、`openHost`、`isE2EError`）。なお、`run`、`list`、`explore`、`openHost` は **Node.js 専用**です（Bun で呼ぶと `NODE_UNSUPPORTED` になります）。
+
+`scripts/run-from-code.mjs` を作ります。
+
+```js title="scripts/run-from-code.mjs"
+import { list, run } from 'e2e/runner';
+
+// 1. 実行せずに選択だけ見る（e2e list と同じ。agent タグが 0 件でも止めない）
+const selection = await list({ tags: ['agent'], passWithNoTests: true });
+const selected = selection.pairs.filter((pair) => pair.disposition === 'run');
+console.log(`agent タグのテスト: ${selected.length} 件（収集 ${selection.pairs.length} 件）`);
+
+// 2. 1 ファイルだけ実行し、report を受け取る
+const result = await run({
+  files: ['tests/04-test-structure/fixtures.e2e.ts'],
+  onEvent(event) {
+    if (event.type === 'test-started') console.log(`  started  ${event.title}`);
+  },
+});
+console.log(result.status, JSON.stringify(result.report.run.summary));
+process.exitCode = result.exitCode;
+```
+
+```bash
+node scripts/run-from-code.mjs
+```
+
+**観察ポイント**
+
+- `list()` は何も起動せず、各テストの `disposition`（`run` / `filtered` / `skip`）を返します。モデルを使う演習を省略して `agent` タグのテストが 0 件の状態でも `NO_TESTS` で止まらないよう、`list()` だけ `passWithNoTests: true` を付けています（後続の `run()` の 0 件検知はそのまま保ちます）。
+- `run()` や `explore()` は `result.report` を返し、プロセスを終了しません。終了コードは自分で `process.exitCode` に入れます。
+- 同じプロセスで 2 つの `run()` / `explore()` を同時には走らせられません（`RUNNER_BUSY`）。
+- `openHost()` は Playwright Test や Vitest など**別のテストランナーの中**で e2e のセッション（`screen`、`app`、`agent`、`request`）を使うための入口です。
+
+### 6. エコシステムと発展ドキュメントの案内
+
+e2e の周辺パッケージと、必要になったときに読む公式ドキュメントの一覧です。
+
+| トピック / パッケージ | 公式ドキュメント | いつ読むか |
+| --- | --- | --- |
+| **`@e2e-dev/core`** | [Core ガイド](https://e2e.com/docs/core) / [Reference](https://e2e.com/docs/reference/core) | テスト内で 2 つ目のセッションを開く方法やランナーなしの単体自動化スクリプトは[第 16 章](/chapters/16-core-and-multi-session/)で扱う。`mobile()` / `desktop()` / `electron()` エンジンでの単体操作や全オプションを調べたいとき |
+| **`@e2e-dev/desktop`** | [Desktop ガイド](https://e2e.com/docs/desktop) | macOS ネイティブデスクトップアプリを OS アクセシビリティツリー経由でテストしたいとき（実験的な機能・macOS 専用） |
+| **`@e2e-dev/electron`** | [Electron ガイド](https://e2e.com/docs/electron) / [Reference](https://e2e.com/docs/reference/electron) | Electron アプリをテストしたいとき。`screen`・`expect`・`agent` はほかのプラットフォームと同じで、複数のウィンドウ、メインプロセスでのコード実行、ダイアログ、ダウンロードは `electron` フィクスチャで扱う。実験的な機能なので、`@e2e-dev/electron` の版を完全一致（`^` なし）で固定する |
+| **Next.js 連携** | [Next.js ガイド](https://e2e.com/docs/frameworks/nextjs) | `next dev` / `next start` の自動切替、`allowedDevOrigins`、App Router の `role="alert"` 対策を知りたいとき |
+| **Self-healing** | [Self-healing ガイド](https://e2e.com/docs/self-healing) | UI 変更時にリプレイからライブエージェントへハンドオフし、記録を自動修復する詳細を知りたいとき |
+| **ホステッドブラウザ・端末** | [Integrations（Browsers and devices）](https://e2e.com/docs/integrations#browsers-and-devices) | CI で自前ブラウザや端末を用意せず、Cloudflare Browser Run、Kernel、Notte（`@e2e-dev/notte`）、Expo Simulators（`@e2e-dev/eas`）、Limrun、TestMu AI、BrowserStack、E2B、Revyl（`@e2e-dev/revyl`）を使いたいとき。同じページの Lightpanda、Moli（`@e2e-dev/moli`）、smol は自分のマシンで動かすブラウザ |
+| **メールのテスト**（`agentmail` / `resend`） | [AgentMail](https://e2e.com/docs/integrations/agentmail) / [Resend](https://e2e.com/docs/integrations/resend) | アプリが送ったメールの件名や本文をテストで確かめたいとき。AgentMail はテストごとに受信箱を作ってそこに届いたメールを読み、Resend はアプリが Resend から送ったメールを読む。どちらも API キーが要る |
+| **API エミュレータ**（`emulate`） | [emulate](https://e2e.com/docs/integrations/emulate) | GitHub、Stripe、Resend などの外部 API を、API キーもネットワークも使わないローカルのエミュレータに置き換えたいとき。エミュレータは service（[第 15 章](/chapters/15-services/)の `defineService`）として起動し、その URL をアプリに渡す |
+| **公式サンプル集** | [Example projects](https://e2e.com/docs/example-projects) | Vite、Next.js、Astro、Angular、Expo、SwiftUI、Compose、Flutter、.NET MAUI のサンプルを `npx e2e init --example with-vite` などで試したいとき |
+| **カスタム Executor** | [Custom executors](https://e2e.com/docs/executors) | agent の「考えて操作する」ループ自体を差し替えたいとき（上級者向け） |
+| **エンジン自作** | [Writing an engine](https://e2e.com/docs/writing-an-engine) | Web / モバイル / デスクトップ以外の独自対象を駆動するエンジンを自作するとき |
+| **他フレームワークからの移行** | [Migrate guides](https://e2e.com/docs/migrate) | 既存の Playwright / Cypress / Selenium / Appium / Detox / Maestro のテストを移すとき。対応表は他人のコードを読む辞書にもなる |
+
+## 参考ドキュメント
+
+- [Project tools](https://e2e.com/docs/tools)（公式ドキュメント）: 全部（`context.read` による計算済みスタイル読み取りを含む）。
+- [Environment リファレンス](https://e2e.com/docs/reference/environment): 「Credentials and secrets」「Run mode」「What app processes inherit」。
+- [Telemetry](https://e2e.com/docs/telemetry): 「Opt out」「What is never sent」。
+- [Decision models](https://e2e.com/docs/decision-models): 冒頭と「Limits」。
+- [e2e/runner リファレンス](https://e2e.com/docs/reference/runner): `run`、`explore`、`list`、`openHost`。
+
+## 自分でやってみる
+
+1. `e2e.config.ts` の `reset_session` ツール（`POST /api/reset`）を使って、「todo を 1 件入れた後に agent にセッションを初期化させ、画面が空に戻ること」を確かめるテストを `tests/a1-appendix-tools-and-settings/reset-tool.e2e.ts` に書きます。
+2. `E2E_CACHE_DIR` を別の場所にして第 07 章のテストを走らせ、`.e2e/cache/` に何も増えないことを確かめます。
+3. 手元のメモに、自分の実務のアプリで agent に持たせたいプロジェクトツールを 3 つ、`mutates` の真偽と一緒に書きます。
+
+ページ下部の「解答例を見る」（`reset-tool.e2e.ts` と `run-from-code.mjs`）を確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `COLLECTION_ERROR`（`names agent "tooled"`） | `e2e.config.ts` に `agents.tooled` を定義しないまま `agent: 'tooled'` のテストファイルを置いた（`--exclude-tag` や他ディレクトリの実行でも収集時に失敗する） | 先に `e2e.config.ts` へ `agents.tooled` を定義する。使わないなら該当テストファイルを `tests/` の外へ移す |
+| `INVALID_CONFIG`（tools） | ツール名が文法の動詞やランナーの予約名と同じ、または `defineTool` を通していない | 名前を変える。`defineTool(tool(...), { mutates })` で包む |
+| agent がツールを使わない | `description` が曖昧、または goal にツール名が無い | description に「何を」「引数に何を」を書く。goal でツール名を指す |
+| `POLICY_DENIED` | `mutates: true` のツールで `observe()` や `read()` した（`attachScreenshot()` は対象外） | 観察・読み取りは `mutates: false` の別ツールに分ける |
+| ツールのテストが毎回モデルを使う | `mutates: true` はリプレイできない | 仕様。準備のステップを短く保つ |
+| `E2E_USER_…` が効かない | 名前の変換を間違えている | 大文字、英数字以外は `_`。config に無い名前は無視される |
+| `INVALID_CONFIG`（credentials） | パスワードが空か 6 文字未満 | 6 文字以上にする |
+| `RUNNER_BUSY` | 同じプロセスで `run()` / `explore()` を重ねた | `await` で直列にする |
+| `NODE_UNSUPPORTED`（`e2e/runner`） | Bun で `e2e/runner` の API を呼んだ | Node.js で実行するか CLI を使う |
+
+## まとめ
+
+- プロジェクトツールは、`defineTool(tool({...}), { mutates })` を `agents.<name>.tools` に登録して使います。`mutates: true` はリプレイできず、`mutates: false` は `getToolContext` で画面観察や計算済みスタイル読み取りができます。
+- decision model は `executor: decisionExecutor(...)` で設定します。API キーが必要ですが、テストの書き方は変わりません。
+- 環境変数で credentials / secrets を差し替えたり、`E2E_TELEMETRY_DISABLED=1` や `DO_NOT_TRACK=1` で telemetry を止めたりできます。
+- `e2e/runner` の `list()` / `run()` / `explore()` / `openHost()` で、コードから実行・統合できます。
+- macOS ネイティブアプリには `@e2e-dev/desktop`、Electron アプリには `@e2e-dev/electron`（実験的）が用意されています。アプリが使うメール API などの依存を `defineService` で起動する方法は[第 15 章](/chapters/15-services/)、2 セッション同時テストやランナーなしの単体自動化（`@e2e-dev/core`）は[第 16 章](/chapters/16-core-and-multi-session/)で扱いました。
+
+これで e2e Zero to Hero の Part 1 および付録 A のカリキュラムは完了です。あとは自分の実務プロジェクトで `npx e2e init` から始めてみてください。モバイルアプリのテスト（Part 2、第 17〜19 章）は準備中です。

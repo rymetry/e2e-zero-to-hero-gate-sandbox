@@ -1,0 +1,178 @@
+{
+  "$comment": "章・ページ → 前提にする docs ファイル（e2e-inc/e2e リポジトリ内のパス）。src/content/chapters/*.mdx の本文および「参考ドキュメント」節、ならびにサイト共通ページと揃える。",
+  "chapters": {
+    "setup": [
+      "docs/quickstart.mdx",
+      "docs/reference/config.mdx",
+      "docs/reference/cli.mdx",
+      "docs/models.mdx",
+      "docs/frameworks/nextjs.mdx",
+      "docs/subscriptions.mdx",
+      "docs/snippets/model-provider.jsx",
+      "docs/snippets/setup-prompt-card.jsx",
+      "docs/snippets/video.jsx",
+      "docs/snippets/video-card.jsx"
+    ],
+    "00-typescript-basics": [],
+    "01-setup-and-first-run": [
+      "docs/quickstart.mdx",
+      "docs/core-concepts.mdx",
+      "docs/reference/cli.mdx",
+      "docs/reference/errors.mdx",
+      "docs/subscriptions.mdx",
+      "docs/snippets/model-provider.jsx",
+      "docs/snippets/setup-prompt-card.jsx",
+      "docs/snippets/video.jsx",
+      "docs/snippets/video-card.jsx"
+    ],
+    "02-locators": ["docs/reference/screen.mdx", "docs/core-concepts.mdx"],
+    "03-expect": ["docs/reference/expect.mdx"],
+    "04-test-structure": ["docs/reference/test.mdx", "docs/fixtures.mdx"],
+    "05-app-and-browser": [
+      "docs/reference/app.mdx",
+      "docs/web.mdx",
+      "docs/reference/web.mdx",
+      "docs/reference/config.mdx",
+      "docs/reference/test.mdx"
+    ],
+    "06-agent-steps": [
+      "docs/models.mdx",
+      "docs/agents.mdx",
+      "docs/agent-steps.mdx",
+      "docs/reference/agent.mdx",
+      "docs/subscriptions.mdx",
+      "docs/executors.mdx",
+      "docs/reference/config.mdx",
+      "docs/snippets/model-provider.jsx",
+      "docs/snippets/video.jsx"
+    ],
+    "07-replay-cache": [
+      "docs/cache.mdx",
+      "docs/subscriptions.mdx",
+      "docs/reference/cli.mdx",
+      "docs/snippets/video-card.jsx"
+    ],
+    "08-debugging": [
+      "docs/debugging.mdx",
+      "docs/reference/errors.mdx",
+      "docs/reference/test.mdx"
+    ],
+    "09-authentication": [
+      "docs/authentication.mdx",
+      "docs/security.mdx",
+      "docs/reference/security.mdx",
+      "docs/reference/test.mdx",
+      "docs/reference/config.mdx",
+      "docs/reference/environment.mdx",
+      "docs/reference/cli.mdx",
+      "docs/snippets/video.jsx"
+    ],
+    "10-api-testing": [
+      "docs/api-testing.mdx",
+      "docs/reference/request.mdx",
+      "docs/reference/expect.mdx",
+      "docs/reference/config.mdx",
+      "docs/reference/web.mdx"
+    ],
+    "11-page-objects-and-visual": [
+      "docs/page-object-model.mdx",
+      "docs/visual-testing.mdx",
+      "docs/reference/expect.mdx",
+      "docs/snippets/video.jsx"
+    ],
+    "12-ci-and-reporters": [
+      "docs/ci.mdx",
+      "docs/ci/github-actions.mdx",
+      "docs/ci/vercel-previews.mdx",
+      "docs/reference/reporters.mdx",
+      "docs/filters.mdx",
+      "docs/github.mdx",
+      "docs/subscriptions.mdx",
+      "docs/reference/cli.mdx",
+      "docs/snippets/setup-prompt-card.jsx",
+      "docs/snippets/video.jsx"
+    ],
+    "13-explore": [
+      "docs/explore.mdx",
+      "docs/reference/cli.mdx",
+      "docs/executors.mdx",
+      "docs/subscriptions.mdx",
+      "docs/snippets/show-more.jsx",
+      "docs/snippets/video.jsx"
+    ],
+    "14-coding-agents-mcp-bug-bash": [
+      "docs/coding-agents.mdx",
+      "docs/reference/mcp.mdx",
+      "docs/explore.mdx",
+      "docs/reference/cli.mdx",
+      "docs/snippets/show-more.jsx",
+      "docs/snippets/video.jsx"
+    ],
+    "15-services": [
+      "docs/services.mdx",
+      "docs/integrations/emulate.mdx",
+      "docs/reference/config.mdx",
+      "docs/reference/test.mdx"
+    ],
+    "16-core-and-multi-session": [
+      "docs/core.mdx",
+      "docs/reference/core.mdx",
+      "docs/reference/errors.mdx",
+      "docs/cache.mdx",
+      "docs/reference/config.mdx",
+      "docs/snippets/video-card.jsx"
+    ],
+    "a1-appendix-tools-and-settings": [
+      "docs/tools.mdx",
+      "docs/decision-models.mdx",
+      "docs/reference/environment.mdx",
+      "docs/telemetry.mdx",
+      "docs/reference/runner.mdx",
+      "docs/example-projects.mdx",
+      "docs/core.mdx",
+      "docs/reference/core.mdx",
+      "docs/desktop.mdx",
+      "docs/frameworks/nextjs.mdx",
+      "docs/self-healing.mdx",
+      "docs/electron.mdx",
+      "docs/reference/electron.mdx",
+      "docs/integrations/agentmail.mdx",
+      "docs/integrations/resend.mdx",
+      "docs/integrations/emulate.mdx",
+      "docs/integrations/index.mdx",
+      "docs/executors.mdx",
+      "docs/writing-an-engine.mdx",
+      "docs/migrate/index.mdx",
+      "docs/snippets/video-card.jsx",
+      "docs/snippets/setup-prompt-card.jsx"
+    ]
+  },
+  "pages": {
+    "errors": [
+      "docs/reference/errors.mdx",
+      "docs/debugging.mdx",
+      "docs/executors.mdx",
+      "docs/subscriptions.mdx",
+      "docs/services.mdx",
+      "docs/core.mdx",
+      "docs/reference/core.mdx",
+      "docs/snippets/video-card.jsx"
+    ],
+    "reference": [
+      "docs/reference/screen.mdx",
+      "docs/reference/expect.mdx",
+      "docs/reference/request.mdx",
+      "docs/services.mdx",
+      "docs/core.mdx",
+      "docs/reference/core.mdx",
+      "docs/reference/agent.mdx",
+      "docs/reference/cli.mdx",
+      "docs/reference/reporters.mdx",
+      "docs/reference/test.mdx",
+      "docs/reference/web.mdx",
+      "docs/reference/app.mdx",
+      "docs/reference/config.mdx",
+      "docs/snippets/video-card.jsx"
+    ]
+  }
+}

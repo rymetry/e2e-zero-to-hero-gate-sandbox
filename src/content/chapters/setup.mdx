@@ -1,0 +1,175 @@
+---
+chapterNumber: "準備"
+order: -1
+part: "setup"
+title: "環境セットアップ"
+summary: "Node.js と e2e の学習プロジェクトを用意し、Testing Sandbox に対して最初のテストを動かします。"
+modelRequirement: "none"
+estimatedMinutes: 10
+prerequisites:
+  - "Node.js 24.8 以上（または Node.js 22 系の 22.22.3 以上）"
+---
+
+このハンズオンでは、既存リポジトリを clone する代わりに、自分の作業ディレクトリ `my-e2e-hands-on/` を 3 ステップで構築して進めます。ステップ 3 で書くテストコードの意味は後続の章で順に解説するため、この時点でコードの内容が分からなくても問題ありません。`1 passed` が出れば準備完了です。
+
+## ステップ 1: 動作要件の確認とプロジェクト初期化
+
+`e2e` は **Node.js 24.8 以上**（または **Node.js 22 系の 22.22.3 以上**。23 系は非対応）で動作します。Web テストのみを実行する場合は **Bun 1.4.3 以上** も利用できます。
+
+空のディレクトリ `my-e2e-hands-on/` を作成し、初期化ウィザードを実行します。第 05 章までは AI モデルを使わないため、モデル設定の質問では **Skip for now** を選んでください（Next.js プロジェクト内では自動でフレームワーク設定も検出されます）。
+
+```bash title="ターミナル"
+mkdir my-e2e-hands-on
+cd my-e2e-hands-on
+npx e2e@0.26.1 init
+```
+
+ウィザードに答えずに作るには、次のようにフラグで指定します。`--yes` は残りの項目を既定にし、`--gateway none` はモデルを設定しません。`--yes` では依存関係をインストールしないので、あとで `npm install` を実行してください。
+
+```bash title="ターミナル"
+npx e2e@0.26.1 init --yes --engine web --gateway none
+npm install
+```
+
+どちらの方法でも、初期化の後に次のコマンドで 3 つのパッケージをこの教材と同じ版に固定します。`init` は `package.json` に `^0.26.1` のような `^` 付きの範囲を書くため、そのままでは `npm install` がその範囲の新しい版を入れ、教材の説明と動きが食い違うことがあります。
+
+```bash title="ターミナル"
+npm install --save-dev --save-exact e2e@0.26.1 @e2e-dev/web@0.17.2 @e2e-dev/core@0.26.1
+```
+
+`e2e init` 直後は `tsconfig.json` を自動生成しません（テスト実行には不要ですが、初期化時に `No tsconfig.json; add one for editor completions on e2e.config.ts and tests/` と案内が出ます）。VS Code などのエディタで型補完や型チェックを有効にしたい場合は、任意で `@types/node`（CLI で `npx tsc --noEmit` も実行するなら `typescript` も合わせて `npm install -D typescript @types/node`）を導入し、最小限の `tsconfig.json` をプロジェクト直下へ置いておきます。
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "moduleDetection": "force",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": [
+    "e2e.config.ts",
+    "e2e.*.config.ts",
+    "basics/**/*.ts",
+    "tests/**/*.ts",
+    "tests-api/**/*.ts",
+    "tests-services/**/*.ts",
+    "services/**/*.ts",
+    "scripts/**/*.ts"
+  ]
+}
+```
+
+## ステップ 2: e2e.config.ts を 3 接続モード対応テンプレートに整える
+
+生成された `e2e.config.ts` を以下の内容へ置き換えます。既定では公開練習用アプリ [Testing Sandbox](https://testing-sandbox.rymetry.workers.dev/) へ接続し、環境変数 `APP_URL` または `APP_DIR` を渡すだけで接続先を切り替えられます。手元でアプリを動かしたい場合は [Testing Sandbox リポジトリ（github.com/rymetry/testing-sandbox）](https://github.com/rymetry/testing-sandbox) を clone して `APP_DIR` で指定できます。
+
+```ts title="e2e.config.ts"
+import { web } from '@e2e-dev/web';
+import { defineConfig } from 'e2e';
+
+const PUBLIC_APP_URL = 'https://testing-sandbox.rymetry.workers.dev/';
+const appDir = process.env.APP_DIR;
+
+const app = appDir
+  ? {
+      url: 'http://localhost:3000',
+      command: {
+        executable: 'npm',
+        args: ['run', 'dev'],
+        cwd: appDir,
+        log: '.e2e/logs/app.log',
+        reuseExisting: true,
+      },
+    }
+  : {
+      url: process.env.APP_URL ?? PUBLIC_APP_URL,
+    };
+
+export default defineConfig({
+  projectId: 'my-e2e-hands-on',
+  tests: ['tests/**/*.e2e.ts'],
+  trace: 'on',
+  targets: [{ engine: web(), app }],
+});
+```
+
+`projectId` はプロジェクトの識別子です。`e2e init` が作る `package.json` には `name` が入らないため、ここで固定しておくと第 07 章のリプレイキャッシュを別ディレクトリや CI でも共有できます。
+
+| 接続モード | 実行時の指定例 | 用途 |
+| --- | --- | --- |
+| 公開練習用アプリ（既定） | `npx e2e run` | 第 15 章を除く各章をローカルアプリの準備なしで実行したいとき |
+| 任意の URL へ接続 | `APP_URL=http://localhost:3000 npx e2e run` | 起動済みローカルサーバーや検証環境へ向けたいとき |
+| ローカルアプリを自動起動 | `APP_DIR=../testing-sandbox npx e2e run` | e2e からローカルの Testing Sandbox 起動と終了をまとめて管理したいとき |
+
+第 15 章の実習にはローカルの Testing Sandbox が必要です。ほかの章は公開練習用アプリのままで進められます。
+
+`APP_DIR` を使う場合は、`my-e2e-hands-on/` にいるまま隣のディレクトリへ Testing Sandbox を clone し、依存を入れておきます（入れていないと起動できず `APP_UNREACHABLE` になります）。Testing Sandbox 自体の起動には **Node.js 24.8 以上**が必要です（Node.js 22 では公開練習用アプリか `APP_URL` を使ってください）。
+
+```bash title="ターミナル"
+git clone https://github.com/rymetry/testing-sandbox.git ../testing-sandbox
+npm --prefix ../testing-sandbox install
+```
+
+## ステップ 3: 最初のスモークテストを実行する
+
+第 01 章以降の演習ディレクトリと分離するため、プロジェクト直下の `tests/smoke.e2e.ts` を作成し、Testing Sandbox の見出し「Testing Sandbox」が表示されることを確認します（見出し名まで指定することで、無関係なローカルサーバーへ誤接続した場合に成功してしまうのを防ぎます）。`init` が作った雛形 `tests/example.e2e.ts` は、第 01 章で同じ中身のテストを自分で書くので、消して構いません。残しておいても動作に影響はありません。
+
+```ts title="tests/smoke.e2e.ts"
+import { expect, test } from 'e2e';
+
+test('Testing Sandbox が開ける', async ({ app, screen }) => {
+  await app.open('/');
+
+  await expect(screen.getByRole('heading', 'Testing Sandbox', { level: 1 })).toBeVisible();
+});
+```
+
+```bash title="ターミナル"
+npx e2e run tests/smoke.e2e.ts
+```
+
+ステップ 2 でローカルの Testing Sandbox を準備した場合は、`APP_DIR` を付けて実行するとローカル起動まで確認できます（`APP_DIR` と `APP_URL` がどちらも未設定なら、公開練習用アプリへ接続します）。
+
+```bash title="ターミナル（ローカルの Testing Sandbox を使う場合）"
+APP_DIR=../testing-sandbox npx e2e run tests/smoke.e2e.ts
+```
+
+次のように `1 passed` が表示され、最初のテストが成功すれば初期セットアップは完了です。
+
+```text title="期待される出力"
+ RUN  e2e v0.26.1 /path/to/my-e2e-hands-on
+      run 01a185cd-... · targets: web
+
+ ✓ |web| tests/smoke.e2e.ts (1 test) 954ms
+   ✓ Testing Sandbox が開ける 954ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  12:56:44
+   Duration  1.45s
+     Traces  .e2e/results/ (1 page, trace.md in each test's directory)
+```
+
+## 第 06 章以降で使う AI モデル認証（この時点では設定不要）
+
+第 06 章（AI Agent ステップ）に進むタイミングで、サブスクリプションログインまたは API キー（Vercel AI Gateway の `AI_GATEWAY_API_KEY` や各プロバイダの環境変数）のどちらかを設定し、`e2e.config.ts` の `agents.default.model` にモデルを書きます（無いと `MODEL_UNAVAILABLE` になります）。Claude Code や Codex を使うなら、代わりに `@e2e-dev/acp` の `claudeCode()` / `codex()` を `agents.default.executor` に設定します。この場合は `model` が無くても、第 06 章の agent ステップと第 13 章の `e2e explore` がそのコーディングエージェントで動きます。詳しくはどちらも第 06 章で扱います。第 05 章までの範囲では未設定のままで問題ありません。
+
+```bash title="第 06 章以降での認証設定"
+# 方法 1: サブスクリプション認証（openai / github-copilot / opencode-console / spacexsi）
+npx e2e login openai
+
+# 方法 2: API キー設定（Vercel AI Gateway の例。OpenAI / Anthropic / Google を直接使う場合は各プロバイダの環境変数を設定）
+export AI_GATEWAY_API_KEY="your-api-key"
+```
+
+もし `NODE_UNSUPPORTED` や `APP_UNREACHABLE` などのエラーが出た場合は、[エラーコード逆引き](/errors/)を確認してください。
+
+## 次のステップ
+
+- TypeScript に不安がある方は、このまま次の [第 00 章（テストコードを読むための最小限の TypeScript）](/chapters/00-typescript-basics/) へ進んでください。
+- TypeScript の経験がある方は、第 00 章をスキップして [第 01 章（セットアップと初回実行）](/chapters/01-setup-and-first-run/) へ直接進めます。

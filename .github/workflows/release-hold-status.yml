@@ -19,12 +19,10 @@ concurrency:
 jobs:
   report:
     if: >-
-      vars.RELEASE_HOLD_ISSUE_NUMBER != '' &&
-      (
-        (github.event_name == 'issues' && format('{0}', github.event.issue.number) == vars.RELEASE_HOLD_ISSUE_NUMBER) ||
-        github.event_name == 'workflow_run' ||
-        github.event_name == 'workflow_dispatch'
-      )
+      github.event_name == 'workflow_dispatch' ||
+      (vars.RELEASE_HOLD_ISSUE_NUMBER != '' &&
+        ((github.event_name == 'issues' && format('{0}', github.event.issue.number) == vars.RELEASE_HOLD_ISSUE_NUMBER) ||
+         github.event_name == 'workflow_run'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -52,6 +50,7 @@ jobs:
           RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
           ISSUE_EVENT_ACTION: ${{ github.event.action }}
           HOLD_STATUS_TRIGGER: ${{ github.event_name }}
+          TRIGGER_WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
           node scripts/deploy-production.mjs hold-status

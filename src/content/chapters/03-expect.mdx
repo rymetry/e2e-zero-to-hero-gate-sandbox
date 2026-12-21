@@ -1,0 +1,397 @@
+---
+chapterNumber: "03"
+order: 3
+part: "part-1"
+title: "expect"
+summary: "「アサーションは待つ」の仕組み、読み取りと待機の違い、toBeEmpty・toBeInViewport・toPass・expect.poll の intervals 指定を含む主要マッチャー、否定（スピナーが見えないことと処理の完了の区別を含む）・タイムアウト・expect.soft を学びます。"
+modelRequirement: "none"
+estimatedMinutes: 30
+prerequisites:
+  - "第 02 章を終えていること（ロールと名前で部品を指せる）"
+solutionFiles:
+  - filename: "delayed-response.e2e.ts"
+    lang: "ts"
+    sourcePath: "03-expect/delayed-response.e2e.ts"
+---
+
+## この章で分かること
+
+- `expect(ロケータ)` が**条件が成り立つまで読み直し続ける**仕組み（`sleep` を書かずに済む理由）。
+- 「値を 1 回読む」（`textContent()`）と「成り立つまで待つ」（`expect`）の違い。
+- 読み込み中の表示（スピナー）が見えないことと処理の完了を区別し、完了を示す表示を待つ書き方。
+- よく使うマッチャー（`toHaveText`、`toContainText`、`toHaveValue`、`toBeEmpty`、`toBeInViewport`、`toHaveCount`、`toBeChecked` など）、`.not`、タイムアウト、`expect.soft`、`expect.poll`、`expect(fn).toPass()`。
+
+## 前提
+
+- [第 02 章](/chapters/02-locators/)を終えていること（ロールと名前で部品を指せる）。
+- モデルは不要です。
+
+## 一緒にやってみる
+
+この章のテストは `tests/03-expect/expect.e2e.ts` に書きます（`browser` フィクスチャを使う第 6 節だけ `tests/03-expect/browser-matchers.e2e.ts` に分けます）。
+
+### 1. アサーションは待つ
+
+練習用アプリの `/slow` は、2 秒後に "Loaded" という見出しが出るページです。
+
+```ts title="tests/03-expect/expect.e2e.ts"
+import { expect, test } from 'e2e';
+
+test('an assertion waits for the app', async ({ app, screen }) => {
+  await app.open('/slow');
+
+  // "Loaded" は 2 秒後に出る。expect は出るまで（既定 5 秒まで）読み直し続ける。
+  await expect(screen.getByRole('heading', 'Loaded')).toBeVisible();
+});
+```
+
+```bash
+npx e2e run tests/03-expect/expect.e2e.ts:3
+```
+
+通ります。`trace.md` の Steps を見てください。
+
+```text
+2. ✓ `expect.toBeVisible` `getByRole("heading", name: "Loaded")` (2.5s)
+   - expect passed after 24 reads in 2.5s: no node (0 matches) x23 -> at 2472ms default states (1 match)
+```
+
+**観察ポイント**: `expect` は 2.5 秒の間に 24 回画面を読み、23 回は「無い」、24 回目で「ある」になって通りました。これが**アサーションは待つ**という仕組みです。アプリが遅くても、`setTimeout` や `sleep` を書く必要はありません。既定の待ち時間は 5 秒（`assertionTimeout`）で、過ぎると失敗します。
+
+### 2. 「読む」と「待つ」は違う
+
+```ts
+test('a read answers once, an assertion keeps reading', async ({ app, screen }) => {
+  await app.open('/slow');
+  const text = await screen.getByRole('status').textContent(); // 今の値を 1 回読む
+  expect(text).toBe('Loading…');                                // 値のマッチャーは待たない
+  await expect(screen.getByRole('status')).toBeHidden();         // 2 秒後に消えるのを待つ
+  await expect(screen.getByTestId('loaded')).toContainText('2 秒');
+});
+```
+
+**観察ポイント**
+
+- `textContent()` のような**読み取り**は、部品が見つかるまでは待ちますが、見つかったら今の値を返して終わりです。値が変わるのは待ちません。
+- `expect(text).toBe(...)` は**値のマッチャー**です。既に手元にある値を即座に比べます。`await` は要りません。
+- `expect(ロケータ).toBeHidden()` は、`status` が消えるまで待ちます。trace には `visible (1 match) x18 -> at 1940ms hidden (0 matches)` のように、消えた瞬間が残ります。
+
+使い分けの原則は、**画面の状態を確かめるなら `expect(ロケータ)`**、**手元の値を計算に使うなら読み取り**、です。「値が変わるのを待ちたい」のに読み取りを使うと、読んだ瞬間の古い値で失敗します。
+
+### 3. 文字のマッチャー
+
+```ts
+test('text matchers: exact, contained, pattern', async ({ app, screen }) => {
+  await app.open('/todos');
+  await screen.getByLabel('New todo').fill('Buy milk');
+  await screen.getByRole('button', 'Add').tap();
+
+  const status = screen.getByRole('status');
+  await expect(status).toHaveText('1 remaining');        // 完全一致（前後の空白は無視）
+  await expect(status).toContainText('remaining');       // 部分一致
+  await expect(status).toHaveText(/^\d+ remaining$/);    // 正規表現
+  await expect(status).not.toHaveText('0 remaining');    // 否定
+});
+```
+
+| マッチャー | 通る条件 |
+| --- | --- |
+| `toHaveText('1 remaining')` | 文字が完全に一致（前後の空白は無視し、連続する空白は 1 つにまとめて比べる） |
+| `toContainText('remaining')` | その文字を含む |
+| `toHaveText(/^\d+ remaining$/)` | 正規表現に一致 |
+| `.not.toHaveText('0 remaining')` | タイムアウトまでに、一致**しない**状態を 1 回でも読む（部品が 1 つも無い状態では通らない） |
+
+**観察ポイント**: `.not` は、否定の条件を満たす状態を最初に読んだ時点で通ります。タイムアウトまでに一度もそう読めなければ失敗します。そのため、操作の直後に置いた `.not` は、操作の結果が画面に出る前の状態を読んですぐに通ることがあります。スピナーのような途中の表示を `.not` で確かめるのではなく、その後に来る状態（スピナーと入れ替わりに出る内容など）を確かめます。
+
+### 4. スピナーが見えないことと、処理が終わったことは違う
+
+第 3 節の観察ポイントを、実際の trace で確かめます。`/slow` は "Loading…" という `status`（スピナーの代わり）を 2 秒出し、それと入れ替わりに "Loaded" の見出しを出すページです。ここでは `trace.md` で待ち時間の差を比べる実験として、`toBeVisible()` の前に `.not.toBeVisible()` を置いています（実際のテストでは `.not.toBeVisible()` を書かず、完了を示す "Loaded" の表示だけを確かめます）。
+
+```ts
+test('a hidden spinner does not mean the page has loaded', async ({ app, screen }) => {
+  await app.open('/slow');
+  // スピナーが見えない状態を最初に読んだ時点で通る（まだ描画されていなくても通る）
+  await expect(screen.getByRole('status')).not.toBeVisible();
+  // 処理の完了は、スピナーの後に出る表示で確かめる
+  await expect(screen.getByRole('heading', 'Loaded')).toBeVisible();
+});
+```
+
+`--grep` でテスト名を指定すると、このテストだけを実行できます。
+
+```bash
+npx e2e run tests/03-expect/expect.e2e.ts --grep "hidden spinner"
+```
+
+公開 URL の Testing Sandbox で実行すると、`trace.md` の Steps は次のようになります（ファイル名と行番号、一部の行は省いています。時間は環境で変わります）。
+
+```text
+1. ✓ `app.open` `/slow` (317ms)
+   - screen: 90 nodes at `https://testing-sandbox.rymetry.workers.dev/slow`
+2. ✓ `expect.not.toBeVisible` `getByRole("status")` (41ms)
+3. ✓ `expect.toBeVisible` `getByRole("heading", name: "Loaded")` (2.2s)
+   - expect passed after 25 reads in 2.2s: no node (0 matches) x24 -> at 2205ms default states (1 match)
+```
+
+**観察ポイント**
+
+- Steps の 2 の `.not.toBeVisible()` は数十ミリ秒で通り、読み直した記録（`expect passed after N reads`）がありません。最初の読み取りで通っています。
+- このページでは "Loading…" が消えるのと同時に "Loaded" が出ます。それなのに Steps の 3 では "Loaded" が出るまで約 2 秒待っているので、Steps の 2 が読んだのは "Loading…" が描画される前の画面です。`app.open` は、アプリが中身を描画し終える前に戻ることがあります。
+- 初回の描画が速い環境（ページを開いた直後の通信がすぐ返る場合など）では、Steps の 2 と 3 の待ち方が逆になります。2 が "Loading…" を読んで消えるまで約 2 秒待ち、3 はすぐ通ります（このとき 2 の trace には `expect passed after 22 reads in 2.0s: default states (1 match) x21 -> at 2005ms no node (0 matches)` のように記録されます）。どちらになるかは `app.open` から戻った時点で描画が済んでいるかどうかで決まるので、同じテストでも環境によって変わります。
+- このように、スピナーが一時的に見えない状態でも `.not.toBeVisible()` は通ります。スピナーが消えた後でも同じように通るので、`.not` が通ったことだけでは、処理が終わったかどうかを区別できません。見えない状態を待つ `toBeHidden()` も、同じく最初の読み取りで通ります。
+- 処理の完了は、スピナーの後に出る表示（ここでは "Loaded" の見出し）を肯定のマッチャーで確かめます。その表示が出るまで待つので、通ったことが完了の根拠になります。
+- 第 2 節の `toBeHidden()` が "Loading…" の消えるのを待てたのは、直前の `textContent()` が "Loading…" の表示を待ってから読んでいたからです。
+
+### 5. 値、個数、状態、表示領域のマッチャー
+
+1 つのテストには 1 つの振る舞いだけを書き、途中の待機は `.waitFor()`、`expect` はテストの末尾にまとめます。「追加する」と「完了にする」は別の振る舞いなので、2 つのテストに分けます。
+
+```ts
+test('adds a todo and resets the input', async ({ app, screen }) => {
+  const input = screen.getByLabel('New todo');
+  const addButton = screen.getByRole('button', 'Add');
+  const items = screen.getByRole('list', 'Todos').getByRole('listitem');
+
+  await app.open('/todos');
+  await input.fill('Buy milk');
+  await addButton.tap();
+
+  await expect(input).toBeEmpty();                       // 追加後は空になる（toHaveValue('') でも同じ）
+  await expect(input).toBeFocused();                     // フォーカスは入力欄に戻る
+  await expect(items).toHaveCount(1);
+  await expect(screen.getByRole('checkbox', 'Buy milk')).not.toBeChecked();
+  await expect(addButton).toBeEnabled();
+  await expect(screen.getByRole('heading', 'Todos')).toBeInViewport();
+});
+
+test('marks the second todo as done', async ({ app, screen }) => {
+  const input = screen.getByLabel('New todo');
+  const addButton = screen.getByRole('button', 'Add');
+  const secondTodo = screen.getByRole('checkbox', 'Walk the dog');
+
+  await app.open('/todos');
+  for (const title of ['Buy milk', 'Walk the dog']) {
+    await input.fill(title);
+    await addButton.tap();
+  }
+  await secondTodo.waitFor();
+
+  await secondTodo.check();
+
+  // Testing Sandbox は保存通信が終わるまでチェックボックスを無効化し、失敗すると巻き戻す
+  await expect(secondTodo).toBeEnabled();
+  await expect(secondTodo).toBeChecked();
+  await expect(screen.getByRole('checkbox', 'Buy milk')).not.toBeChecked();
+});
+```
+
+上の `marks the second todo as done` で `toBeChecked()` の前に `toBeEnabled()` を挟んでいるのは、Testing Sandbox が完了操作を画面へ先に反映し（楽観的更新）、サーバーへの保存が終わるまでチェックボックスを無効化して、失敗時に元へ戻すためです。`toBeEnabled()` で保存の完了を待たずに `toBeChecked()` だけを確認すると、保存 API が遅延して失敗しても巻き戻し前にテストが通ってしまうことがあります。
+
+| マッチャー | 対象 |
+| --- | --- |
+| `toHaveValue` | 入力欄の値。文字のマッチャーと違い空白もそのまま比べる。Web では `slider`・`spinbutton`・`progressbar`・`meter`・`scrollbar` など ARIA ウィジェットの `aria-valuetext` / `aria-valuenow` や `<progress>` / `<meter>` の値も読める |
+| `toBeEmpty` | 入力欄・テキストエリアの値が空、または通常要素のトリム後テキストが空（パスワード欄などセキュアフィールドでは `POLICY_DENIED`） |
+| `toHaveCount` | 一致した個数。**複数に一致してもよいマッチャーの代表** |
+| `toBeChecked` / `toBeSelected` / `toBeExpanded` / `toBeFocused` / `toBeEnabled` / `toBeDisabled` / `toBeEditable` | 状態 |
+| `toBeVisible` / `toBeHidden` / `toBeAttached` | 見えている / 見えていない（まだ無い場合も含む） / 存在する（見えなくてもよい） |
+| `toBeInViewport({ ratio? })` | 要素がビューポート内にあるか（スクロールはしない）。`ratio`（`0`〜`1`）でビューポート内に入っている面積の割合を指定できる（例: `{ ratio: 0.5 }`）。他の要素に隠れているかは見ない |
+
+第 02 章の「操作はちょうど 1 つに一致」は、`expect` にも当てはまります。`toHaveCount` と、リスト形式の `toHaveText([...])`・`toContainText([...])` だけが複数一致を許す例外です。
+
+ARIA ウィジェットや非同期の状態変化を練習したいときは、Testing Sandbox の **`/controls/inputs`** と **`/practice/dynamic`** でも同じマッチャーを試せます（それぞれ 1 つの振る舞いごとにテストを分けます）。
+
+```ts
+// /controls/inputs: slider / switch の初期値を確認する
+await app.open('/controls/inputs');
+
+await expect(screen.getByRole('slider', 'Timeout (seconds)')).toHaveValue('30');
+await expect(screen.getByRole('switch', 'Email notifications')).toBeChecked();
+
+// /controls/inputs: combobox を開くと展開状態になる
+await app.open('/controls/inputs');
+const country = screen.getByRole('combobox', 'Country');
+await country.tap();
+
+await expect(country).toBeExpanded();
+
+// /controls/inputs: combobox から項目を選ぶと値が反映されて閉じる
+await app.open('/controls/inputs');
+const countrySelect = screen.getByRole('combobox', 'Country');
+await countrySelect.tap();
+await screen.getByRole('option', 'Japan').tap();
+
+await expect(countrySelect).toHaveValue('Japan');
+await expect(countrySelect).not.toBeExpanded();
+
+// /practice/dynamic: 遅延有効化を sleep なしで待つ
+await app.open('/practice/dynamic');
+await screen.getByRole('button', 'Enable action').tap();
+
+await expect(screen.getByRole('button', 'Run action')).toBeEnabled();
+
+// /practice/dynamic: progressbar の完了を sleep なしで待つ
+await app.open('/practice/dynamic');
+await screen.getByRole('button', 'Start job').tap();
+
+await expect(screen.getByRole('progressbar', 'Job progress')).toHaveValue('100');
+```
+
+### 6. ブラウザのマッチャー
+
+`browser` フィクスチャには、URL・タイトル・クラスのマッチャーがあります。`browser` を型付きで使うため、`tests/03-expect/browser-matchers.e2e.ts` として `@e2e-dev/web` から `test` を読み込みます。
+
+```ts title="tests/03-expect/browser-matchers.e2e.ts"
+import { test } from '@e2e-dev/web';
+import { expect } from 'e2e';
+
+test('checks the URL and title of the todos page', async ({ app, browser }) => {
+  await app.open('/todos');
+
+  await expect(browser).toHaveURL('/todos');
+  await expect(browser).toHaveTitle(/Todos/);
+});
+
+test('redirects an unauthenticated visitor from Billing to /login', async ({
+  app,
+  browser,
+  screen,
+}) => {
+  await app.open('/todos');
+  await screen.getByRole('link', 'Billing').tap();
+
+  await expect(browser).toHaveURL('/login'); // 未ログインなので /login に飛ぶ
+});
+```
+
+**観察ポイント**: `toHaveURL('/todos')` の相対パスは、config の `app.url` を基準に解決されます。公開 URL でもローカルでも同じテストが通るのはこのためです。
+
+### 7. タイムアウトを変える
+
+アプリより短い待ち時間を指定すると失敗します。
+
+```ts
+// わざと失敗するテスト。見たいときだけ test.skip を test に変えて実行する。
+test.skip('a timeout shorter than the app fails', async ({ app, screen }) => {
+  await app.open('/slow');
+  await expect(screen.getByRole('heading', 'Loaded')).toBeVisible({ timeout: 500 });
+});
+```
+
+```text
+ASSERTION_FAILED: expect.toBeVisible failed
+locator: getByRole("heading", name: "Loaded")
+expected: visible
+observed: no node (match count 0)
+```
+
+**観察ポイント**: 失敗ブロックには `expected`（期待）と `observed`（最後に見た状態）が並びます。`observed: no node` は「最後まで見つからなかった」という意味です。
+
+`{ timeout }` は個々の `expect` に付けます。全体を変えるなら config の `assertionTimeout` か、`npx e2e run --assertion-timeout 10000` です。遅い画面に合わせて伸ばすのは構いませんが、「なぜ遅いか」を先に疑ってください。失敗を確認したら、このテストは `test.skip` へ戻しておきます。
+
+### 8. 失敗を溜めて最後に報告する: `expect.soft`
+
+ふつうの `expect` は、失敗した時点でテストが止まります。複数の項目を一度に確認したいときは `expect.soft` を使います。
+
+```ts
+// わざと失敗するテスト。expect.soft は失敗を溜めて最後にまとめて報告する。
+test.skip('soft assertions report every failure at once', async ({ app, screen }) => {
+  await app.open('/todos');
+  await expect.soft(screen.getByRole('status')).toHaveText('5 remaining');
+  await expect.soft(screen.getByRole('heading', 'Todos')).toHaveText('Tasks');
+  await expect(screen.getByRole('button', 'Add')).toBeVisible(); // ここまで実行される
+});
+```
+
+```text
+ASSERTION_FAILED: 2 soft assertions failed
+1. expect.toHaveText failed
+   locator: getByRole("status")
+   expected: text "5 remaining"
+   observed: text "0 remaining" (match count 1)
+2. expect.toHaveText failed
+   locator: getByRole("heading", name: "Todos")
+   expected: text "Tasks"
+   observed: text "Todos" (match count 1)
+```
+
+**観察ポイント**: 2 つとも失敗していますが、3 つ目の `expect` まで実行されています。画面の項目を一通り検査するテストで使います。ただし、最初の失敗で後続が意味を失うような流れ（ログインに失敗したのに次へ進む等）には向きません。確認したら、このテストも `test.skip` へ戻しておきます。
+
+### 9. 値やブロックの再試行: `expect.poll` と `expect(fn).toPass()`
+
+ロケータではなく「API の返り値」や「複数の確認をまとめた処理」が条件を満たすまで待ちたいときは、次の 2 つを使います（[第 10 章](/chapters/10-api-testing/)でも活用します）。
+
+```ts
+// 抜粋（@e2e-dev/web の test から { app, browser, screen } を受け取り、await app.open('/todos') した後の例）
+// 単一の値が変わるのを待つ: expect.poll（intervals でリトライ間隔の配列を指定できる）
+await expect
+  .poll(async () => (await browser.cookies()).map((c) => c.name), {
+    timeout: 5_000,
+    intervals: [100, 250, 500], // 既定は [100, 250, 500, 1000]。最後の値が繰り返される
+  })
+  .toContain('sid');
+
+// 複数の確認を 1 つのブロックとしてまとめて再試行する: expect(fn).toPass()
+await expect(async () => {
+  const status = screen.getByRole('status');
+  await expect(status).toBeVisible({ timeout: 500 });
+  await expect(status).toHaveText('0 remaining', { timeout: 500 });
+}).toPass({ timeout: 5_000, intervals: [100, 250, 500] });
+```
+
+- `expect.poll` の従来の `interval` オプションは非推奨になり、`intervals`（ミリ秒配列）が推奨です。
+- `expect(fn).toPass()` の中では、個々のロケータマッチャーに短めの `timeout` を渡すと、制限時間内に複数回リトライできます。また `expect.poll` も `toPass` も必ず `await` してください。付け忘れると、テスト本体が終わった時点でまだ動いていれば `STEP_NOT_AWAITED` で失敗します（テスト終了前に完了していた場合は検出されないため、実行順や失敗の見逃しを防ぐうえでも `await` は必須です）。
+- なお、API レスポンスが 2xx かを確認する `expect(response).toBeOK()` もあります（[第 10 章](/chapters/10-api-testing/)で詳しく扱います）。
+
+### 完成形
+
+第 7・8 節で意図的な失敗例の `test.skip` を外した場合は、元に戻してから実行します。
+
+```bash
+npx e2e run tests/03-expect
+```
+
+```text
+ ✓ |web| tests/03-expect/browser-matchers.e2e.ts (2 tests)
+ ✓ |web| tests/03-expect/expect.e2e.ts (8 tests | 2 skipped)
+      Tests  8 passed | 2 skipped (10)
+```
+
+## 参考ドキュメント
+
+- [expect リファレンス](https://e2e.com/docs/reference/expect): 「Locator matchers」「browser matchers」「Soft assertions」「Polling a value」「Retrying a block」「Behavior」の節。
+- オフライン参照・CLI 補足: `node_modules/e2e/docs/reference/expect.mdx` や `npx e2e guide writing-tests` の「expect」の節も参照できます。
+
+## 自分でやってみる
+
+`tests/03-expect/delayed-response.e2e.ts` を作り、次を満たすテストを書いてください。題材は `/practice/network` の "Delayed response" です。"Send delayed request" を押すと、`status` に "Waiting for response…" が出て、"Delay (ms)" に入れたミリ秒だけ待った後に `Responded after <ミリ秒>ms` の形に変わります。
+
+1. `/practice/network` を開きます。
+2. "Delayed response" の領域（`region`）の中で、数値入力欄（`spinbutton`）の "Delay (ms)" に `1500` を入れ、"Send delayed request" ボタンを押します。
+3. "Waiting for response…" が消えたことではなく、その後に出る成功の表示で完了を確かめます。名前が "Delay status" の `status` が "Responded after 1500ms" になることを確認します。
+4. 成功を確かめた後で、領域の中にエラーの `alert` が見えていないことを `.not.toBeVisible()` で確認します。
+
+手順 4 の `.not.toBeVisible()` は、部品が 1 つも無くても通ります。一方、`.not.toHaveText('...')` や `.not.toBeChecked()` のように 1 つの部品の文字や状態を読む `.not` は、部品が 1 つも無いと通らず、タイムアウトまで読み続けて失敗します。
+
+`npx e2e run tests/03-expect` で全部通れば合格です。通ったら `trace.md` を開き、`toHaveText` の行で "Waiting for response…" を何回か読んだ後に "Responded after 1500ms" に変わったことも確かめます。あわせて、第 5 節の完了テストで `toBeEnabled()` を外した場合に保存失敗を見逃さないかも考えてみてください。詰まったらページ下部の「解答例を見る」を開いて確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `ASSERTION_FAILED` で `observed: no node` | 待ち時間内に部品が出なかった。ロケータの間違いか、アプリが遅い | 第 02 章の手順でロケータを確認。本当に遅いなら `{ timeout }` |
+| `.not.toHaveText('...')` などが `observed: no node` で失敗 | 1 つの部品の文字や状態を読む `.not` は、部品が 1 つも無い状態では通らない（`.not.toBeVisible()`・`.not.toBeAttached()`・`.not.toBeInViewport()` は通る） | 見えないことを確かめるなら `.not.toBeVisible()` か `toBeHidden()`、部品が無いことまで確かめるなら `.not.toBeAttached()` を使う |
+| `textContent()` で読んだ値が古い | 読み取りは値の変化を待たない | `expect(ロケータ).toHaveText(...)` に書き換える |
+| 操作やページを開いた直後の `.not` がすぐ通り、確かめたい変化を見逃す | `.not` は否定の条件を満たす最初の読み取りで通る。操作の結果やスピナーが描画される前の画面でも通る | その後に来る状態（スピナーと入れ替わりに出る内容など）を肯定のマッチャーで確かめる |
+| `LOCATOR_AMBIGUOUS` が `expect` で出る | 複数に一致した | `toHaveCount` とリスト形式の `toHaveText([...])`・`toContainText([...])` 以外は 1 つに絞る |
+| `expect(await ...)` と `await expect(...)` の違いが分からない | 前者は値（待たない）、後者はロケータ（待つ） | 画面の確認は後者 |
+| `STEP_NOT_AWAITED` | `expect.poll` や `toPass()` に `await` を付け忘れ、テスト終了時点でも処理が残っていた | 先頭に `await` を付ける |
+
+## まとめ
+
+- `await expect(ロケータ).マッチャー()` は成り立つまで読み直します（既定 5 秒）。`sleep` は書きません。
+- 読み取り（`textContent()` など）は 1 回きりです。値のマッチャー `expect(値)` は待ちません。
+- `toBeEmpty`、`toBeInViewport({ ratio })`、ARIA ウィジェット対応の `toHaveValue`、`expect.poll(..., { intervals })`、`expect(fn).toPass()` を使い分けます。
+- `.not` は否定の条件を満たす状態を最初に読んだ時点で通り、タイムアウトまでに読めなければ失敗します。`{ timeout }` で個別に伸ばし、`expect.soft` で失敗を溜められます。
+- 処理の完了は、スピナーが見えないことではなく、その後に出る表示を肯定のマッチャーで待って確かめます。
+
+次の[第 04 章: テストの構造](/chapters/04-test-structure/)では、テストファイルの組み立て方（`describe`、フック、並列実行、オンデマンド評価のフィクスチャ、`platforms` 指定）を学びます。

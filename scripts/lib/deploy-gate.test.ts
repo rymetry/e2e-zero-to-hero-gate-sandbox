@@ -1,35 +1,57 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   DEPLOY_MUTATING_JOB_NAMES,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   DEPLOY_WORKFLOW_PATHS,
+  decideNextCloudflarePage,
   deriveLiveDeploymentState,
   EXPECTED_WORKER_NAME,
   evaluateCloudflareRecovery,
   evaluateHoldIssue,
-  evaluateManualDeployHoldGate,
   evaluateManualReconcileOverride,
   evaluateNormalPrRelease,
   evaluateStopConfirmation,
+  extractRealCfDeploymentMeta,
   formatSuccessStatusDescription,
   GITHUB_ACTIONS_APP_ID,
+  isNoneOrEmptyValue,
+  isPlaceholderText,
   isSha40,
+  isTrustedOwner,
   PHASE_CF_DISPATCH_STARTED,
   PHASE_PRE_FENCE,
   parseCanonicalPrMemo,
   parseCloudflareApiList,
+  parseCloudflareApiPage,
   parseDeploymentPayload,
   parseStrictIsoMs,
   parseStructuredKeyValues,
   REQUIRED_CHECK_NAME,
   resolveExplicitDecisionTimestamp,
   selectHighestEligibleCommit,
+  stripVisibleMarkdownIgnoredRegions,
+  TEMPLATE_PLACEHOLDER_PATTERN,
+  validateCanonicalMemoContent,
   validateRollbackTarget,
   validateStaticAssetsWranglerConfig,
   verifyArtifactManifestBinding,
+  verifyEvidenceCommentBody,
   verifyReferencedEvidence,
 } from './deploy-gate.mjs';
+import { evaluateDeployHoldGate } from './release-hold.mjs';
+import {
+  evaluateHoldIssue as evaluateHoldIssueFromShared,
+  extractGhHttpStatus,
+  isGhHttpStatus,
+  isNoneOrEmptyValue as isNoneOrEmptyValueFromShared,
+  isPlaceholderText as isPlaceholderTextFromShared,
+  isTrustedOwner as isTrustedOwnerFromShared,
+  parseStrictIsoMs as parseStrictIsoMsFromShared,
+  resolveNextGraphqlCursor,
+  TEMPLATE_PLACEHOLDER_PATTERN as TEMPLATE_PLACEHOLDER_PATTERN_FROM_SHARED,
+} from './release-shared.mjs';
 
 const REPO = 'rymetry/e2e-zero-to-hero';
 const OWNERS = ['rymetry'];
@@ -55,6 +77,10 @@ function isAncestorInChain(anc: string, desc: string): boolean | null {
   return ai <= di;
 }
 
+function proofBody(detail: string) {
+  return `| 項目 | 記入内容 |\n| --- | --- |\n| head SHA | ${SHA_B_HEAD} |\n| 公開前必須結果 | 合格 |\n${detail}`;
+}
+
 function makePrBody({
   desc = 'Update docs',
   lastDep = SHA_A,
@@ -62,7 +88,9 @@ function makePrBody({
   head = SHA_B_HEAD,
   holdEventId = 'CE_RELEASE_2',
   impact = '運用スクリプトのみ',
-  evidence = 'CI pass ([run](https://github.com/rymetry/e2e-zero-to-hero/actions/runs/9001))',
+  evidence = head !== SHA_B_HEAD
+    ? 'pnpm check 合格'
+    : 'CI pass ([run](https://github.com/rymetry/e2e-zero-to-hero/actions/runs/9001))',
   unverified = 'なし',
   decision = '公開可能',
 }: Partial<{
@@ -90,6 +118,7 @@ function makePrBody({
     `| head SHA | \`${head}\` |`,
     `| 保留解除基準 | \`${holdEventId}\` |`,
     `| 影響範囲と選定理由 | ${impact} |`,
+    '| 公開前必須結果 | 合格 |',
     `| 確認結果・証跡リンク | ${evidence} |`,
     `| 未検証の必須項目と理由 | ${unverified} |`,
     `| 公開前判定 | ${decision} |`,
@@ -199,12 +228,34 @@ describe('parseStrictIsoMs / isSha40 / parseStructuredKeyValues', () => {
     expect(parseDeploymentPayload('{invalid')).toBeNull();
   });
 
+  it('binds the configured Worker to the independently pinned destination', () => {
+    const worker = 'e2e-zero-to-hero-gate-sandbox';
+    const config = JSON.parse(
+      readFileSync(
+        new URL('../../wrangler.jsonc', import.meta.url),
+        'utf8',
+      ).replace(/^\s*\/\/.*$/gm, ''),
+    );
+    expect(EXPECTED_WORKER_NAME).toBe(worker);
+    expect(config.name).toBe(worker);
+    expect(validateStaticAssetsWranglerConfig(config)).toEqual({
+      ok: true,
+      reason: 'OK',
+    });
+    expect(
+      validateStaticAssetsWranglerConfig(
+        { ...config, name: 'e2e-zero-to-hero' },
+        'e2e-zero-to-hero-gate-sandbox',
+      ),
+    ).toEqual({ ok: false, reason: 'WORKER_NAME_MISMATCH' });
+  });
+
   it('exports stable release-gate protocol constants', () => {
-    expect(DEPLOY_RECORD_ENVIRONMENT).toBe('production-release');
+    expect(DEPLOY_RECORD_ENVIRONMENT).toBe('sandbox-release-3207501');
     expect(DEPLOY_RECORD_SCHEMA).toBe('deploy-record-v2');
     expect(REQUIRED_CHECK_NAME).toBe('check');
     expect(GITHUB_ACTIONS_APP_ID).toBe(15368);
-    expect(EXPECTED_WORKER_NAME).toBe('e2e-zero-to-hero');
+
     expect(PHASE_PRE_FENCE).toBe('pre-fence');
     expect(PHASE_CF_DISPATCH_STARTED).toBe('cf-dispatch-started');
     expect(DEPLOY_WORKFLOW_PATHS).toEqual([
@@ -749,7 +800,7 @@ describe('evaluateHoldIssue & evaluateStopConfirmation', () => {
           deployments: [
             {
               databaseId: id,
-              environment: 'production-release',
+              environment: 'sandbox-release-3207501',
               payload: { schema: 'deploy-record-v2' },
               latestState,
             },
@@ -777,19 +828,19 @@ describe('evaluateHoldIssue & evaluateStopConfirmation', () => {
           },
           {
             databaseId: 202,
-            environment: 'production-release',
+            environment: 'sandbox-release-3207501',
             payload: { schema: 'deploy-record-v1' },
             latestState: 'in_progress',
           },
           {
             databaseId: 203,
-            environment: 'production-release',
+            environment: 'sandbox-release-3207501',
             payload: null,
             latestState: 'in_progress',
           },
           {
             databaseId: 204,
-            environment: 'production-release',
+            environment: 'sandbox-release-3207501',
             payload: { schema: 'deploy-record-v2' },
             latestState: 'failure',
           },
@@ -948,35 +999,35 @@ describe('deriveLiveDeploymentState', () => {
     const mixed = deriveLiveDeploymentState([
       {
         databaseId: 10,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: null,
       },
       {
         databaseId: 11,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'IN_PROGRESS',
       },
       {
         databaseId: 12,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'QUEUED',
       },
       {
         databaseId: 13,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'PENDING',
       },
       {
         databaseId: 14,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'FAILURE',
@@ -995,7 +1046,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 16,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_E,
         payload: { schema: 'deploy-record-v1', targetSha: SHA_E },
         latestState: 'SUCCESS',
@@ -1007,7 +1058,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 17,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_E,
         payload: null,
         latestState: 'SUCCESS',
@@ -1019,7 +1070,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 210,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -1038,7 +1089,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 205,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_B,
         payload: {
           schema: 'deploy-record-v2',
@@ -1055,7 +1106,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 300,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_D0,
         payload: {
           schema: 'deploy-record-v2',
@@ -1066,7 +1117,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 180,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_C,
         payload: {
           schema: 'deploy-record-v2',
@@ -1125,7 +1176,7 @@ describe('deriveLiveDeploymentState', () => {
     const baseline = deriveLiveDeploymentState([
       {
         databaseId: 400,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -1157,7 +1208,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 401,
-          environment: 'production-release',
+          environment: 'sandbox-release-3207501',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -1183,7 +1234,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 402,
-          environment: 'production-release',
+          environment: 'sandbox-release-3207501',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -1209,7 +1260,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 405,
-          environment: 'production-release',
+          environment: 'sandbox-release-3207501',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -1233,7 +1284,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 403,
-          environment: 'production-release',
+          environment: 'sandbox-release-3207501',
           sha: 'not-a-sha',
           payload: {
             schema: 'deploy-record-v2',
@@ -1256,7 +1307,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 404,
-          environment: 'production-release',
+          environment: 'sandbox-release-3207501',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -1453,7 +1504,39 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
     ).toEqual({ ok: false, reason: 'EDIT_REVISION_DELETED' });
   });
 
-  it('複数の ### 差分検証メモ見出しや重複行を拒否し、証跡コメント ID / Actions run URL を抽出する', () => {
+  it.each([' ', '  ', '   '])(
+    'rejects a second indented ATX memo (%j)',
+    (indent) => {
+      const body =
+        makePrBody() +
+        '\n\n## 関連 Issue\n\n' +
+        makePrBody({ decision: '公開保留' }).replace(
+          '### 差分検証メモ',
+          `${indent}### 差分検証メモ`,
+        );
+      expect(parseCanonicalPrMemo(body, REPO)).toEqual({
+        ok: false,
+        reason: 'MULTIPLE_MEMO_SECTIONS',
+        diagnostic:
+          'PR 本文 29 行目の見出しが重複しています。差分検証メモを一つにまとめてください',
+      });
+    },
+  );
+
+  it.each([
+    `**https://github.com/${REPO}/pull/80#issuecomment-501**`,
+    `https://github.com/${REPO}/pull/80#issuecomment-501.`,
+  ])('reads a formatted comment URL (%s)', (evidence) => {
+    expect(parseCanonicalPrMemo(makePrBody({ evidence }), REPO)).toMatchObject({
+      ok: true,
+      memo: {
+        invalidEvidenceReference: false,
+        evidenceRefs: [{ kind: 'comment', commentId: 501, repo: REPO }],
+      },
+    });
+  });
+
+  it('rejects multiple memo headings and extracts comment and run IDs', () => {
     const body = makePrBody({
       evidence:
         '詳細 #issuecomment-501 と https://github.com/rymetry/e2e-zero-to-hero/actions/runs/7777',
@@ -1467,7 +1550,12 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
       ]);
     }
     expect(parseCanonicalPrMemo(`${body}\n\n### 差分検証メモ\n`, REPO)).toEqual(
-      { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' },
+      {
+        ok: false,
+        reason: 'MULTIPLE_MEMO_SECTIONS',
+        diagnostic:
+          'PR 本文 23 行目の見出しが重複しています。差分検証メモを一つにまとめてください',
+      },
     );
   });
 
@@ -1496,12 +1584,10 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
       });
     }
 
-    // 見出し行の連続空白・末尾空白・直後テーブル・インデント行・不正行無視・サブ表のヘッダ/区切りスキップ・次見出しでの打ち切り
     const richBody = [
       '###  差分検証メモ   ',
-      '注記 ## 途中見出しは区切りにしない',
       '| 項目 | 内容 |',
-      '| -  -  - | --- |',
+      '| --- | --- |',
       `  | 前回配信 SHA | \` ${SHA_A} \` |  `,
       `| base SHA | \`${SHA_A}\` |`,
       `| head SHA | \`${SHA_B_HEAD}\` |`,
@@ -1510,68 +1596,47 @@ describe('parseCanonicalPrMemo & resolveExplicitDecisionTimestamp', () => {
       '| 確認結果・証跡リンク | 変更 `foo` |',
       '| 未検証の必須項目と理由 | なし |',
       '| 公開前判定 | 公開可能 |',
-      '| 項目だけ |',
-      '| 前回配信 SHA | 末尾パイプなし',
-      'x前回配信 SHA | 先頭パイプなし |',
-      '| 項目 | 補足 |',
-      '| -  -  - | --- |',
-      '| 補足確認 | OK |',
       '## 次のセクション',
-      '| 公開前判定 | 公開保留 |',
+      '| 補足 | 更新の記録 |',
     ].join('\n');
     const richParsed = parseCanonicalPrMemo(richBody, REPO);
     expect(richParsed).toEqual({
       ok: true,
+      notes: [
+        { label: '影響範囲と選定理由', value: '`a` と `b`', line: 8 },
+        { label: '確認結果・証跡リンク', value: '変更 `foo`', line: 9 },
+        { label: '未検証の必須項目と理由', value: 'なし', line: 10 },
+      ],
       memo: {
         lastDeployedSha: SHA_A,
         baseSha: SHA_A,
         headSha: SHA_B_HEAD,
         holdEventId: 'CE_RELEASE_2',
         impactSummary: '`a` と `b`',
+        requiredResult: '',
         evidenceCell: '変更 `foo`',
         unverifiedCell: 'なし',
         decision: '公開可能',
         evidenceRefs: [],
         externalEvidenceUrls: [],
+        invalidEvidenceReference: false,
       },
     });
 
-    // 表のない空メモセクションは 8 項目すべて空文字・証跡 0 件で返す
     expect(parseCanonicalPrMemo('### 差分検証メモ\n\nメモのみ', REPO)).toEqual({
-      ok: true,
-      memo: {
-        lastDeployedSha: '',
-        baseSha: '',
-        headSha: '',
-        holdEventId: '',
-        impactSummary: '',
-        evidenceCell: '',
-        unverifiedCell: '',
-        decision: '',
-        evidenceRefs: [],
-        externalEvidenceUrls: [],
-      },
+      ok: false,
+      reason: 'INVALID_MEMO_TABLE',
+      diagnostic:
+        'PR 本文 3 行目の説明を表の後に移し、見出し直下に表を置いてください',
     });
 
-    // 重複行と、先頭/末尾に -- を含む通常キーの重複は DUPLICATE_MEMO_ROW で拒否する
-    expect(
-      parseCanonicalPrMemo(
-        '### 差分検証メモ\n| 公開前判定 | 公開可能 |\n| 公開前判定 | 公開可能 |',
-        REPO,
-      ),
-    ).toEqual({ ok: false, reason: 'DUPLICATE_MEMO_ROW' });
-    expect(
-      parseCanonicalPrMemo(
-        '### 差分検証メモ\n| --注記 | A |\n| --注記 | B |',
-        REPO,
-      ),
-    ).toEqual({ ok: false, reason: 'DUPLICATE_MEMO_ROW' });
-    expect(
-      parseCanonicalPrMemo(
-        '### 差分検証メモ\n| 注記-- | A |\n| 注記-- | B |',
-        REPO,
-      ),
-    ).toEqual({ ok: false, reason: 'DUPLICATE_MEMO_ROW' });
+    const memoWithNotes = makePrBody().replace(
+      '## 関連 Issue',
+      '| --注記 | A |\n| --注記 | B |\n| 注記-- | A |\n| 注記-- | B |',
+    );
+    expect(parseCanonicalPrMemo(memoWithNotes, REPO)).toEqual(
+      parseCanonicalPrMemo(makePrBody(), REPO),
+    );
 
     // フル URL（pull/issues）・短縮参照・run URL の重複排除と別リポジトリ除外
     const refsBody = makePrBody({
@@ -1842,7 +1907,19 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
   const validEvidence = {
     commentsById: new Map(),
     runsById: new Map([
-      [9001, { exists: true, status: 'completed', conclusion: 'success' }],
+      [
+        9001,
+        {
+          exists: true,
+          status: 'completed',
+          conclusion: 'success',
+          head_sha: SHA_B_HEAD,
+          path: '.github/workflows/ci.yml',
+          event: 'pull_request',
+          repository: { full_name: REPO },
+          pull_requests: [],
+        },
+      ],
     ]),
   };
 
@@ -1869,6 +1946,425 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     };
   }
 
+  describe('structured release decisions', () => {
+    const evidence = 'pnpm test 合格';
+    const body = makePrBody({ evidence });
+
+    function evaluate(
+      body: string,
+      commentBody = proofBody(evidence),
+      prNumber = 80,
+    ) {
+      const comment = {
+        exists: true,
+        author: 'rymetry',
+        editor: null,
+        createdAt: '2026-12-19T02:07:00Z',
+        lastEditedAt: null,
+        edits: [],
+        editsTotalCount: 0,
+        issue_url: `https://api.github.com/repos/${REPO}/issues/${prNumber}`,
+        body: commentBody,
+      };
+      return evaluateNormalPrRelease({
+        repoFullName: REPO,
+        pr: makeValidPr({ body }),
+        evidenceContext: {
+          commentsById: new Map([[501, comment]]),
+          runsById: new Map(),
+        },
+        holdState: makeReleasedHold(),
+        liveState: makeLiveState(),
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      });
+    }
+
+    it.each([
+      '修正前に失敗し修正後に成功',
+      'CI は赤のまま',
+      '観点 18 は配信後、X-04 変異テスト未検証',
+      '確認中の証跡は失効。再検証で 1 failed, 2 passed',
+      'ログでは不合格と表示されることを確認',
+      '<Callout> を変更',
+      'Astro の <slot /> を変更',
+      '所要 <2 分、カバレッジ >80%',
+      'Map<string, number> の型を修正',
+      '影響先（例: 第 03 章）を確認',
+      'TBD だった項目、未記入 だった項目を確認',
+      '<u>下線</u>',
+    ])(
+      'keeps the decision independent of prose in each memo field and comment: %s',
+      (text) => {
+        for (const memo of [
+          { impact: text },
+          { evidence: text },
+          { unverified: text },
+        ]) {
+          expect(evaluate(makePrBody({ evidence, ...memo }))).toMatchObject({
+            ok: true,
+            reason: 'ELIGIBLE',
+          });
+        }
+        const detail = [text, `| X-04 | ${text} |`, '~~~', text, '~~~'].join(
+          '\n',
+        );
+        expect(
+          evaluate(
+            makePrBody({ evidence: '#issuecomment-501' }),
+            proofBody(detail),
+          ),
+        ).toMatchObject({
+          ok: true,
+          reason: 'ELIGIBLE',
+        });
+      },
+    );
+
+    it.each([
+      '| 公開前判定&nbsp; | 公開保留 |',
+      '| 公開前判定\ufe0e | 公開保留 |',
+      '| 公開\u3164前判定 | 公開保留 |',
+      '| 公開前![注](image)判定 | 公開保留 |',
+      '| 公開前判定[^1] | 公開保留 |',
+      '> | 公開前判定 | 公開保留 |',
+      '- | 公開前必須結果 | 不合格 |',
+      '<table><tr><td>公開前判定</td><td>公開保留</td></tr></table>',
+      '## 取消\n\n| 公開前判定 | 公開保留 |',
+    ])('rejects competing rows anywhere in either record: %s', (row) => {
+      for (const document of [`${body}\n\n${row}`, `${row}\n\n${body}`]) {
+        expect(evaluate(document)).toEqual({
+          ok: false,
+          reason: 'DUPLICATE_MEMO_ROW',
+          intentionalSkip: false,
+        });
+      }
+      expect(verifyEvidenceCommentBody(proofBody(row))).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+      });
+    });
+
+    it.each([
+      '## 差分検証メモ',
+      '#### 差分検証メモ',
+      '### 差分検証メモ（更新）',
+      '### 差分検証メモ&nbsp;',
+      '<h3>差分検証メモ</h3>',
+      '差分検証メモ\n=======',
+    ])(
+      'rejects a competing heading on either side of the memo: %s',
+      (heading) => {
+        const held = `${heading}\n\n| 公開前判定 | 公開保留 |`;
+        for (const document of [`${body}\n\n${held}`, `${held}\n\n${body}`]) {
+          expect(evaluate(document)).toEqual({
+            ok: false,
+            reason: 'INVALID_MEMO_HEADING',
+            intentionalSkip: false,
+          });
+        }
+      },
+    );
+
+    it.each(['~~~', '<!--'])(
+      'refuses to hide a cancellation after an unclosed %s',
+      (start) => {
+        const withdrawal = `${start}\n| 公開前判定 | 公開保留 |`;
+        expect(evaluate(`${body}\n\n${withdrawal}`)).toEqual({
+          ok: false,
+          reason: 'INVALID_MEMO_TABLE',
+          intentionalSkip: false,
+        });
+        expect(verifyEvidenceCommentBody(proofBody(withdrawal))).toEqual({
+          ok: false,
+          reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+        });
+      },
+    );
+
+    it.each([
+      '#### 参考\n\n| 項目 | 内容 |\n| --- | --- |',
+      '| 項目 | 内容 |\n| --- | --- |',
+      '',
+      '途中の注記',
+    ])(
+      'never completes the release tuple from another table: %j',
+      (separator) => {
+        const split = body.replace(
+          '| 公開前判定 |',
+          `${separator}\n| 公開前判定 |`,
+        );
+        expect(evaluate(split)).toEqual({
+          ok: false,
+          reason: 'DUPLICATE_MEMO_ROW',
+          intentionalSkip: false,
+        });
+        const comment = proofBody(evidence).replace(
+          '| 公開前必須結果 |',
+          `${separator}\n| 公開前必須結果 |`,
+        );
+        expect(verifyEvidenceCommentBody(comment)).toEqual({
+          ok: false,
+          reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+        });
+      },
+    );
+
+    it.each([
+      '#### 参考\n| 項目 | 内容 |\n| --- | --- |',
+      '先に別の文章\n| 項目 | 内容 |\n| --- | --- |',
+      '| 項目 | 内容 |\n| -  -  - | --- |',
+      '| 分類 | 値 |\n| --- | --- |',
+      '',
+    ])(
+      'requires the template table immediately below the heading: %j',
+      (header) => {
+        expect(
+          evaluate(body.replace('| 項目 | 内容 |\n| --- | --- |', header)),
+        ).toEqual({
+          ok: false,
+          reason: 'INVALID_MEMO_TABLE',
+          intentionalSkip: false,
+        });
+      },
+    );
+
+    it('allows unrelated tables and bracketed text, but verifies every link', () => {
+      const summary = 'pnpm test [992 passed] - [x] pnpm check 成功';
+      expect(
+        evaluate(
+          `${makePrBody({ evidence: summary })}\n\n#### 更新ログ\n| 日時 | 内容 |\n| --- | --- |\n| 今日 | 確認済み |`,
+        ),
+      ).toMatchObject({
+        ok: true,
+        reason: 'ELIGIBLE',
+      });
+      const url = `www.github.com/${REPO}`;
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({
+          evidence: `${summary} ${url}/actions/runs/77 ${url}/pull/80#issuecomment-31 #issuecomment-43`,
+        }),
+        REPO,
+      );
+      expect(parsed).toMatchObject({
+        ok: true,
+        memo: {
+          invalidEvidenceReference: false,
+          externalEvidenceUrls: [],
+          evidenceRefs: [
+            { kind: 'comment', commentId: 31, repo: REPO },
+            { kind: 'comment', commentId: 43, repo: REPO },
+            { kind: 'run', runId: 77, repo: REPO },
+          ],
+        },
+      });
+      expect(
+        evaluate(
+          `${makePrBody({ evidence: summary })}\n\n[992 PASSED]: https://example.org`,
+        ),
+      ).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+        intentionalSkip: false,
+      });
+    });
+
+    it('requires each memo row exactly once, including empty or disguised duplicates', () => {
+      const fields = body
+        .split('\n')
+        .filter((line) => line.startsWith('| '))
+        .slice(2);
+      const missingReasons = new Map([
+        ['前回配信 SHA', 'RECORDED_LAST_DEPLOYED_SHA_INVALID'],
+        ['base SHA', 'RECORDED_BASE_SHA_MISMATCH'],
+        ['head SHA', 'RECORDED_HEAD_SHA_MISMATCH'],
+        ['保留解除基準', 'HOLD_EVENT_ID_MISMATCH'],
+        ['影響範囲と選定理由', 'IMPACT_SUMMARY_MISSING'],
+        ['公開前必須結果', 'REQUIRED_RESULT_NOT_PASSED'],
+        ['確認結果・証跡リンク', 'EVIDENCE_MISSING'],
+        ['未検証の必須項目と理由', 'UNVERIFIED_FIELD_MISSING'],
+        ['公開前判定', 'PR_DECISION_NOT_RELEASABLE'],
+      ]);
+      expect(fields).toHaveLength(missingReasons.size);
+      for (const row of fields) {
+        const key = row.split('|')[1].trim();
+        expect(evaluate(body.replace(`${row}\n`, '')), row).toEqual({
+          ok: false,
+          reason: missingReasons.get(key),
+          intentionalSkip: false,
+        });
+        for (const duplicate of [
+          row,
+          `| ${key} |`,
+          row.replace(/^\| (.*?) \|/, '| **$1** |'),
+        ]) {
+          expect(
+            evaluate(body.replace(row, `${row}\n${duplicate}`)),
+            duplicate,
+          ).toEqual({
+            ok: false,
+            reason: 'DUPLICATE_MEMO_ROW',
+            intentionalSkip: false,
+          });
+        }
+      }
+    });
+
+    it.each(['不合格', '未検証', '合格予定', '合格 | 不合格', '合格（仮）'])(
+      'rejects a nonpassing aggregate even with successful evidence: %s',
+      (result) => {
+        expect(
+          evaluate(
+            body.replace(
+              '| 公開前必須結果 | 合格 |',
+              `| 公開前必須結果 | ${result} |`,
+            ),
+          ),
+        ).toEqual({
+          ok: false,
+          reason: 'REQUIRED_RESULT_NOT_PASSED',
+          intentionalSkip: false,
+        });
+      },
+    );
+
+    it.each([
+      ['公開可能（仮）', 'PR_DECISION_NOT_RELEASABLE', false],
+      ['公開保留', 'PR_DECISION_HOLD', true],
+      ['公開保留（確認中）', 'PR_DECISION_HOLD', true],
+    ] as const)(
+      'rejects a decision other than an explicit release: %s',
+      (decision, reason, intentionalSkip) => {
+        expect(evaluate(makePrBody({ evidence, decision }))).toEqual({
+          ok: false,
+          reason,
+          intentionalSkip,
+        });
+      },
+    );
+
+    it('requires a unique matching head and passing aggregate in the referenced PR comment', () => {
+      const memo = makePrBody({ evidence: '#issuecomment-501' });
+      const proof = proofBody(evidence);
+      const passing = { ok: true, reason: 'ELIGIBLE' };
+      const rejected = {
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+        intentionalSkip: false,
+      };
+      expect(evaluate(memo, proof)).toMatchObject(passing);
+      expect(evaluate(memo, proof, 81)).toEqual(rejected);
+      expect(evaluate(memo, proofBody(''))).toMatchObject(passing);
+      expect(
+        evaluate(memo, proofBody('| 公開前判定 | 公開可能 |')),
+      ).toMatchObject(passing);
+      expect(
+        evaluate(
+          memo,
+          proofBody(
+            '<!-- | 公開前判定 | 公開保留 | -->\n~~~\n| 公開前判定 | 公開保留 |\n~~~',
+          ),
+        ),
+      ).toMatchObject(passing);
+      for (const invalid of [
+        proof.replace(SHA_B_HEAD, SHA_C_HEAD),
+        proof.replace(/^.*\n/, ''),
+        proof.replace('| 公開前必須結果 | 合格 |', ''),
+        proof.replace('合格', '不合格'),
+        proof.replace('合格', '未検証'),
+        proof.replace('合格', '合格予定'),
+        proofBody(`| head SHA | ${SHA_B_HEAD} |`),
+        proofBody('| 公開前必須結果 | 合格 |'),
+        proofBody('| 公開前判定 | 公開可能 |\n| 公開前判定 | 公開可能 |'),
+        proofBody('| 公開前判定 | 公開保留 |'),
+        proofBody('| 公開前判定 | 公開保留（確認中） |'),
+        proofBody('| 公開前判定 | |'),
+        proofBody('| 公開前判定 | 公開可能（仮） |'),
+        proofBody('| 公開前判定 | 公開可能 | 公開保留 |'),
+        proofBody('| **公開前判定** | 公開保留 |'),
+        proofBody('公開前判定 | 公開保留 |'),
+        proofBody('| 公開前判定 | 公開保留'),
+      ]) {
+        expect(evaluate(memo, invalid), invalid).toEqual(rejected);
+      }
+    });
+
+    it('accepts references wrapped in Markdown code and separated by commas', () => {
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({
+          evidence: `\`https://github.com/${REPO}/actions/runs/55\`, https://github.com/${REPO}/issues/80#issuecomment-13,#issuecomment-99`,
+        }),
+        REPO,
+      );
+      expect(parsed).toMatchObject({
+        ok: true,
+        memo: {
+          invalidEvidenceReference: false,
+          externalEvidenceUrls: [],
+          evidenceRefs: [
+            { kind: 'comment', commentId: 13, repo: REPO },
+            { kind: 'comment', commentId: 99, repo: REPO },
+            { kind: 'run', runId: 55, repo: REPO },
+          ],
+        },
+      });
+    });
+
+    it.each([
+      ['https://example.org/report', 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE'],
+      [
+        'https://github.com/other/project/actions/runs/1',
+        'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+      ],
+      ['www.example.com/report', 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE'],
+      [
+        'www.github.com/elsewhere/site/actions/runs/12',
+        'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+      ],
+      ['http://localhost:8787/', 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE'],
+      [`https://github.com/${REPO}/pull/80`, 'EVIDENCE_REFERENCE_INVALID'],
+      [`https://github.com/${REPO}/issues/77`, 'EVIDENCE_REFERENCE_INVALID'],
+      [
+        `https://github.com/${REPO}/commit/${SHA_A}`,
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+      [
+        'ftp://github.com/other/repo/actions/runs/999',
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+      ['[記録](docs/release-checklist.md)', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[992 passed][ref]', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[検証記録][1]', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[記録][]', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[記録]', 'EVIDENCE_REFERENCE_INVALID'],
+      ['[CI](/actions/runs/10)', 'EVIDENCE_REFERENCE_INVALID'],
+      ['#issuecomment-abc', 'EVIDENCE_REFERENCE_INVALID'],
+      ['#issuecomment-0', 'EVIDENCE_REFERENCE_INVALID'],
+      ['#issuecomment-9007199254740992', 'EVIDENCE_REFERENCE_INVALID'],
+      [
+        `https://github.com/${REPO}/actions/runs/12abc`,
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+      [
+        `https://github.com/${REPO}/pull/80#issuecomment-12abc`,
+        'EVIDENCE_REFERENCE_INVALID',
+      ],
+    ])(
+      'checks every reference even after a valid summary and comment: %s',
+      (ref, reason) => {
+        expect(
+          evaluate(
+            makePrBody({ evidence: `${evidence} #issuecomment-501 ${ref}` }),
+          ),
+        ).toEqual({
+          ok: false,
+          reason,
+          intentionalSkip: false,
+        });
+      },
+    );
+  });
+
   it('適格な通常 PR（観点 18 公開時必須待ち含む）を許可し、古い base・tree 不一致・参照証跡消失を拒否する', () => {
     const hold = makeReleasedHold();
     const live = makeLiveState(SHA_A);
@@ -1888,7 +2384,6 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     });
     expect(ok.ok).toBe(true);
 
-    // 隔離環境 PR #3 相当: 記録 base とマージ第一親が異なる（879c7ac vs 1aa5bc0）
     const staleBase = evaluateNormalPrRelease({
       repoFullName: REPO,
       pr: makeValidPr({
@@ -2238,7 +2733,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
         liveState: makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
           {
             databaseId: 901,
-            environment: 'production-release',
+            environment: 'sandbox-release-3207501',
             sha: SHA_B,
             payload: { schema: 'deploy-record-v2', targetSha: SHA_B },
             latestState: 'queued',
@@ -2381,15 +2876,15 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
 
     for (const [fieldOverrides, expectedReason] of [
       [{ impact: '' }, 'IMPACT_SUMMARY_MISSING'],
-      [{ impact: 'tbd' }, 'IMPACT_SUMMARY_MISSING'],
-      [{ evidence: '' }, 'EVIDENCE_INVALID_OR_FAILED'],
-      [{ evidence: '(未記入)' }, 'EVIDENCE_INVALID_OR_FAILED'],
-      [{ evidence: 'todo: 後で確認' }, 'EVIDENCE_INVALID_OR_FAILED'],
+      [{ impact: 'TBD' }, 'IMPACT_SUMMARY_MISSING'],
+      [{ evidence: '' }, 'EVIDENCE_MISSING'],
+      [{ evidence: '(未記入)' }, 'EVIDENCE_MISSING'],
+      [{ evidence: '<実施結果>' }, 'EVIDENCE_MISSING'],
       [{ unverified: '' }, 'UNVERIFIED_FIELD_MISSING'],
+      [{ unverified: '---' }, 'UNVERIFIED_FIELD_MISSING'],
+      [{ unverified: '|' }, 'UNVERIFIED_FIELD_MISSING'],
+      [{ unverified: '\\|' }, 'UNVERIFIED_FIELD_MISSING'],
       [{ unverified: '例: なし' }, 'UNVERIFIED_FIELD_MISSING'],
-      [{ unverified: '観点 12 未実施' }, 'REQUIRED_ITEMS_UNVERIFIED'],
-      [{ unverified: '項目Aはなし' }, 'REQUIRED_ITEMS_UNVERIFIED'],
-      [{ unverified: 'なし（残りあり）' }, 'REQUIRED_ITEMS_UNVERIFIED'],
     ] as const) {
       expect(
         run({ pr: makeValidPr({ body: makePrBody(fieldOverrides) }) }),
@@ -2400,8 +2895,14 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       });
     }
 
-    // 許容される未検証欄パターン（大文字 NONE・観点 18 空白あり/なし）
-    for (const allowedUnverified of ['NONE', '観点 18 のみ', '観点18のみ']) {
+    for (const allowedUnverified of [
+      'NONE',
+      '観点 18 のみ',
+      '観点18のみ',
+      '観点 12 未実施',
+      '項目Aはなし',
+      'なし（残りあり）',
+    ]) {
       expect(
         run({
           pr: makeValidPr({
@@ -2454,7 +2955,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     const liveWithRollback = makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
       {
         databaseId: 260,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -2542,6 +3043,12 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       intentionalSkip: false,
     });
 
+    expect(
+      run({
+        liveState: makeLiveState(SHA_B, '2026-12-19T02:05:00.000001Z'),
+        pr: racePr,
+      }),
+    ).toMatchObject({ ok: true, reason: 'ELIGIBLE' });
     // 並行競合の境界・前提違反（1 句ずつ違反して STALE_LAST_DEPLOYED_SHA を確認）
     // 1. cfDeployedMs === decisionEstablishedMs（同時刻は不可）
     expect(
@@ -2722,7 +3229,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
         liveState: makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
           {
             databaseId: 902,
-            environment: 'production-release',
+            environment: 'sandbox-release-3207501',
             sha: SHA_B,
             payload: { schema: 'deploy-record-v2', targetSha: SHA_B },
             latestState: 'in_progress',
@@ -2836,7 +3343,10 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
           SHA_B,
           {
             kind: 'normal-pr',
-            normalPr: makeValidPr({ number: 88 }),
+            normalPr: makeValidPr({
+              number: 88,
+              body: makePrBody({ evidence: 'pnpm check 合格' }),
+            }),
             evidenceContext: validEvidence,
           },
         ],
@@ -2908,7 +3418,49 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
           prNumber: 84,
           eligible: true,
           reason: 'ELIGIBLE_DEPENDABOT_ONLY_PREFIX',
-          intentionalSkip: true,
+          intentionalSkip: false,
+        },
+      ],
+    });
+
+    // D の第一親 C が範囲から欠落した場合、稼働版 A から連続する B までしか選べない。
+    expect(
+      selectHighestEligibleCommit({
+        repoFullName: REPO,
+        commitsNewestFirst: [SHA_D, SHA_B],
+        commitMap: new Map([
+          [SHA_B, { kind: 'dependabot-pr', dependabot: makeDep() }],
+          [
+            SHA_D,
+            {
+              kind: 'dependabot-pr',
+              dependabot: makeDep({
+                prNumber: 85,
+                firstParentSha: SHA_C,
+                baseSha: SHA_C,
+                headSha: SHA_D_HEAD,
+              }),
+            },
+          ],
+        ]),
+        holdState: hold,
+        liveState: live,
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      }),
+    ).toMatchObject({
+      eligible: true,
+      targetSha: SHA_B,
+      evaluations: [
+        {
+          sha: SHA_D,
+          eligible: false,
+          reason: 'DEPENDABOT_RANGE_DISCONTINUITY',
+        },
+        {
+          sha: SHA_B,
+          eligible: true,
+          reason: 'ELIGIBLE_DEPENDABOT_ONLY_PREFIX',
         },
       ],
     });
@@ -2952,7 +3504,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
           prNumber: 83,
           eligible: true,
           reason: 'ELIGIBLE_DEPENDABOT_ONLY_PREFIX',
-          intentionalSkip: true,
+          intentionalSkip: false,
         },
       ],
     });
@@ -3089,7 +3641,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     const liveWithRollback = makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
       {
         databaseId: 270,
-        environment: 'production-release',
+        environment: 'sandbox-release-3207501',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -3144,8 +3696,6 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
               kind: 'dependabot-pr',
               dependabot: makeDep({
                 mergedAt: '2026-12-19T04:00:00Z',
-                firstParentSha: SHA_D,
-                baseSha: SHA_D,
               }),
             },
           ],
@@ -3170,8 +3720,6 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
               kind: 'dependabot-pr',
               dependabot: makeDep({
                 mergedAt: '2026-12-19T04:00:01Z',
-                firstParentSha: SHA_D,
-                baseSha: SHA_D,
               }),
             },
           ],
@@ -3188,27 +3736,40 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     });
 
     // Dependabot ポリシー・CI・第一親・ツリー整合（各句を単独違反）
-    for (const [depOverrides, expectedReason] of [
-      [{ policyEligible: false, policyReasonCode: 'MAJOR_BUMP' }, 'MAJOR_BUMP'],
+    for (const [depOverrides, expectedReason, expectedIntentionalSkip] of [
+      [
+        { policyEligible: false, policyReasonCode: 'MAJOR_BUMP' },
+        'MAJOR_BUMP',
+        true,
+      ],
       [
         { policyEligible: false, policyReasonCode: '' },
         'DEPENDABOT_POLICY_REJECTED',
+        true,
       ],
       [
-        { requiredCheckPassed: false, policyReasonCode: '' },
-        'DEPENDABOT_POLICY_REJECTED',
+        { requiredCheckPassed: false, policyReasonCode: 'NPM_ELIGIBLE' },
+        'REQUIRED_CI_CHECK_NOT_PASSED',
+        false,
       ],
       [
-        { firstParentSha: SHA_D0, policyReasonCode: '' },
-        'DEPENDABOT_POLICY_REJECTED',
+        { firstParentSha: SHA_D0, policyReasonCode: 'NPM_ELIGIBLE' },
+        'MERGE_FIRST_PARENT_MISMATCH',
+        false,
       ],
       [
-        { mergeTreeSha: 'bad', headTreeSha: 'bad', policyReasonCode: '' },
-        'DEPENDABOT_POLICY_REJECTED',
+        {
+          mergeTreeSha: 'bad',
+          headTreeSha: 'bad',
+          policyReasonCode: 'NPM_ELIGIBLE',
+        },
+        'MERGE_TREE_MISMATCH',
+        false,
       ],
       [
-        { mergeTreeSha: TREE_2, policyReasonCode: '' },
-        'DEPENDABOT_POLICY_REJECTED',
+        { mergeTreeSha: TREE_2, policyReasonCode: 'NPM_ELIGIBLE' },
+        'MERGE_TREE_MISMATCH',
+        false,
       ],
     ] as const) {
       expect(
@@ -3229,6 +3790,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
       ).toMatchObject({
         eligible: false,
         reason: expectedReason,
+        intentionalSkip: expectedIntentionalSkip,
       });
     }
   });
@@ -3739,6 +4301,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
   it('証跡コメント・Actions run の不合格やマージ後編集を拒否し、信頼済み設定・成果物拘束を検証する', () => {
     expect(
       verifyReferencedEvidence([{ kind: 'run', runId: 10, repo: REPO }], {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map(),
         runsById: new Map([
           [10, { exists: true, status: 'completed', conclusion: 'failure' }],
@@ -3750,13 +4314,13 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
 
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         assets: { directory: './dist' },
       }),
     ).toEqual({ ok: true, reason: 'OK' });
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         main: 'evil.js',
         assets: { directory: './dist' },
       }),
@@ -3788,7 +4352,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     ).toEqual({ ok: false, reason: 'ARTIFACT_SHA256_MISMATCH' });
   });
 
-  it('verifyReferencedEvidence validates comment existence, ownership, edit history, pre-merge boundaries, failure keywords, and run statuses', () => {
+  it('verifyReferencedEvidence validates comment existence, ownership, edit history, pre-merge boundaries, missing results, and run statuses', () => {
     const mergedAt = '2026-12-19T02:20:00Z';
     const mergedMs = Date.parse(mergedAt);
     const commentRef = [
@@ -3797,6 +4361,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     const runRef = [{ kind: 'run' as const, runId: 10, repo: REPO }];
 
     const validComment = {
+      issue_url: `https://api.github.com/repos/${REPO}/issues/80`,
       exists: true,
       author: 'rymetry' as string | null,
       editor: 'rymetry' as string | null,
@@ -3810,11 +4375,13 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
         },
       ],
       editsTotalCount: 1,
-      body: 'ローカルビルド・動作確認ともに合格',
+      body: proofBody('ローカルビルド・動作確認ともに合格'),
     };
 
     expect(
       verifyReferencedEvidence([], {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map(),
         runsById: new Map(),
         owners: OWNERS,
@@ -3825,9 +4392,23 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     // 正常: 編集済みオーナーコメント（マージ 1 秒前）+ 成功 run
     expect(
       verifyReferencedEvidence([...commentRef, ...runRef], {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map([[501, validComment]]),
         runsById: new Map([
-          [10, { exists: true, status: 'completed', conclusion: 'success' }],
+          [
+            10,
+            {
+              exists: true,
+              status: 'completed',
+              conclusion: 'success',
+              head_sha: SHA_B_HEAD,
+              path: '.github/workflows/ci.yml',
+              event: 'pull_request',
+              repository: { full_name: REPO },
+              pull_requests: [],
+            },
+          ],
         ]),
         owners: OWNERS,
         mergedMs,
@@ -3837,6 +4418,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     // 正常: 未編集オーナーコメント（editor: null, edits: []）
     expect(
       verifyReferencedEvidence(commentRef, {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map([
           [
             501,
@@ -3858,6 +4441,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     // コメント欠損・削除済み・body null
     expect(
       verifyReferencedEvidence(commentRef, {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map(),
         runsById: new Map(),
         owners: OWNERS,
@@ -3874,6 +4459,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     ]) {
       expect(
         verifyReferencedEvidence(commentRef, {
+          prNumber: 80,
+          headSha: SHA_B_HEAD,
           commentsById: new Map([
             [501, { ...validComment, ...missingVariant }],
           ]),
@@ -3906,6 +4493,31 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
         { editor: 'outsider' },
         'EVIDENCE_COMMENT_EDITED_UNTRUSTED',
         '参照証跡コメント #issuecomment-501 の編集者が許可オーナー外です',
+      ],
+      [
+        {
+          lastEditedAt: mergedAt,
+          editsTotalCount: 1,
+          edits: [
+            {
+              editor: 'rymetry',
+              deletedAt: null,
+              createdAt: '2026-12-19T02:19:59Z',
+            },
+          ],
+        },
+        'EVIDENCE_COMMENT_POST_MERGE_EDIT',
+        '参照証跡コメント #issuecomment-501 がマージ後に編集されています',
+      ],
+      [
+        { editsTotalCount: 0 },
+        'EVIDENCE_COMMENT_HISTORY_INCOMPLETE',
+        '参照証跡コメント #issuecomment-501 の編集履歴が完全取得できません',
+      ],
+      [
+        { lastEditedAt: '2026-12-19T02:19:58Z' },
+        'EVIDENCE_COMMENT_HISTORY_INCOMPLETE',
+        '参照証跡コメント #issuecomment-501 の編集履歴が完全取得できません',
       ],
       [
         { editsTotalCount: 2 },
@@ -3990,12 +4602,12 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
       [
         { body: '確認結果: 不合格' },
         'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-        '参照証跡コメント #issuecomment-501 に不合格・失効または公開前必須の未検証が含まれます',
+        '参照証跡コメント #issuecomment-501 の PR・head SHA・公開前必須結果・公開前判定を確認してください',
       ],
       [
-        { body: 'wip のため後で再確認' },
+        { body: 'WIP のため後で再確認' },
         'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
-        '参照証跡コメント #issuecomment-501 に不合格・失効または公開前必須の未検証が含まれます',
+        '参照証跡コメント #issuecomment-501 の PR・head SHA・公開前必須結果・公開前判定を確認してください',
       ],
     ];
     for (const [
@@ -4005,6 +4617,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     ] of commentFailureCases) {
       expect(
         verifyReferencedEvidence(commentRef, {
+          prNumber: 80,
+          headSha: SHA_B_HEAD,
           commentsById: new Map([[501, { ...validComment, ...override }]]),
           runsById: new Map(),
           owners: OWNERS,
@@ -4020,6 +4634,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     // Actions run の欠損・未完了・失敗
     expect(
       verifyReferencedEvidence(runRef, {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map(),
         runsById: new Map(),
         owners: OWNERS,
@@ -4032,6 +4648,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     });
     expect(
       verifyReferencedEvidence(runRef, {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map(),
         runsById: new Map([
           [10, { exists: false, status: 'completed', conclusion: 'success' }],
@@ -4046,6 +4664,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     });
     expect(
       verifyReferencedEvidence(runRef, {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map(),
         runsById: new Map([
           [10, { exists: true, status: 'in_progress', conclusion: 'success' }],
@@ -4060,6 +4680,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     });
     expect(
       verifyReferencedEvidence(runRef, {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map(),
         runsById: new Map([
           [10, { exists: true, status: 'completed', conclusion: 'failure' }],
@@ -4101,17 +4723,17 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     ).toEqual({ ok: true, reason: 'OK' });
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         main: '',
         assets: { directory: './dist' },
       }),
     ).toEqual({ ok: false, reason: 'UNEXPECTED_WORKER_SCRIPT' });
     expect(
-      validateStaticAssetsWranglerConfig({ name: 'e2e-zero-to-hero' }),
+      validateStaticAssetsWranglerConfig({ name: EXPECTED_WORKER_NAME }),
     ).toEqual({ ok: false, reason: 'ASSETS_DIRECTORY_MISMATCH' });
     expect(
       validateStaticAssetsWranglerConfig({
-        name: 'e2e-zero-to-hero',
+        name: EXPECTED_WORKER_NAME,
         assets: { directory: './public' },
       }),
     ).toEqual({ ok: false, reason: 'ASSETS_DIRECTORY_MISMATCH' });
@@ -4198,65 +4820,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     });
   });
 
-  it('review regression: rejects mixed Viewpoint 18 and pre-release unverified item (Finding 2a)', () => {
-    const body = makePrBody({
-      unverified: '観点 18 は配信後、X-04 変異テスト未検証',
-    });
-    const res = evaluateNormalPrRelease({
-      repoFullName: REPO,
-      pr: {
-        number: 78,
-        mergedAt: '2026-12-19T02:20:00Z',
-        mergedBy: 'rymetry',
-        author: 'rymetry',
-        editor: 'rymetry',
-        createdAt: '2026-12-19T02:05:00Z',
-        lastEditedAt: null,
-        body,
-        edits: [],
-        editsTotalCount: 0,
-        baseSha: SHA_A,
-        headSha: SHA_B_HEAD,
-        mergeCommitSha: SHA_B,
-        firstParentSha: SHA_A,
-        mergeTreeSha: TREE_1,
-        headTreeSha: TREE_1,
-        requiredCheckPassed: true,
-      },
-      evidenceContext: {
-        commentsById: new Map(),
-        runsById: new Map([
-          [9001, { exists: true, status: 'completed', conclusion: 'success' }],
-        ]),
-      },
-      holdState: makeReleasedHold('CE_RELEASE_2', '2026-12-19T02:00:00Z'),
-      expectedHoldEventId: 'CE_RELEASE_2',
-      liveState: deriveLiveDeploymentState([
-        {
-          databaseId: 1,
-          environment: DEPLOY_RECORD_ENVIRONMENT,
-          sha: SHA_A,
-          payload: {
-            schema: DEPLOY_RECORD_SCHEMA,
-            deployMode: 'forward',
-            deployRequestId: 'req-a',
-            targetSha: SHA_A,
-          },
-          latestState: 'success',
-          latestDescription: 'v1 at=2026-12-19T01:00:00Z ver=ver-a dep=dep-a',
-        },
-      ]),
-      isAncestorFn: (a, b) => a === SHA_A && b === SHA_B,
-      owners: OWNERS,
-    });
-    expect(res).toEqual({
-      ok: false,
-      reason: 'REQUIRED_ITEMS_UNVERIFIED',
-      intentionalSkip: false,
-    });
-  });
-
-  it('review regression: allows valid structured evidence comment with standard unverified heading or X-14 only (Finding 2b)', () => {
+  it('allows valid structured evidence comment with standard unverified heading or X-14 only', () => {
     const mergedMs = Date.parse('2026-12-19T02:20:00Z');
     const validCommentBody = [
       '### 検証結果',
@@ -4272,6 +4836,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     const okRes = verifyReferencedEvidence(
       [{ kind: 'comment', commentId: 777, repo: REPO }],
       {
+        prNumber: 80,
+        headSha: SHA_B_HEAD,
         commentsById: new Map([
           [
             777,
@@ -4283,7 +4849,8 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
               lastEditedAt: null,
               edits: [],
               editsTotalCount: 0,
-              body: validCommentBody,
+              issue_url: `https://api.github.com/repos/${REPO}/issues/80`,
+              body: proofBody(validCommentBody),
             },
           ],
         ]),
@@ -4295,7 +4862,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     expect(okRes).toEqual({ ok: true, reason: 'OK', detail: '' });
   });
 
-  it('review regression: distinguishes CONFLICT_MULTIPLE_MATCHES and verified-empty pre-dispatch crash (Finding 4a)', () => {
+  it('distinguishes CONFLICT_MULTIPLE_MATCHES and verified-empty pre-dispatch crash', () => {
     const dep = {
       databaseId: 902,
       deployMode: 'forward' as const,
@@ -4356,7 +4923,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     });
   });
 
-  it('review regression: ignores memos inside HTML comments or fenced code blocks, rejects external repo URLs, and rejects lastEditedAt with empty edits (Finding 8)', () => {
+  it('ignores memos inside HTML comments or fenced code blocks, rejects external repo URLs, and rejects lastEditedAt with empty edits', () => {
     const validMemo = makePrBody();
     expect(parseCanonicalPrMemo(`<!--\n${validMemo}\n-->`, REPO)).toEqual({
       ok: false,
@@ -4407,7 +4974,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     });
   });
 
-  it('review regression: stop confirmation ignores verify-and-build and notify-post-deploy while blocking on active deploy jobs (Finding 9)', () => {
+  it('stop confirmation ignores verify-and-build and notify-post-deploy while blocking on active deploy jobs', () => {
     expect(DEPLOY_MUTATING_JOB_NAMES).toEqual(['deploy', 'rollback']);
     const openHold = evaluateHoldIssue(
       {
@@ -4445,7 +5012,7 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
     expect(res.status).toBe('STOP_CONFIRMED');
   });
 
-  it('review regression: parseCloudflareApiList, evaluateManualDeployHoldGate, validateRollbackTarget, and evaluateManualReconcileOverride enforce fail-closed boundaries (Findings 4, 5, 6)', () => {
+  it('parseCloudflareApiList, evaluateDeployHoldGate, validateRollbackTarget, and evaluateManualReconcileOverride enforce fail-closed boundaries', () => {
     expect(() =>
       parseCloudflareApiList(
         { success: true, result: { weird: 1 } },
@@ -4531,27 +5098,42 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
       { expectedRepo: REPO, expectedIssueNumber: 99, owners: OWNERS },
     );
     const releasedHold = makeReleasedHold();
+    expect(
+      evaluateDeployHoldGate({ mode: 'rollback', holdState: releasedHold }),
+    ).toEqual({ ok: false, reason: 'HOLD_RELEASED' });
+    expect(
+      evaluateDeployHoldGate({ mode: 'unknown', holdState: releasedHold }),
+    ).toEqual({ ok: false, reason: 'INVALID_DEPLOY_MODE' });
+    expect(
+      evaluateDeployHoldGate({ mode: 'catch-up', holdState: openHold }),
+    ).toEqual({ ok: false, reason: 'HOLD_OPEN' });
+    expect(
+      evaluateDeployHoldGate({
+        mode: 'catch-up',
+        holdState: releasedHold,
+      }),
+    ).toEqual({ ok: true, reason: 'OK' });
 
     expect(
-      evaluateManualDeployHoldGate({
+      evaluateDeployHoldGate({
         mode: 'early-deploy',
         holdState: openHold,
       }),
     ).toEqual({ ok: true, reason: 'OK' });
     expect(
-      evaluateManualDeployHoldGate({
+      evaluateDeployHoldGate({
         mode: 'early-deploy',
         holdState: unavailableHold,
       }),
     ).toEqual({ ok: false, reason: 'HOLD_ISSUE_UNAVAILABLE' });
     expect(
-      evaluateManualDeployHoldGate({
+      evaluateDeployHoldGate({
         mode: 'early-deploy',
         holdState: untrustedClose,
       }),
     ).toEqual({ ok: false, reason: 'HOLD_CLOSED_UNTRUSTED' });
     expect(
-      evaluateManualDeployHoldGate({
+      evaluateDeployHoldGate({
         mode: 'early-deploy',
         holdState: releasedHold,
       }),
@@ -4599,5 +5181,3436 @@ describe('verifyReferencedEvidence & config/artifact guards', () => {
         cfVersions: [{ id: 'ver-a', tag: 'req-a' }],
       }),
     ).toMatchObject({ ok: true, reason: 'OK' });
+  });
+});
+
+describe('Markdown evidence and deployment records', () => {
+  it('single-pass Markdown scanner gives HTML comments precedence over fences, enforces CommonMark backtick info-string rule, and preserves inline code spans', () => {
+    // 1a. HTML comment wrapping ``` must NOT swallow visible failure text after -->
+    const commentWithFence = '<!--\n```\n-->\n不合格: X-01 が失敗';
+    expect(stripVisibleMarkdownIgnoredRegions(commentWithFence)).toBe(
+      '\n\n\n不合格: X-01 が失敗',
+    );
+
+    // 1b. Backtick fence info string cannot contain backticks (CommonMark)
+    const inlineTripleTicks = '```pnpm test``` で不合格になった\nX-01 未検証';
+    expect(stripVisibleMarkdownIgnoredRegions(inlineTripleTicks)).toBe(
+      inlineTripleTicks,
+    );
+
+    for (const fenced of [
+      '```ts\n不合格: 例示\n```',
+      '````markdown\n```\n不合格: 例示\n```\n````',
+      '~~~`info`~~~\n不合格: 例示\n~~~',
+      '   ```sh\n不合格: 例示\n   ```',
+    ]) {
+      expect(
+        stripVisibleMarkdownIgnoredRegions(`${fenced}\n確認完了`).trim(),
+      ).toBe('確認完了');
+      expect(stripVisibleMarkdownIgnoredRegions(fenced).trim()).toBe('');
+      const memoWithFencedExample = makePrBody({
+        desc: fenced.replace(
+          '不合格: 例示',
+          '### 差分検証メモ\n| 項目 | 値 |\n| --- | --- |\n| 公開前判定 | 公開保留 |',
+        ),
+      });
+      const parsedMemo = parseCanonicalPrMemo(memoWithFencedExample, REPO);
+      expect(parsedMemo.ok, fenced).toBe(true);
+      expect(verifyEvidenceCommentBody(proofBody(fenced))).toEqual({
+        ok: true,
+        reason: 'OK',
+      });
+      expect(verifyEvidenceCommentBody(fenced)).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_EMPTY',
+      });
+    }
+
+    const indented = '    ```\n不合格: X-01 が失敗';
+    expect(stripVisibleMarkdownIgnoredRegions(indented)).toBe(indented);
+
+    // 1c. Inline code spans containing <!-- must NOT truncate the line
+    const inlineCommentToken = 'HTML コメント `<!--` の扱い確認で不合格';
+    expect(stripVisibleMarkdownIgnoredRegions(inlineCommentToken)).toBe(
+      inlineCommentToken,
+    );
+
+    const doubleTickCommentToken = '記法 `` `<!--` `` の扱い確認で不合格';
+    expect(stripVisibleMarkdownIgnoredRegions(doubleTickCommentToken)).toBe(
+      doubleTickCommentToken,
+    );
+
+    // 1d. Stray unclosed backtick must NEVER disable subsequent <!-- ... --> stripping
+    const strayTickBeforeComment = 'メモ ` 未閉鎖 <!--\n不合格\n--> 確認完了';
+    expect(stripVisibleMarkdownIgnoredRegions(strayTickBeforeComment)).toBe(
+      'メモ ` 未閉鎖 \n\n 確認完了',
+    );
+
+    // Stray backtick in an earlier paragraph or before a line-start HTML comment block must NOT swallow <!-- ... -->
+    const strayTickAcrossParagraphs =
+      '段落1 ` 未閉鎖\n\n<!--\n不合格\n-->\n\n`ok`';
+    expect(stripVisibleMarkdownIgnoredRegions(strayTickAcrossParagraphs)).toBe(
+      '段落1 ` 未閉鎖\n\n\n\n\n\n`ok`',
+    );
+
+    const strayTickBeforeHtmlBlock = '行1 ` 未閉鎖\n<!--\n不合格\n-->\n`ok`';
+    expect(stripVisibleMarkdownIgnoredRegions(strayTickBeforeHtmlBlock)).toBe(
+      '行1 ` 未閉鎖\n\n\n\n`ok`',
+    );
+
+    // 1e. Unclosed HTML comment strips to EOF, while <!-- inside a fence does NOT bleed outside
+    expect(
+      stripVisibleMarkdownIgnoredRegions('確認完了 <!-- 未閉鎖\n不合格'),
+    ).toBe('確認完了 ');
+    expect(
+      stripVisibleMarkdownIgnoredRegions(
+        '```html\n<!-- unclosed inside fence\n```\n不合格: X-01',
+      ).trim(),
+    ).toBe('不合格: X-01');
+  });
+
+  it('detects http/www/query/uppercase external URLs, masks all URLs before short comment refs, and handles GFM escaped pipes and >2 table cells', () => {
+    // 2a. External URLs with http://, www., query params, trailing slash, uppercase, plus non-GitHub URL with #issuecomment-
+    const externalBody = makePrBody({
+      evidence: [
+        'http://github.com/other/repo/issues/1#issuecomment-111',
+        'https://www.github.com/Other/Repo/pull/2/?foo=bar#issuecomment-222',
+        'https://github.com/other/repo/issues/1?x=#issuecomment-333',
+        'http://www.github.com/Other/Repo/actions/runs/444',
+        'https://example.com/report#issuecomment-555',
+      ].join(' '),
+    });
+    const parsedExternal = parseCanonicalPrMemo(externalBody, REPO);
+    expect(parsedExternal.ok).toBe(true);
+    if (parsedExternal.ok && parsedExternal.memo) {
+      expect(parsedExternal.memo.evidenceRefs).toEqual([]);
+      expect(parsedExternal.memo.externalEvidenceUrls).toEqual([
+        'http://github.com/other/repo/issues/1#issuecomment-111',
+        'https://www.github.com/Other/Repo/pull/2/?foo=bar#issuecomment-222',
+        'https://github.com/other/repo/issues/1?x=#issuecomment-333',
+        'http://www.github.com/Other/Repo/actions/runs/444',
+        'https://example.com/report#issuecomment-555',
+      ]);
+      expect(validateCanonicalMemoContent(parsedExternal)).toEqual({
+        ok: false,
+        reason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+      });
+    }
+
+    // 2b. Same-repo case-insensitive URLs with http/www/trailing slash/query are accepted as same-repo evidenceRefs
+    const sameRepoMixed = makePrBody({
+      evidence: [
+        'http://www.github.com/RYMETRY/E2E-ZERO-TO-HERO/pull/77/?tab=1#issuecomment-601',
+        'HTTPS://WWW.GITHUB.COM/RYMETRY/E2E-ZERO-TO-HERO/actions/runs/602',
+        'https://example.com/notes#issuecomment-999',
+      ].join(' '),
+    });
+    const parsedSameRepo = parseCanonicalPrMemo(sameRepoMixed, REPO);
+    expect(parsedSameRepo.ok).toBe(true);
+    if (parsedSameRepo.ok && parsedSameRepo.memo) {
+      expect(parsedSameRepo.memo.externalEvidenceUrls).toEqual([
+        'https://example.com/notes#issuecomment-999',
+      ]);
+      expect(parsedSameRepo.memo.evidenceRefs).toEqual([
+        { kind: 'comment', commentId: 601, repo: REPO },
+        { kind: 'run', runId: 602, repo: REPO },
+      ]);
+    }
+
+    // 2c. GFM escaped pipe (\|, \\\|), unescaped even backslashes (\\|), alignment separator (:---), and >2 cell preservation
+    const escapedPipeBody = [
+      '### 差分検証メモ',
+      '',
+      '| 項目 | 内容 |',
+      '| :--- | ---: |',
+      `| 前回配信 SHA | \`${SHA_A}\` |`,
+      `| base SHA | \`${SHA_A}\` |`,
+      `| head SHA | \`${SHA_B_HEAD}\` |`,
+      '| 保留解除基準 | `CE_RELEASE_2` |',
+      '| 影響範囲と選定理由 | `a \\| b` と `c \\\\\\| d` の確認 |',
+      '| 公開前必須結果 | 合格 |',
+      '| 確認結果・証跡リンク | CI pass `pnpm test \\| grep ok` #issuecomment-701 |',
+      '| 未検証の必須項目と理由 | なし |',
+      '| 公開前判定 | 公開可能 |',
+    ].join('\n');
+    const parsedEscaped = parseCanonicalPrMemo(escapedPipeBody, REPO);
+    expect(parsedEscaped.ok).toBe(true);
+    if (parsedEscaped.ok && parsedEscaped.memo) {
+      expect(parsedEscaped.memo.impactSummary).toBe(
+        '`a | b` と `c \\\\| d` の確認',
+      );
+      expect(parsedEscaped.memo.evidenceCell).toBe(
+        'CI pass `pnpm test | grep ok` #issuecomment-701',
+      );
+      expect(parsedEscaped.memo.evidenceRefs).toEqual([
+        { kind: 'comment', commentId: 701, repo: REPO },
+      ]);
+      expect(validateCanonicalMemoContent(parsedEscaped)).toEqual({
+        ok: true,
+        reason: 'OK',
+      });
+    }
+
+    // Extra unescaped pipe (>2 cells) must NOT silently drop cells[2..] (including failure marker or external URL)
+    const extraCellFailure = makePrBody({
+      evidence: 'CI pass | 不合格',
+    });
+    const parsedExtraFailure = parseCanonicalPrMemo(extraCellFailure, REPO);
+    expect(parsedExtraFailure.ok).toBe(true);
+    if (parsedExtraFailure.ok && parsedExtraFailure.memo) {
+      expect(parsedExtraFailure.memo.evidenceCell).toBe('CI pass | 不合格');
+      expect(validateCanonicalMemoContent(parsedExtraFailure)).toEqual({
+        ok: true,
+        reason: 'OK',
+      });
+    }
+
+    // Even number of preceding backslashes (\\|) splits the cell while preserving both parts
+    const evenBackslashBody = makePrBody({
+      evidence: 'path\\\\| https://github.com/other/repo/actions/runs/909',
+    });
+    const parsedEvenBackslash = parseCanonicalPrMemo(evenBackslashBody, REPO);
+    expect(parsedEvenBackslash.ok).toBe(true);
+    if (parsedEvenBackslash.ok && parsedEvenBackslash.memo) {
+      expect(parsedEvenBackslash.memo.evidenceCell).toBe(
+        'path\\\\ | https://github.com/other/repo/actions/runs/909',
+      );
+      expect(parsedEvenBackslash.memo.externalEvidenceUrls).toEqual([
+        'https://github.com/other/repo/actions/runs/909',
+      ]);
+      expect(validateCanonicalMemoContent(parsedEvenBackslash)).toEqual({
+        ok: false,
+        reason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+      });
+    }
+  });
+
+  it('rejects malformed or non-empty latestDescription for baseline instead of falling back to payload.cfDeployedAt', () => {
+    const baselinePayload = {
+      schema: DEPLOY_RECORD_SCHEMA,
+      deployMode: 'baseline',
+      deployRequestId: 'base-500',
+      targetSha: SHA_A,
+      cfDeployedAt: '2026-12-19T00:30:00Z',
+      cfVersionId: 'ver-base',
+      cfDeploymentId: 'dep-base',
+    };
+
+    for (const badDesc of [
+      'corrupted non-kv description',
+      'v1 at=2026-12-19T01:00:00Z at=2026-12-19T02:00:00Z',
+      'v1 bad$key=1',
+    ]) {
+      expect(
+        extractRealCfDeploymentMeta({
+          deployMode: 'baseline',
+          latestDescription: badDesc,
+          payload: baselinePayload,
+        }),
+      ).toEqual({
+        cfDeployedAt: null,
+        cfDeployedMs: null,
+        cfVersionId: null,
+        cfDeploymentId: null,
+        liveProbeStatus: null,
+      });
+
+      expect(
+        deriveLiveDeploymentState([
+          {
+            databaseId: 500,
+            environment: DEPLOY_RECORD_ENVIRONMENT,
+            sha: SHA_A,
+            payload: baselinePayload,
+            latestState: 'SUCCESS',
+            latestDescription: badDesc,
+          },
+        ]),
+      ).toEqual({
+        ok: false,
+        reason: 'MISSING_OR_INVALID_CF_DEPLOYED_AT',
+        lastDeployed: null,
+        lastRollback: null,
+        unresolved: [],
+      });
+    }
+
+    // Non-empty valid description missing `at=` must also NOT fall back to payload.cfDeployedAt
+    expect(
+      extractRealCfDeploymentMeta({
+        deployMode: 'baseline',
+        latestDescription: 'v1 ver=ver-desc dep=dep-desc',
+        payload: baselinePayload,
+      }),
+    ).toEqual({
+      cfDeployedAt: null,
+      cfDeployedMs: null,
+      cfVersionId: 'ver-desc',
+      cfDeploymentId: 'dep-desc',
+      liveProbeStatus: null,
+    });
+
+    // Contrast: empty or absent latestDescription for baseline STILL falls back to payload.cfDeployedAt
+    for (const emptyDesc of [null, undefined, '', '   ']) {
+      expect(
+        extractRealCfDeploymentMeta({
+          deployMode: 'baseline',
+          latestDescription: emptyDesc,
+          payload: baselinePayload,
+        }),
+      ).toEqual({
+        cfDeployedAt: '2026-12-19T00:30:00Z',
+        cfDeployedMs: Date.parse('2026-12-19T00:30:00Z'),
+        cfVersionId: 'ver-base',
+        cfDeploymentId: 'dep-base',
+        liveProbeStatus: null,
+      });
+    }
+  });
+
+  it('unifies evaluateHoldIssue and parseStrictIsoMs in release-shared.mjs with case-insensitive trimmed matching and fail-closed empty owners', () => {
+    expect(evaluateHoldIssue).toBe(evaluateHoldIssueFromShared);
+    expect(parseStrictIsoMs).toBe(parseStrictIsoMsFromShared);
+
+    // Case-insensitive and whitespace-trimmed repo, owners, author, and actor
+    const released = evaluateHoldIssueFromShared(
+      {
+        repo: '  RYMETRY/E2E-ZERO-TO-HERO  ',
+        number: 99,
+        isPullRequest: false,
+        author: '  Rymetry ',
+        state: ' closed ',
+        stateReason: ' completed ',
+        latestClosedEvent: {
+          id: '  CE_SHARED_1  ',
+          createdAt: '  2026-12-19T02:00:00Z  ',
+          actor: ' rYmEtRy ',
+          closer: null,
+        },
+      },
+      {
+        expectedRepo: 'rymetry/e2e-zero-to-hero',
+        expectedIssueNumber: 99,
+        owners: ['  RYMETRY  '],
+      },
+    );
+    expect(released).toEqual({
+      kind: 'RELEASED',
+      blocksDeploy: false,
+      reason: 'HOLD_RELEASED',
+      holdEventId: 'CE_SHARED_1',
+      holdReleasedAt: '2026-12-19T02:00:00Z',
+      holdReleasedMs: Date.parse('2026-12-19T02:00:00Z'),
+    });
+
+    // Empty or whitespace-only owners MUST fail closed
+    for (const emptyOwners of [[], ['', '   ']]) {
+      expect(
+        evaluateHoldIssueFromShared(
+          {
+            repo: REPO,
+            number: 99,
+            isPullRequest: false,
+            author: 'rymetry',
+            state: 'CLOSED',
+            stateReason: 'COMPLETED',
+            latestClosedEvent: {
+              id: 'CE_SHARED_1',
+              createdAt: '2026-12-19T02:00:00Z',
+              actor: 'rymetry',
+              closer: null,
+            },
+          },
+          {
+            expectedRepo: REPO,
+            expectedIssueNumber: 99,
+            owners: emptyOwners,
+          },
+        ),
+      ).toEqual({
+        kind: 'INVALID_OR_UNAVAILABLE',
+        blocksDeploy: true,
+        reason: 'HOLD_ISSUE_INVALID',
+        holdEventId: null,
+        holdReleasedAt: null,
+        holdReleasedMs: null,
+      });
+    }
+
+    // Missing closer (undefined instead of null) fails closed as CLOSED_UNTRUSTED
+    expect(
+      evaluateHoldIssueFromShared(
+        {
+          repo: REPO,
+          number: 99,
+          isPullRequest: false,
+          author: 'rymetry',
+          state: 'CLOSED',
+          stateReason: 'COMPLETED',
+          latestClosedEvent: {
+            id: 'CE_SHARED_1',
+            createdAt: '2026-12-19T02:00:00Z',
+            actor: 'rymetry',
+          },
+        },
+        { expectedRepo: REPO, expectedIssueNumber: 99, owners: OWNERS },
+      ),
+    ).toEqual({
+      kind: 'CLOSED_UNTRUSTED',
+      blocksDeploy: true,
+      reason: 'HOLD_CLOSED_UNTRUSTED',
+      holdEventId: null,
+      holdReleasedAt: null,
+      holdReleasedMs: null,
+    });
+  });
+
+  it('evaluateCloudflareRecovery prioritizes live Cloudflare match / multi-match conflict over transient statusHistoryFetchError', () => {
+    const dep = {
+      databaseId: 910,
+      deployMode: 'forward' as const,
+      deployRequestId: 'req-status-err',
+      targetSha: SHA_B,
+      claimedAt: '2026-12-19T02:25:00Z',
+    };
+
+    // 1 unique CF match + statusHistoryFetchError: true -> BACKFILL_SUCCESS (NOT INDETERMINATE)
+    expect(
+      evaluateCloudflareRecovery({
+        deployment: dep,
+        statusHistory: [],
+        statusHistoryFetchError: true,
+        sourceRunStatus: 'completed',
+        cfDeployments: [
+          {
+            id: 'cf-live-1',
+            createdOn: '2026-12-19T02:26:00Z',
+            message: `deployRequestId=req-status-err mode=forward targetSha=${SHA_B}`,
+            versions: [{ versionId: 'ver-live-1', percentage: 100 }],
+          },
+        ],
+        cfVersions: [{ id: 'ver-live-1', tag: 'req-status-err' }],
+      }),
+    ).toEqual({
+      action: 'BACKFILL_SUCCESS',
+      shouldReDeploy: false,
+      reason: 'UNIQUE_CF_MATCH',
+      manualVerificationRequired: false,
+      cfDeploymentId: 'cf-live-1',
+      cfVersionId: 'ver-live-1',
+      cfDeployedAt: '2026-12-19T02:26:00Z',
+    });
+
+    // 2 CF matches + statusHistoryFetchError: true -> CONFLICT_MULTIPLE_MATCHES (blocks manual failure override)
+    const conflictRes = evaluateCloudflareRecovery({
+      deployment: dep,
+      statusHistory: [],
+      statusHistoryFetchError: true,
+      sourceRunStatus: 'completed',
+      cfDeployments: [
+        {
+          id: 'cf-live-1',
+          createdOn: '2026-12-19T02:26:00Z',
+          message: `deployRequestId=req-status-err mode=forward targetSha=${SHA_B}`,
+          versions: [{ versionId: 'ver-live-1', percentage: 100 }],
+        },
+        {
+          id: 'cf-live-2',
+          createdOn: '2026-12-19T02:26:05Z',
+          message: `deployRequestId=req-status-err mode=forward targetSha=${SHA_B}`,
+          versions: [{ versionId: 'ver-live-2', percentage: 100 }],
+        },
+      ],
+      cfVersions: [
+        { id: 'ver-live-1', tag: 'req-status-err' },
+        { id: 'ver-live-2', tag: 'req-status-err' },
+      ],
+    });
+    expect(conflictRes).toEqual({
+      action: 'CONFLICT_MULTIPLE_MATCHES',
+      shouldReDeploy: false,
+      reason: 'MULTIPLE_CF_MATCHES',
+      manualVerificationRequired: true,
+    });
+    expect(
+      evaluateManualReconcileOverride({
+        deploymentId: 910,
+        recoveryAction: conflictRes.action,
+        confirmNotDeployed: true,
+        targetDeploymentId: 910,
+        reason: 'operator checked',
+        cfApiError: false,
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: 'CANNOT_OVERRIDE_MULTIPLE_CF_MATCHES',
+    });
+
+    // 0 CF matches + statusHistoryFetchError: true -> INDETERMINATE (STATUS_HISTORY_FETCH_ERROR)
+    expect(
+      evaluateCloudflareRecovery({
+        deployment: dep,
+        statusHistory: [],
+        statusHistoryFetchError: true,
+        sourceRunStatus: 'completed',
+        cfDeployments: [],
+        cfVersions: [],
+      }),
+    ).toEqual({
+      action: 'INDETERMINATE',
+      shouldReDeploy: false,
+      reason: 'STATUS_HISTORY_FETCH_ERROR',
+      manualVerificationRequired: true,
+    });
+  });
+});
+
+describe('Evidence boundaries, ownership and rollback ancestry', () => {
+  it('handles protocol-relative URLs, balanced query parens, numeric ID word boundaries, and terminator-aware URL masking', () => {
+    // 1a. Markdown link followed by Japanese or ASCII punctuation + #issuecomment-777 extracts both refs
+    const linkFollowedByShortRefCases: Array<{
+      evidence: string;
+      expectedRefs: Array<
+        | { kind: 'comment'; commentId: number; repo: string }
+        | { kind: 'run'; runId: number; repo: string }
+      >;
+    }> = [
+      {
+        evidence: `[CI](https://github.com/${REPO}/actions/runs/100)、#issuecomment-777`,
+        expectedRefs: [
+          { kind: 'comment', commentId: 777, repo: REPO },
+          { kind: 'run', runId: 100, repo: REPO },
+        ],
+      },
+      {
+        evidence: `[CI](https://github.com/${REPO}/actions/runs/100)（#issuecomment-777）`,
+        expectedRefs: [
+          { kind: 'comment', commentId: 777, repo: REPO },
+          { kind: 'run', runId: 100, repo: REPO },
+        ],
+      },
+      {
+        evidence: `[CI](https://github.com/${REPO}/actions/runs/100),#issuecomment-777`,
+        expectedRefs: [
+          { kind: 'comment', commentId: 777, repo: REPO },
+          { kind: 'run', runId: 100, repo: REPO },
+        ],
+      },
+      {
+        evidence: '[CI](https://example.com/report)、#issuecomment-777',
+        expectedRefs: [{ kind: 'comment', commentId: 777, repo: REPO }],
+      },
+      {
+        evidence: 'https://example.com/report、#issuecomment-778',
+        expectedRefs: [{ kind: 'comment', commentId: 778, repo: REPO }],
+      },
+      {
+        evidence: `https://github.com/${REPO}/issues/1?a=(1)#issuecomment-777`,
+        expectedRefs: [{ kind: 'comment', commentId: 777, repo: REPO }],
+      },
+      {
+        evidence: `[ev](//github.com/${REPO}/issues/1#issuecomment-801) [ci](//github.com/${REPO}/actions/runs/802)`,
+        expectedRefs: [
+          { kind: 'comment', commentId: 801, repo: REPO },
+          { kind: 'run', runId: 802, repo: REPO },
+        ],
+      },
+    ];
+    expect(linkFollowedByShortRefCases.length).toBeGreaterThan(0);
+    for (const tc of linkFollowedByShortRefCases) {
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({ evidence: tc.evidence }),
+        REPO,
+      );
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.memo.externalEvidenceUrls).toEqual(
+          tc.evidence.includes('example.com')
+            ? ['https://example.com/report']
+            : [],
+        );
+        expect(parsed.memo.evidenceRefs).toEqual(tc.expectedRefs);
+      }
+    }
+
+    // 1b. Protocol-relative external URLs & query strings with balanced parens are caught as externalEvidenceUrls without leaking comment IDs
+    const externalUrlCases: Array<{
+      evidence: string;
+      expectedExternal: string[];
+    }> = [
+      {
+        evidence: '[ev](//github.com/other/repo/issues/1#issuecomment-123)',
+        expectedExternal: ['//github.com/other/repo/issues/1#issuecomment-123'],
+      },
+      {
+        evidence: '[ev](//github.com/other/repo/actions/runs/456)',
+        expectedExternal: ['//github.com/other/repo/actions/runs/456'],
+      },
+      {
+        evidence: '[ev](//github.com/other/repo/issues/1?x=#issuecomment-123)',
+        expectedExternal: [
+          '//github.com/other/repo/issues/1?x=#issuecomment-123',
+        ],
+      },
+      {
+        evidence:
+          'https://github.com/other/repo/issues/1?a=(1)#issuecomment-123',
+        expectedExternal: [
+          'https://github.com/other/repo/issues/1?a=(1)#issuecomment-123',
+        ],
+      },
+    ];
+    expect(externalUrlCases.length).toBeGreaterThan(0);
+    for (const tc of externalUrlCases) {
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({ evidence: tc.evidence }),
+        REPO,
+      );
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.memo.evidenceRefs).toEqual([]);
+        expect(parsed.memo.externalEvidenceUrls).toEqual(tc.expectedExternal);
+        expect(validateCanonicalMemoContent(parsed)).toEqual({
+          ok: false,
+          reason: 'EXTERNAL_EVIDENCE_URL_NOT_VERIFIABLE',
+        });
+      }
+    }
+
+    // 1c. Non-GitHub protocol-relative & balanced-paren URLs stay masked; trailing alphanumerics after numeric IDs are not extracted; non-URL // is not matched
+    const boundaryParsed = parseCanonicalPrMemo(
+      makePrBody({
+        evidence: [
+          '[ev](//example.com/report?x=#issuecomment-803)',
+          'https://example.com/a(1)b#issuecomment-804',
+          `https://github.com/${REPO}/actions/runs/100abc`,
+          `https://github.com/${REPO}/issues/1#issuecomment-777abc`,
+          `https://github.com/${REPO}/actions/runs/100/jobs/200`,
+          'ftp://github.com/other/repo/actions/runs/999',
+          'foo//github.com/other/repo/actions/runs/998',
+        ].join(' '),
+      }),
+      REPO,
+    );
+    expect(boundaryParsed.ok).toBe(true);
+    if (boundaryParsed.ok) {
+      expect(boundaryParsed.memo.externalEvidenceUrls).toEqual([
+        '//example.com/report?x=#issuecomment-803',
+        'https://example.com/a(1)b#issuecomment-804',
+      ]);
+      expect(boundaryParsed.memo.invalidEvidenceReference).toBe(true);
+      expect(boundaryParsed.memo.evidenceRefs).toEqual([
+        { kind: 'run', runId: 100, repo: REPO },
+      ]);
+    }
+  });
+
+  it('handles HTML5 empty comments, non-space fence indents, backslash escapes, and block boundaries for unclosed backticks', () => {
+    const markdownSamples = [
+      '<!-->\n不合格: X-01 が失敗',
+      '<!--->\n不合格: X-01 が失敗',
+      '確認 <!--> 不合格: X-01 が失敗',
+      '確認 <!---> 不合格: X-01 が失敗',
+      '\t```\n不合格: X-01 が失敗',
+      '\t~~~\n不合格: X-01 が失敗',
+      '\u3000```\n不合格: X-01 が失敗',
+      '\u3000~~~\n不合格: X-01 が失敗',
+      '\\<!-- 不合格: X-01 が失敗',
+      '\\`text` <!--` 不合格: X-01 が失敗',
+      [
+        '| 項目 | 内容 |',
+        '| --- | --- |',
+        '| Row1 | ` 未閉鎖 |',
+        '| Row2 | `<!--` |',
+        '| Row3 | 不合格: X-01 が失敗 |',
+      ].join('\n'),
+      '| Row1 | ` 未閉鎖 |\n`<!--` 不合格: X-01 が失敗',
+      'メモ ` 未閉鎖\n> `<!--` 不合格: X-01 が失敗',
+      'メモ ` 未閉鎖\n- `<!--` 不合格: X-01 が失敗',
+      'メモ ` 未閉鎖\n1. `<!--` 不合格: X-01 が失敗',
+      'メモ ` 未閉鎖\n---\n`<!--` 不合格: X-01 が失敗',
+    ];
+    expect(markdownSamples.length).toBeGreaterThan(0);
+    for (const body of markdownSamples) {
+      expect(stripVisibleMarkdownIgnoredRegions(body), body).toContain(
+        '不合格: X-01 が失敗',
+      );
+    }
+    expect(
+      stripVisibleMarkdownIgnoredRegions(
+        '\\\\<!-- 不合格: X-01 が失敗 -->\n確認完了',
+      ),
+    ).toBe('\\\\\n確認完了');
+
+    // Closing fence accepts trailing space/tab ([ \t]*$), NOT ideographic space (\u3000)
+    expect(
+      stripVisibleMarkdownIgnoredRegions('```\nline1\n``` \t\nvisible'),
+    ).toBe('\n\n\nvisible');
+    expect(
+      stripVisibleMarkdownIgnoredRegions(
+        '```\nline1\n```\u3000\nstill-in-fence\n```\nafter',
+      ),
+    ).toBe('\n\n\n\n\nafter');
+  });
+
+  it('applies case-insensitive trimmed owner comparison consistently across hold, PR decision, evidence, and normal PR release', () => {
+    expect(isTrustedOwner).toBe(isTrustedOwnerFromShared);
+    expect(isTrustedOwner('rymetry', ['Rymetry'])).toBe(true);
+    expect(isTrustedOwner('  RYMETRY ', ['  rymetry  '])).toBe(true);
+    expect(isTrustedOwner('alice', ['bob', 'Alice'])).toBe(true);
+    for (const [actor, owners] of [
+      ['outsider', ['Rymetry']],
+      ['', ['']],
+      ['   ', ['   ']],
+      [null, ['rymetry']],
+      [undefined, ['rymetry']],
+      [123, ['123']],
+      ['rymetry', []],
+      ['rymetry', ['', '   ']],
+      ['rymetry', [null, 42]],
+      ['rymetry', null],
+      ['rymetry', 'rymetry'],
+    ] as const) {
+      expect(isTrustedOwner(actor, owners)).toBe(false);
+    }
+
+    const mixedCaseOwners = ['  Rymetry  '];
+    const hold = evaluateHoldIssue(
+      {
+        repo: REPO,
+        number: 99,
+        isPullRequest: false,
+        author: 'rymetry',
+        state: 'CLOSED',
+        stateReason: 'COMPLETED',
+        latestClosedEvent: {
+          id: 'CE_RELEASE_2',
+          createdAt: '2026-12-19T02:00:00Z',
+          actor: 'RYMETRY',
+          closer: null,
+        },
+      },
+      { expectedRepo: REPO, expectedIssueNumber: 99, owners: mixedCaseOwners },
+    );
+    expect(hold.kind).toBe('RELEASED');
+
+    const tuple = {
+      holdEventId: 'CE_RELEASE_2',
+      baseSha: SHA_A,
+      headSha: SHA_B_HEAD,
+      lastDeployedSha: SHA_A,
+    };
+    const prBody = makePrBody({ evidence: '証跡 #issuecomment-701' });
+
+    expect(
+      resolveExplicitDecisionTimestamp({
+        repoFullName: REPO,
+        body: prBody,
+        createdAt: '2026-12-19T02:05:00Z',
+        lastEditedAt: '2026-12-19T02:06:00Z',
+        mergedAt: '2026-12-19T02:20:00Z',
+        author: 'rymetry',
+        editor: 'RYMETRY',
+        editsTotalCount: 1,
+        edits: [
+          {
+            createdAt: '2026-12-19T02:06:00Z',
+            deletedAt: null,
+            editor: ' rYmEtRy ',
+            diff: prBody,
+          },
+        ],
+        owners: mixedCaseOwners,
+        expectedTuple: tuple,
+      }),
+    ).toEqual({
+      ok: true,
+      reason: 'INITIAL_BODY_ESTABLISHED',
+      decisionEstablishedAt: '2026-12-19T02:05:00Z',
+      decisionEstablishedMs: Date.parse('2026-12-19T02:05:00Z'),
+    });
+
+    const commentsById = new Map([
+      [
+        701,
+        {
+          exists: true,
+          author: 'rymetry',
+          editor: 'RYMETRY',
+          createdAt: '2026-12-19T02:04:00Z',
+          lastEditedAt: '2026-12-19T02:05:00Z',
+          edits: [
+            {
+              editor: ' rYmEtRy ',
+              deletedAt: null,
+              createdAt: '2026-12-19T02:05:00Z',
+            },
+          ],
+          editsTotalCount: 1,
+          issue_url: `https://api.github.com/repos/${REPO}/issues/90`,
+          body: proofBody('確認完了'),
+        },
+      ],
+    ]);
+
+    expect(
+      verifyReferencedEvidence(
+        [{ kind: 'comment', commentId: 701, repo: REPO }],
+        {
+          prNumber: 90,
+          headSha: SHA_B_HEAD,
+          commentsById,
+          runsById: new Map(),
+          owners: mixedCaseOwners,
+          mergedMs: Date.parse('2026-12-19T02:20:00Z'),
+        },
+      ),
+    ).toEqual({ ok: true, reason: 'OK', detail: '' });
+
+    const normalRes = evaluateNormalPrRelease({
+      repoFullName: REPO,
+      pr: {
+        number: 90,
+        body: prBody,
+        createdAt: '2026-12-19T02:05:00Z',
+        lastEditedAt: '2026-12-19T02:06:00Z',
+        mergedAt: '2026-12-19T02:20:00Z',
+        mergedBy: 'rymetry',
+        mergeCommitSha: SHA_B,
+        firstParentSha: SHA_A,
+        baseSha: SHA_A,
+        headSha: SHA_B_HEAD,
+        mergeTreeSha: TREE_1,
+        headTreeSha: TREE_1,
+        author: 'RYMETRY',
+        editor: ' rYmEtRy ',
+        edits: [
+          {
+            createdAt: '2026-12-19T02:06:00Z',
+            deletedAt: null,
+            editor: 'rymetry',
+            diff: prBody,
+          },
+        ],
+        editsTotalCount: 1,
+        requiredCheckPassed: true,
+      },
+      evidenceContext: { commentsById, runsById: new Map() },
+      holdState: hold,
+      liveState: makeLiveState(SHA_A),
+      isAncestorFn: isAncestorInChain,
+      owners: mixedCaseOwners,
+    });
+    expect(normalRes).toMatchObject({
+      ok: true,
+      reason: 'ELIGIBLE',
+      intentionalSkip: false,
+    });
+
+    // Empty / whitespace-only actors and empty owners MUST fail closed everywhere
+    for (const emptyOwners of [[], ['', '   ']]) {
+      expect(
+        resolveExplicitDecisionTimestamp({
+          repoFullName: REPO,
+          body: prBody,
+          createdAt: '2026-12-19T02:05:00Z',
+          lastEditedAt: null,
+          mergedAt: '2026-12-19T02:20:00Z',
+          author: '',
+          editor: null,
+          editsTotalCount: 0,
+          edits: [],
+          owners: emptyOwners,
+          expectedTuple: tuple,
+        }),
+      ).toEqual({ ok: false, reason: 'UNTRUSTED_AUTHOR' });
+
+      expect(
+        verifyReferencedEvidence(
+          [{ kind: 'comment', commentId: 701, repo: REPO }],
+          {
+            prNumber: 80,
+            headSha: SHA_B_HEAD,
+            commentsById: new Map([
+              [
+                701,
+                {
+                  exists: true,
+                  author: '   ',
+                  editor: null,
+                  createdAt: '2026-12-19T02:04:00Z',
+                  lastEditedAt: null,
+                  edits: [],
+                  editsTotalCount: 0,
+                  body: '確認完了',
+                },
+              ],
+            ]),
+            runsById: new Map(),
+            owners: emptyOwners,
+            mergedMs: Date.parse('2026-12-19T02:20:00Z'),
+          },
+        ),
+      ).toMatchObject({ ok: false, reason: 'EVIDENCE_COMMENT_UNTRUSTED' });
+    }
+  });
+
+  it('fails closed with GIT_HISTORY_UNAVAILABLE when rollbackFromSha is invalid or rollback ancestor check returns null', () => {
+    const hold = makeReleasedHold('CE_AFTER_RB', '2026-12-19T05:00:00Z');
+    const makeRollbackLive = (rollbackFromSha: string | null) =>
+      makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
+        {
+          databaseId: 300,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          sha: SHA_A,
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployMode: 'rollback',
+            deployRequestId: 'rb-300',
+            targetSha: SHA_A,
+            rollbackFromSha,
+            rollbackToVersionId: 'ver-a',
+          },
+          latestState: 'SUCCESS',
+          latestDescription: formatSuccessStatusDescription({
+            cfDeployedAt: '2026-12-19T04:00:00Z',
+            cfVersionId: 'ver-a',
+            cfDeploymentId: 'dep-rb-300',
+          }),
+        },
+      ]);
+
+    const prAfterRollback = {
+      number: 95,
+      body: makePrBody({
+        lastDep: SHA_A,
+        base: SHA_D,
+        head: SHA_E_HEAD,
+        holdEventId: 'CE_AFTER_RB',
+      }),
+      createdAt: '2026-12-19T05:10:00Z',
+      lastEditedAt: null,
+      mergedAt: '2026-12-19T05:20:00Z',
+      mergedBy: 'rymetry',
+      mergeCommitSha: SHA_E,
+      firstParentSha: SHA_D,
+      baseSha: SHA_D,
+      headSha: SHA_E_HEAD,
+      mergeTreeSha: TREE_1,
+      headTreeSha: TREE_1,
+      author: 'rymetry',
+      editor: null,
+      edits: [],
+      editsTotalCount: 0,
+      requiredCheckPassed: true,
+    };
+    const evidenceContext = {
+      commentsById: new Map(),
+      runsById: new Map([
+        [
+          9001,
+          {
+            exists: true,
+            status: 'completed',
+            conclusion: 'success',
+            head_sha: SHA_B_HEAD,
+            path: '.github/workflows/ci.yml',
+            event: 'pull_request',
+            repository: { full_name: REPO },
+            pull_requests: [],
+          },
+        ],
+      ]),
+    };
+
+    // 4a. evaluateNormalPrRelease: isAncestorFn returns null on rollbackFromSha check
+    const nullOnRollbackCheck = (anc: string, desc: string) => {
+      if (anc === SHA_E && desc === SHA_D) return null;
+      return isAncestorInChain(anc, desc);
+    };
+    expect(
+      evaluateNormalPrRelease({
+        repoFullName: REPO,
+        pr: prAfterRollback,
+        evidenceContext,
+        holdState: hold,
+        liveState: makeRollbackLive(SHA_D),
+        isAncestorFn: nullOnRollbackCheck,
+        owners: OWNERS,
+      }),
+    ).toEqual({
+      ok: false,
+      reason: 'GIT_HISTORY_UNAVAILABLE',
+      intentionalSkip: false,
+    });
+
+    // 4b. evaluateNormalPrRelease: rollbackFromSha is missing or invalid
+    for (const badRollbackFrom of [null, '', 'not-a-sha']) {
+      expect(
+        evaluateNormalPrRelease({
+          repoFullName: REPO,
+          pr: prAfterRollback,
+          evidenceContext,
+          holdState: hold,
+          liveState: makeRollbackLive(badRollbackFrom),
+          isAncestorFn: isAncestorInChain,
+          owners: OWNERS,
+        }),
+      ).toEqual({
+        ok: false,
+        reason: 'GIT_HISTORY_UNAVAILABLE',
+        intentionalSkip: false,
+      });
+    }
+
+    // 4c. selectHighestEligibleCommit (Dependabot pure prefix): isAncestorFn returns null on rollbackFromSha check
+    const depCommitMap = new Map([
+      [
+        SHA_E,
+        {
+          kind: 'dependabot-pr' as const,
+          dependabot: {
+            prNumber: 96,
+            mergedAt: '2026-12-19T05:20:00Z',
+            firstParentSha: SHA_D,
+            baseSha: SHA_D,
+            headSha: SHA_E_HEAD,
+            mergeTreeSha: TREE_1,
+            headTreeSha: TREE_1,
+            requiredCheckPassed: true,
+            policyEligible: true,
+            policyReasonCode: 'NPM_ELIGIBLE',
+          },
+        },
+      ],
+    ]);
+
+    expect(
+      selectHighestEligibleCommit({
+        repoFullName: REPO,
+        commitsNewestFirst: [SHA_E],
+        commitMap: depCommitMap,
+        holdState: hold,
+        liveState: makeRollbackLive(SHA_D),
+        isAncestorFn: nullOnRollbackCheck,
+        owners: OWNERS,
+      }),
+    ).toEqual({
+      eligible: false,
+      reason: 'GIT_HISTORY_UNAVAILABLE',
+      intentionalSkip: false,
+      targetSha: null,
+      kind: null,
+      prNumber: 96,
+      evaluations: [
+        {
+          sha: SHA_E,
+          kind: 'dependabot-pr',
+          prNumber: 96,
+          eligible: false,
+          reason: 'GIT_HISTORY_UNAVAILABLE',
+          intentionalSkip: false,
+        },
+      ],
+    });
+
+    // 4d. selectHighestEligibleCommit (Dependabot pure prefix): invalid rollbackFromSha
+    for (const badRollbackFrom of [null, '', 'not-a-sha']) {
+      expect(
+        selectHighestEligibleCommit({
+          repoFullName: REPO,
+          commitsNewestFirst: [SHA_E],
+          commitMap: depCommitMap,
+          holdState: hold,
+          liveState: makeRollbackLive(badRollbackFrom),
+          isAncestorFn: isAncestorInChain,
+          owners: OWNERS,
+        }),
+      ).toMatchObject({
+        eligible: false,
+        reason: 'GIT_HISTORY_UNAVAILABLE',
+        intentionalSkip: false,
+      });
+    }
+  });
+});
+
+describe('HTTP status, deployment history and candidate selection', () => {
+  it('extractGhHttpStatus parses JSON stdout/stderr (whole or line-by-line) and multiline trailing (HTTP ddd) in stderr/message with Buffer support', () => {
+    const extractCases: Array<{
+      name: string;
+      error: unknown;
+      expected: number | null;
+    }> = [
+      {
+        name: 'stdout JSON string 3-digit status',
+        error: { stdout: '{"message":"Not Found","status":"404"}' },
+        expected: 404,
+      },
+      {
+        name: 'stdout JSON integer status',
+        error: { stdout: '{"message":"Forbidden","status":403}' },
+        expected: 403,
+      },
+      {
+        name: 'stdout pretty-printed multiline JSON with whitespace',
+        error: {
+          stdout: '  {\n  "message": "Bad Gateway",\n  "status": "502"\n}\n',
+        },
+        expected: 502,
+      },
+      {
+        name: 'stdout Buffer JSON status',
+        error: {
+          stdout: Buffer.from('{"message":"Internal Error","status":500}'),
+        },
+        expected: 500,
+      },
+      {
+        name: 'stdout JSON line surrounded by extra text',
+        error: {
+          stdout:
+            'warning: retrying request\n{"message":"Bad Gateway","status":"502"}\ntrailing note\n',
+        },
+        expected: 502,
+      },
+      {
+        name: 'stdout JSON takes precedence over stderr JSON and stderr trailing HTTP status',
+        error: {
+          stdout: '{"message":"ref 404 Not Found","status":"500"}',
+          stderr: '{"status":"404"}\ngh: Not Found (HTTP 404)\n',
+        },
+        expected: 500,
+      },
+      {
+        name: 'falls through from non-status JSON stdout to stderr JSON',
+        error: {
+          stdout: '{"message":"ok","status":"completed"}',
+          stderr: 'log line\n{"message":"Forbidden","status":"403"}\n',
+        },
+        expected: 403,
+      },
+      {
+        name: 'stderr Buffer JSON status',
+        error: {
+          stderr: Buffer.from('{"message":"Not Found","status":404}'),
+        },
+        expected: 404,
+      },
+      {
+        name: 'ignores JSON array in stdout and falls through to stderr',
+        error: {
+          stdout: '[404]',
+          stderr: 'gh: Bad Gateway (HTTP 502)\nRequest ID: ABC123\n',
+        },
+        expected: 502,
+      },
+      {
+        name: 'multiline stderr with Request ID line after trailing (HTTP 502)',
+        error: {
+          stderr: 'gh: Bad Gateway (HTTP 502)\nRequest ID: ABC123\n',
+        },
+        expected: 502,
+      },
+      {
+        name: 'CRLF multiline stderr ignores mid-line HTTP 404 and extracts trailing (HTTP 403)',
+        error: {
+          stderr:
+            'gh: Upstream HTTP 404 wrapped (HTTP 403)   \r\nRequest ID: XYZ\r\n',
+        },
+        expected: 403,
+      },
+      {
+        name: 'line with multiple (HTTP ...) tokens extracts the trailing one',
+        error: {
+          stderr: 'gh: Upstream (HTTP 404) wrapped (HTTP 502)\n',
+        },
+        expected: 502,
+      },
+      {
+        name: 'stderr Buffer multiline trailing HTTP status',
+        error: {
+          stderr: Buffer.from(
+            'gh: Service Unavailable (HTTP 503)\nRequest ID: R1\n',
+          ),
+        },
+        expected: 503,
+      },
+      {
+        name: 'stderr takes precedence over message',
+        error: {
+          stderr: 'gh: Bad Gateway (HTTP 502)\nRequest ID: ABC123\n',
+          message: 'gh: Not Found (HTTP 404)',
+        },
+        expected: 502,
+      },
+      {
+        name: 'message single-line trailing (HTTP 404)',
+        error: new Error('gh: Not Found (HTTP 404)'),
+        expected: 404,
+      },
+      {
+        name: 'message multiline trailing (HTTP 503)',
+        error: new Error(
+          'Command failed: gh api ...\ngh: Service Unavailable (HTTP 503)\nRequest ID: 999',
+        ),
+        expected: 503,
+      },
+      {
+        name: 'message Buffer trailing (http 403) case-insensitive',
+        error: {
+          message: Buffer.from('gh: Forbidden (http 403)\n'),
+        },
+        expected: 403,
+      },
+      {
+        name: 'returns null when only unstructured HTTP text exists without JSON status or trailing (HTTP ddd)',
+        error: {
+          stdout: 'HTTP 404',
+          stderr: '404 Not Found',
+          message: 'Resource not accessible by integration',
+        },
+        expected: null,
+      },
+      {
+        name: 'returns null when (HTTP 404) is not at end of line',
+        error: {
+          stderr: 'gh: (HTTP 404) extra trailing text',
+        },
+        expected: null,
+      },
+      {
+        name: 'returns null for non-3-digit or non-integer JSON status values',
+        error: {
+          stdout:
+            '{"status":"4040"}\n{"status":"40"}\n{"status":404.5}\n{"status":99}\n{"status":1000}\n{"status":null}',
+        },
+        expected: null,
+      },
+      {
+        name: 'returns null for null, undefined, primitives, and empty object',
+        error: null,
+        expected: null,
+      },
+      {
+        name: 'returns null for bare string error',
+        error: 'gh: Not Found (HTTP 404)',
+        expected: null,
+      },
+      {
+        name: 'returns null for empty object',
+        error: {},
+        expected: null,
+      },
+    ];
+    expect(extractCases.length).toBeGreaterThan(0);
+    for (const tc of extractCases) {
+      expect(extractGhHttpStatus(tc.error), tc.name).toBe(tc.expected);
+    }
+  });
+
+  it('isGhHttpStatus enforces integer statusCode, blocks fallback when explicit status disagrees, and applies fallback only when explicit status is null', () => {
+    // Non-integer or out-of-range statusCode always returns false
+    const err404 = { stdout: '{"message":"Not Found","status":"404"}' };
+    for (const badCode of [
+      Number.NaN,
+      404.5,
+      '404' as unknown as number,
+      null as unknown as number,
+      undefined as unknown as number,
+    ]) {
+      expect(isGhHttpStatus(err404, badCode)).toBe(false);
+    }
+
+    // Explicit non-matching status MUST NEVER fall back to substring matching
+    const wrappedCases: Array<{
+      name: string;
+      error: unknown;
+      deniedCode: number;
+      actualCode: number;
+    }> = [
+      {
+        name: 'JSON 500 mentioning 404 Not Found',
+        error: {
+          stdout: '{"message":"ref 404 Not Found","status":"500"}',
+          stderr: 'gh: ref 404 Not Found (HTTP 500)',
+        },
+        deniedCode: 404,
+        actualCode: 500,
+      },
+      {
+        name: 'JSON 500 mentioning Resource not accessible by integration',
+        error: {
+          stdout:
+            '{"message":"Resource not accessible by integration","status":500}',
+        },
+        deniedCode: 403,
+        actualCode: 500,
+      },
+      {
+        name: 'multiline stderr HTTP 502 wrapping HTTP 404',
+        error: {
+          stderr:
+            'gh: Upstream HTTP 404 wrapped (HTTP 502)\nRequest ID: ABC123\n',
+        },
+        deniedCode: 404,
+        actualCode: 502,
+      },
+      {
+        name: 'multiline stderr Buffer HTTP 502 wrapping 403 Forbidden and integration message',
+        error: {
+          stderr: Buffer.from(
+            'gh: 403 Forbidden / Resource not accessible by integration (HTTP 502)\nRequest ID: ABC123\n',
+          ),
+        },
+        deniedCode: 403,
+        actualCode: 502,
+      },
+      {
+        name: 'JSON 403 in stdout with HTTP 404 in stderr',
+        error: {
+          stdout: '{"message":"Forbidden","status":"403"}',
+          stderr: 'gh: Not Found (HTTP 404)',
+        },
+        deniedCode: 404,
+        actualCode: 403,
+      },
+    ];
+    expect(wrappedCases.length).toBeGreaterThan(0);
+    for (const tc of wrappedCases) {
+      expect(isGhHttpStatus(tc.error, tc.deniedCode), `${tc.name} denied`).toBe(
+        false,
+      );
+      expect(isGhHttpStatus(tc.error, tc.actualCode), `${tc.name} actual`).toBe(
+        true,
+      );
+    }
+
+    // Fallback patterns when extractGhHttpStatus(error) === null
+    expect(
+      isGhHttpStatus(new Error('upstream failed with HTTP 502'), 502),
+    ).toBe(true);
+    expect(
+      isGhHttpStatus(new Error('upstream failed with HTTP 502'), 500),
+    ).toBe(false);
+    expect(
+      isGhHttpStatus({ stdout: Buffer.from('error: http 4040 happened') }, 404),
+    ).toBe(false);
+    expect(
+      isGhHttpStatus({ stdout: Buffer.from('error: http 404 happened') }, 404),
+    ).toBe(true);
+    expect(isGhHttpStatus(new Error('404 Not Found'), 404)).toBe(true);
+    expect(isGhHttpStatus(new Error('404 Not Found'), 403)).toBe(false);
+    expect(isGhHttpStatus(new Error('403 Forbidden'), 403)).toBe(true);
+    expect(isGhHttpStatus(new Error('403 Forbidden'), 404)).toBe(false);
+    expect(
+      isGhHttpStatus(
+        { stderr: 'gh: Resource not accessible by integration' },
+        403,
+      ),
+    ).toBe(true);
+    expect(
+      isGhHttpStatus(
+        { stderr: 'gh: Resource not accessible by integration' },
+        404,
+      ),
+    ).toBe(false);
+    expect(
+      isGhHttpStatus(
+        { stderr: 'gh: Resource not accessible by integration' },
+        500,
+      ),
+    ).toBe(false);
+  });
+
+  it('deriveLiveDeploymentState keeps scanning after corrupt success records to collect all unresolved deployments and preserves first invalid reason', () => {
+    const unresolvedBefore = {
+      databaseId: 501,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      sha: SHA_C,
+      payload: { schema: DEPLOY_RECORD_SCHEMA, targetSha: SHA_C },
+      latestState: 'in_progress',
+    };
+    const corruptSha = {
+      databaseId: 502,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      sha: SHA_B,
+      payload: {
+        schema: DEPLOY_RECORD_SCHEMA,
+        deployMode: 'forward',
+        targetSha: SHA_A,
+      },
+      latestState: 'SUCCESS',
+      latestDescription: formatSuccessStatusDescription({
+        cfDeployedAt: '2026-12-19T02:00:00Z',
+        cfVersionId: 'ver-b',
+        cfDeploymentId: 'dep-b',
+      }),
+    };
+    const corruptCfTime = {
+      databaseId: 503,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      sha: SHA_A,
+      payload: {
+        schema: DEPLOY_RECORD_SCHEMA,
+        deployMode: 'forward',
+        targetSha: SHA_A,
+      },
+      latestState: 'SUCCESS',
+      latestDescription: 'manual success without timestamp',
+    };
+    const validSuccess = {
+      databaseId: 504,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      sha: SHA_A,
+      payload: {
+        schema: DEPLOY_RECORD_SCHEMA,
+        deployMode: 'forward',
+        targetSha: SHA_A,
+      },
+      latestState: 'SUCCESS',
+      latestDescription: formatSuccessStatusDescription({
+        cfDeployedAt: '2026-12-19T01:00:00Z',
+        cfVersionId: 'ver-a',
+        cfDeploymentId: 'dep-a',
+      }),
+    };
+    const unresolvedQueued = {
+      databaseId: 505,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      sha: SHA_D,
+      payload: { schema: DEPLOY_RECORD_SCHEMA, targetSha: SHA_D },
+      latestState: 'queued',
+    };
+    const unresolvedPending = {
+      databaseId: 506,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      sha: SHA_E,
+      payload: { schema: DEPLOY_RECORD_SCHEMA, targetSha: SHA_E },
+      latestState: 'PENDING',
+    };
+    const unresolvedNull = {
+      databaseId: 507,
+      environment: DEPLOY_RECORD_ENVIRONMENT,
+      sha: SHA_D0,
+      payload: { schema: DEPLOY_RECORD_SCHEMA, targetSha: SHA_D0 },
+      latestState: null,
+    };
+    const ignoredOtherEnv = {
+      databaseId: 508,
+      environment: 'preview',
+      sha: SHA_E,
+      payload: { schema: DEPLOY_RECORD_SCHEMA, targetSha: SHA_E },
+      latestState: 'in_progress',
+    };
+
+    // Corrupt SHA record appears before older unresolved records -> ALL unresolved collected
+    expect(
+      deriveLiveDeploymentState([
+        unresolvedBefore,
+        corruptSha,
+        validSuccess,
+        unresolvedQueued,
+        unresolvedPending,
+        unresolvedNull,
+        ignoredOtherEnv,
+      ]),
+    ).toEqual({
+      ok: false,
+      reason: 'INVALID_SUCCESS_DEPLOYMENT_SHA',
+      lastDeployed: null,
+      lastRollback: null,
+      unresolved: [
+        unresolvedBefore,
+        unresolvedQueued,
+        unresolvedPending,
+        unresolvedNull,
+      ],
+    });
+
+    // Corrupt cfDeployedAt record appears before older unresolved records -> ALL unresolved collected
+    expect(
+      deriveLiveDeploymentState([
+        corruptCfTime,
+        unresolvedQueued,
+        unresolvedPending,
+        unresolvedNull,
+      ]),
+    ).toEqual({
+      ok: false,
+      reason: 'MISSING_OR_INVALID_CF_DEPLOYED_AT',
+      lastDeployed: null,
+      lastRollback: null,
+      unresolved: [unresolvedQueued, unresolvedPending, unresolvedNull],
+    });
+
+    // Preserves first invalid reason when multiple corrupt success records exist (both orders)
+    expect(
+      deriveLiveDeploymentState([corruptSha, corruptCfTime, unresolvedQueued]),
+    ).toEqual({
+      ok: false,
+      reason: 'INVALID_SUCCESS_DEPLOYMENT_SHA',
+      lastDeployed: null,
+      lastRollback: null,
+      unresolved: [unresolvedQueued],
+    });
+
+    expect(
+      deriveLiveDeploymentState([corruptCfTime, corruptSha, unresolvedQueued]),
+    ).toEqual({
+      ok: false,
+      reason: 'MISSING_OR_INVALID_CF_DEPLOYED_AT',
+      lastDeployed: null,
+      lastRollback: null,
+      unresolved: [unresolvedQueued],
+    });
+  });
+
+  it('selectHighestEligibleCommit separates Dependabot integrity failures from policy skips and sets intentionalSkip accurately', () => {
+    const hold = makeReleasedHold();
+    const live = makeLiveState(SHA_A);
+    const makeDep = (overrides: Record<string, unknown> = {}) => ({
+      prNumber: 120,
+      mergedAt: '2026-12-19T02:10:00Z',
+      firstParentSha: SHA_A,
+      baseSha: SHA_A,
+      headSha: SHA_B_HEAD,
+      mergeTreeSha: TREE_1,
+      headTreeSha: TREE_1,
+      requiredCheckPassed: true,
+      policyEligible: true,
+      policyReasonCode: 'NPM_ELIGIBLE',
+      ...overrides,
+    });
+
+    // Single-commit integrity failures on policy-eligible Dependabot PR -> intentionalSkip: false and exact reason
+    const integrityCases: Array<{
+      name: string;
+      overrides: Record<string, unknown>;
+      expectedReason: string;
+    }> = [
+      {
+        name: 'requiredCheckPassed false',
+        overrides: { requiredCheckPassed: false },
+        expectedReason: 'REQUIRED_CI_CHECK_NOT_PASSED',
+      },
+      {
+        name: 'first parent and PR base agree but do not match the live SHA',
+        overrides: { firstParentSha: SHA_D0, baseSha: SHA_D0 },
+        expectedReason: 'DEPENDABOT_RANGE_DISCONTINUITY',
+      },
+      {
+        name: 'firstParentSha differs from baseSha',
+        overrides: { firstParentSha: SHA_D0, baseSha: SHA_A },
+        expectedReason: 'MERGE_FIRST_PARENT_MISMATCH',
+      },
+      {
+        name: 'firstParentSha is null',
+        overrides: { firstParentSha: null, baseSha: SHA_A },
+        expectedReason: 'MERGE_FIRST_PARENT_MISMATCH',
+      },
+      {
+        name: 'both firstParentSha and baseSha are equal non-SHA40 strings',
+        overrides: { firstParentSha: 'not-a-sha', baseSha: 'not-a-sha' },
+        expectedReason: 'MERGE_FIRST_PARENT_MISMATCH',
+      },
+      {
+        name: 'mergeTreeSha differs from headTreeSha',
+        overrides: { mergeTreeSha: TREE_2, headTreeSha: TREE_1 },
+        expectedReason: 'MERGE_TREE_MISMATCH',
+      },
+      {
+        name: 'both mergeTreeSha and headTreeSha are equal non-SHA40 strings',
+        overrides: {
+          mergeTreeSha: 'invalid-tree',
+          headTreeSha: 'invalid-tree',
+        },
+        expectedReason: 'MERGE_TREE_MISMATCH',
+      },
+      {
+        name: 'headTreeSha is null while mergeTreeSha is valid',
+        overrides: { mergeTreeSha: TREE_1, headTreeSha: null },
+        expectedReason: 'MERGE_TREE_MISMATCH',
+      },
+    ];
+    expect(integrityCases.length).toBeGreaterThan(0);
+    for (const tc of integrityCases) {
+      expect(
+        selectHighestEligibleCommit({
+          repoFullName: REPO,
+          commitsNewestFirst: [SHA_B],
+          commitMap: new Map([
+            [
+              SHA_B,
+              { kind: 'dependabot-pr', dependabot: makeDep(tc.overrides) },
+            ],
+          ]),
+          holdState: hold,
+          liveState: live,
+          isAncestorFn: isAncestorInChain,
+          owners: OWNERS,
+        }),
+        tc.name,
+      ).toEqual({
+        eligible: false,
+        reason: tc.expectedReason,
+        intentionalSkip: false,
+        targetSha: null,
+        kind: null,
+        prNumber: 120,
+        evaluations: [
+          {
+            sha: SHA_B,
+            kind: 'dependabot-pr',
+            prNumber: 120,
+            eligible: false,
+            reason: tc.expectedReason,
+            intentionalSkip: false,
+          },
+        ],
+      });
+    }
+
+    // Policy-ineligible Dependabot PR takes precedence and keeps intentionalSkip: true
+    expect(
+      selectHighestEligibleCommit({
+        repoFullName: REPO,
+        commitsNewestFirst: [SHA_B],
+        commitMap: new Map([
+          [
+            SHA_B,
+            {
+              kind: 'dependabot-pr',
+              dependabot: makeDep({
+                policyEligible: false,
+                policyReasonCode: 'MAJOR_BUMP',
+                requiredCheckPassed: false,
+              }),
+            },
+          ],
+        ]),
+        holdState: hold,
+        liveState: live,
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      }),
+    ).toEqual({
+      eligible: false,
+      reason: 'MAJOR_BUMP',
+      intentionalSkip: true,
+      targetSha: null,
+      kind: null,
+      prNumber: 120,
+      evaluations: [
+        {
+          sha: SHA_B,
+          kind: 'dependabot-pr',
+          prNumber: 120,
+          eligible: false,
+          reason: 'MAJOR_BUMP',
+          intentionalSkip: true,
+        },
+      ],
+    });
+
+    // Multi-commit prefix [SHA_C (valid), SHA_B (integrity failure)] propagates exact reason & intentionalSkip: false
+    expect(
+      selectHighestEligibleCommit({
+        repoFullName: REPO,
+        commitsNewestFirst: [SHA_C, SHA_B],
+        commitMap: new Map([
+          [
+            SHA_C,
+            {
+              kind: 'dependabot-pr',
+              dependabot: makeDep({
+                prNumber: 121,
+                firstParentSha: SHA_B,
+                baseSha: SHA_B,
+                headSha: SHA_C_HEAD,
+              }),
+            },
+          ],
+          [
+            SHA_B,
+            {
+              kind: 'dependabot-pr',
+              dependabot: makeDep({
+                prNumber: 120,
+                requiredCheckPassed: false,
+              }),
+            },
+          ],
+        ]),
+        holdState: hold,
+        liveState: live,
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      }),
+    ).toEqual({
+      eligible: false,
+      reason: 'REQUIRED_CI_CHECK_NOT_PASSED',
+      intentionalSkip: false,
+      targetSha: null,
+      kind: null,
+      prNumber: 121,
+      evaluations: [
+        {
+          sha: SHA_C,
+          kind: 'dependabot-pr',
+          prNumber: 121,
+          eligible: false,
+          reason: 'REQUIRED_CI_CHECK_NOT_PASSED',
+          intentionalSkip: false,
+        },
+        {
+          sha: SHA_B,
+          kind: 'dependabot-pr',
+          prNumber: 120,
+          eligible: false,
+          reason: 'REQUIRED_CI_CHECK_NOT_PASSED',
+          intentionalSkip: false,
+        },
+      ],
+    });
+
+    // Intentional skip reasons (pre-hold & rolled-back) keep intentionalSkip: true
+    expect(
+      selectHighestEligibleCommit({
+        repoFullName: REPO,
+        commitsNewestFirst: [SHA_B],
+        commitMap: new Map([
+          [
+            SHA_B,
+            {
+              kind: 'dependabot-pr',
+              dependabot: makeDep({ mergedAt: '2026-12-19T01:59:59Z' }),
+            },
+          ],
+        ]),
+        holdState: hold,
+        liveState: live,
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reason: 'DEPENDABOT_MERGED_BEFORE_HOLD_RELEASE',
+      intentionalSkip: true,
+    });
+
+    const liveWithRollback = makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
+      {
+        databaseId: 601,
+        environment: DEPLOY_RECORD_ENVIRONMENT,
+        sha: SHA_A,
+        payload: {
+          schema: DEPLOY_RECORD_SCHEMA,
+          deployMode: 'rollback',
+          deployRequestId: 'rb-601',
+          targetSha: SHA_A,
+          rollbackFromSha: SHA_D,
+          rollbackToVersionId: 'ver-a',
+        },
+        latestState: 'SUCCESS',
+        latestDescription: formatSuccessStatusDescription({
+          cfDeployedAt: '2026-12-19T04:00:00Z',
+          cfVersionId: 'ver-a',
+          cfDeploymentId: 'dep-rb-601',
+        }),
+      },
+    ]);
+    expect(
+      selectHighestEligibleCommit({
+        repoFullName: REPO,
+        commitsNewestFirst: [SHA_D],
+        commitMap: new Map([
+          [
+            SHA_D,
+            {
+              kind: 'dependabot-pr',
+              dependabot: makeDep({
+                mergedAt: '2026-12-19T04:10:00Z',
+                firstParentSha: SHA_C,
+                baseSha: SHA_C,
+              }),
+            },
+          ],
+        ]),
+        holdState: hold,
+        liveState: liveWithRollback,
+        isAncestorFn: isAncestorInChain,
+        owners: OWNERS,
+      }),
+    ).toMatchObject({
+      eligible: false,
+      reason: 'DEPENDABOT_ROLLED_BACK_RANGE',
+      intentionalSkip: true,
+    });
+  });
+});
+
+describe('Unverified items, evidence comments and page metadata', () => {
+  it('parseStrictIsoMs validates real calendar dates, leap years, time ranges, and timezone offsets', () => {
+    const invalidTimestamps = [
+      '2026-02-30T12:00:00Z',
+      '2026-02-29T00:00:00Z',
+      '2100-02-29T00:00:00Z',
+      '2026-04-31T00:00:00Z',
+      '2026-06-31T00:00:00Z',
+      '2026-01-00T00:00:00Z',
+      '2026-00-01T00:00:00Z',
+      '2026-13-01T00:00:00Z',
+      '2026-01-32T00:00:00Z',
+      '0050-01-01T00:00:00Z',
+      '2026-01-01T24:00:00Z',
+      '2026-01-01T25:00:00Z',
+      '2026-01-01T00:60:00Z',
+      '2026-01-01T00:00:60Z',
+      '2026-01-01T00:00:00+24:00',
+      '2026-01-01T00:00:00+25:00',
+      '2026-01-01T00:00:00-24:00',
+      '2026-01-01T00:00:00+00:60',
+      '2026-01-01T00:00:00-00:60',
+    ];
+    expect(invalidTimestamps.length).toBeGreaterThan(0);
+    for (const ts of invalidTimestamps) {
+      expect(parseStrictIsoMs(ts), ts).toBeNull();
+    }
+
+    const validTimestamps: Array<[string, number]> = [
+      ['2024-02-29T12:00:00Z', Date.parse('2024-02-29T12:00:00Z')],
+      ['2000-02-29T12:00:00Z', Date.parse('2000-02-29T12:00:00Z')],
+      ['2026-01-01T00:00:00Z', Date.parse('2026-01-01T00:00:00Z')],
+      ['2026-12-31T23:59:59Z', Date.parse('2026-12-31T23:59:59Z')],
+      ['2026-03-01T09:00:00+09:00', Date.parse('2026-03-01T00:00:00Z')],
+      ['2026-03-01T23:59:59+23:59', Date.parse('2026-03-01T00:00:59Z')],
+      ['2026-03-01T00:00:00-23:59', Date.parse('2026-03-01T23:59:00Z')],
+      ['2026-02-28T23:59:59.999Z', Date.parse('2026-02-28T23:59:59.999Z')],
+    ];
+    expect(validTimestamps.length).toBeGreaterThan(0);
+    for (const [ts, expected] of validTimestamps) {
+      expect(parseStrictIsoMs(ts), ts).toBe(expected);
+    }
+
+    // Rollover timestamp 2026-02-30 must fail closed in deriveLiveDeploymentState instead of beating 2026-03-01
+    expect(
+      deriveLiveDeploymentState([
+        {
+          databaseId: 701,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          sha: SHA_A,
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployMode: 'forward',
+            targetSha: SHA_A,
+          },
+          latestState: 'SUCCESS',
+          latestDescription: 'v1 at=2026-03-01T00:00:00Z ver=ver-a dep=dep-a',
+        },
+        {
+          databaseId: 702,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          sha: SHA_B,
+          payload: {
+            schema: DEPLOY_RECORD_SCHEMA,
+            deployMode: 'forward',
+            targetSha: SHA_B,
+          },
+          latestState: 'SUCCESS',
+          latestDescription: 'v1 at=2026-02-30T12:00:00Z ver=ver-b dep=dep-b',
+        },
+      ]),
+    ).toEqual({
+      ok: false,
+      reason: 'MISSING_OR_INVALID_CF_DEPLOYED_AT',
+      lastDeployed: null,
+      lastRollback: null,
+      unresolved: [],
+    });
+  });
+
+  it('rejects empty or unfilled memo fields while preserving Markdown and autolinks', () => {
+    expect(TEMPLATE_PLACEHOLDER_PATTERN).toBe(
+      TEMPLATE_PLACEHOLDER_PATTERN_FROM_SHARED,
+    );
+    expect(isPlaceholderText).toBe(isPlaceholderTextFromShared);
+    const placeholderSamples = [
+      '<変更箇所、影響する章・機能・経路と選定理由>',
+      '<実施した確認結果と証跡要約または証跡リンク>',
+      '`<EV-xxxx>`',
+      '<公開前必須の対象・観点・項目 ID（例 X-11）>',
+      '<40桁の完全 SHA>',
+      '<!-- 未記入 -->',
+      '(未記入)',
+      'TBD',
+    ];
+    expect(placeholderSamples.length).toBeGreaterThan(0);
+    for (const sample of placeholderSamples) {
+      expect(isPlaceholderText(sample), sample).toBe(true);
+    }
+
+    const nonPlaceholderSamples: unknown[] = [
+      '<https://github.com/rymetry/e2e-zero-to-hero/actions/runs/9001>',
+      '<http://example.com/report>',
+      'pnpm check 合格<br>pnpm test 合格',
+      'pnpm check 合格<br />pnpm test 合格',
+      '運用スクリプトのみ',
+      null,
+      undefined,
+      123,
+    ];
+    expect(nonPlaceholderSamples.length).toBeGreaterThan(0);
+    for (const sample of nonPlaceholderSamples) {
+      expect(isPlaceholderText(sample), String(sample)).toBe(false);
+    }
+
+    // impactSummary rejects empty, placeholder, and none-equivalent values
+    for (const badImpact of [
+      '',
+      '   ',
+      'なし',
+      '該当なし',
+      'none',
+      'n/a',
+      '-',
+      '<変更箇所、影響する章・機能・経路と選定理由>',
+    ]) {
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({ impact: badImpact }),
+        REPO,
+      );
+      expect(parsed.ok, badImpact).toBe(true);
+      if (parsed.ok) {
+        expect(validateCanonicalMemoContent(parsed), badImpact).toEqual({
+          ok: false,
+          reason: 'IMPACT_SUMMARY_MISSING',
+        });
+      }
+    }
+
+    const badEvidenceValues = [
+      '',
+      '<実施した確認結果と証跡要約または証跡リンク>',
+      'なし',
+      'none',
+      '-',
+      'TBD',
+    ];
+    expect(badEvidenceValues.length).toBeGreaterThan(0);
+    for (const badEvidence of badEvidenceValues) {
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({ evidence: badEvidence }),
+        REPO,
+      );
+      expect(parsed.ok, badEvidence).toBe(true);
+      if (parsed.ok) {
+        expect(validateCanonicalMemoContent(parsed), badEvidence).toEqual({
+          ok: false,
+          reason: 'EVIDENCE_MISSING',
+        });
+      }
+    }
+  });
+
+  it('distinguishes an empty evidence comment from missing structured fields', () => {
+    for (const emptyComment of [
+      null as unknown as string,
+      '',
+      '   \n\t  ',
+      '<!-- 未記入 -->',
+      '```markdown\n\n```',
+      '<!-- 備考 -->\n```\n   \n```',
+    ]) {
+      expect(
+        verifyEvidenceCommentBody(emptyComment),
+        String(emptyComment),
+      ).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_COMMENT_EMPTY',
+      });
+    }
+
+    expect(verifyEvidenceCommentBody('確認済み\n```\n合格\n```')).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+    });
+
+    // verifyReferencedEvidence propagates EVIDENCE_COMMENT_EMPTY
+    expect(
+      verifyReferencedEvidence(
+        [{ kind: 'comment', commentId: 801, repo: REPO }],
+        {
+          prNumber: 80,
+          headSha: SHA_B_HEAD,
+          commentsById: new Map([
+            [
+              801,
+              {
+                exists: true,
+                author: 'rymetry',
+                editor: null,
+                createdAt: '2026-12-19T02:10:00Z',
+                lastEditedAt: null,
+                edits: [],
+                editsTotalCount: 0,
+                body: '<!-- 未記入 -->',
+              },
+            ],
+          ]),
+          runsById: new Map(),
+          owners: OWNERS,
+          mergedMs: Date.parse('2026-12-19T02:20:00Z'),
+        },
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'EVIDENCE_COMMENT_EMPTY',
+      detail: '参照証跡コメント #issuecomment-801 に可視本文がありません',
+    });
+  });
+
+  it('extractRealCfDeploymentMeta parses optional probe= metadata without rejecting descriptions that omit it', () => {
+    const deployedAt = '2026-12-19T01:00:00Z';
+    const deployedMs = Date.parse(deployedAt);
+
+    for (const status of ['match', 'mismatch', 'unknown'] as const) {
+      expect(
+        extractRealCfDeploymentMeta({
+          deployMode: 'forward',
+          latestDescription: `v1 at=${deployedAt} ver=ver-a dep=dep-a probe=${status}`,
+          payload: null,
+        }),
+        status,
+      ).toEqual({
+        cfDeployedAt: deployedAt,
+        cfDeployedMs: deployedMs,
+        cfVersionId: 'ver-a',
+        cfDeploymentId: 'dep-a',
+        liveProbeStatus: status,
+      });
+    }
+
+    // Omitting probe= stays valid with liveProbeStatus: null
+    expect(
+      extractRealCfDeploymentMeta({
+        deployMode: 'forward',
+        latestDescription: `v1 at=${deployedAt} ver=ver-a dep=dep-a`,
+        payload: null,
+      }),
+    ).toEqual({
+      cfDeployedAt: deployedAt,
+      cfDeployedMs: deployedMs,
+      cfVersionId: 'ver-a',
+      cfDeploymentId: 'dep-a',
+      liveProbeStatus: null,
+    });
+
+    // Unrecognized probe value yields liveProbeStatus: null without invalidating cfDeployedAt
+    expect(
+      extractRealCfDeploymentMeta({
+        deployMode: 'forward',
+        latestDescription: `v1 at=${deployedAt} ver=ver-a dep=dep-a probe=unexpected`,
+        payload: null,
+      }),
+    ).toEqual({
+      cfDeployedAt: deployedAt,
+      cfDeployedMs: deployedMs,
+      cfVersionId: 'ver-a',
+      cfDeploymentId: 'dep-a',
+      liveProbeStatus: null,
+    });
+  });
+
+  it('uses the raw page length only when totals and cursors are absent', () => {
+    const input = {
+      resultInfo: {
+        page: 2,
+        perPage: 3,
+        totalPages: null,
+        totalCount: null,
+        cursor: null,
+      },
+      currentPage: 2,
+      fetchedCount: 5,
+      maxPages: 3,
+      pageItemCount: 3,
+    };
+    expect(decideNextCloudflarePage(input)).toEqual({
+      hasMore: true,
+      nextPage: 3,
+    });
+    expect(decideNextCloudflarePage({ ...input, pageItemCount: 2 })).toEqual({
+      hasMore: false,
+    });
+    expect(decideNextCloudflarePage({ ...input, maxPages: 2 })).toEqual({
+      hasMore: false,
+      incompleteReason: 'MAX_PAGES_EXCEEDED',
+    });
+    expect(decideNextCloudflarePage({ ...input, usedCursor: true })).toEqual({
+      hasMore: false,
+    });
+    expect(
+      decideNextCloudflarePage({ ...input, expectedTotalCount: 5 }),
+    ).toEqual({ hasMore: false });
+    expect(
+      decideNextCloudflarePage({ ...input, expectedTotalPages: 2 }),
+    ).toEqual({ hasMore: false });
+  });
+
+  it.each([undefined, -1, 1.5])(
+    'rejects an unknown or invalid page length of %s without totals',
+    (pageItemCount) => {
+      expect(
+        decideNextCloudflarePage({
+          resultInfo: null,
+          currentPage: 1,
+          fetchedCount: 0,
+          maxPages: 10,
+          pageItemCount,
+        }),
+      ).toEqual({
+        hasMore: false,
+        incompleteReason: 'INVALID_PAGINATION_INPUT',
+      });
+    },
+  );
+
+  it('parseCloudflareApiPage validates result_info and decideNextCloudflarePage enforces pagination termination and completeness', () => {
+    // Valid pages: omitted result_info, nested fieldName, array result, full result_info, zero counts, empty/null cursor
+    expect(
+      parseCloudflareApiPage(
+        { success: true, result: { deployments: [{ id: 'd1' }] } },
+        'deployments',
+      ),
+    ).toEqual({
+      items: [{ id: 'd1' }],
+      resultInfo: null,
+    });
+
+    expect(
+      parseCloudflareApiPage(
+        {
+          success: true,
+          result: { items: [{ id: 'v1' }, { id: 'v2' }] },
+          result_info: {
+            page: 1,
+            per_page: 20,
+            total_pages: 3,
+            total_count: 55,
+            cursor: '  cur-next  ',
+          },
+        },
+        'items',
+      ),
+    ).toEqual({
+      items: [{ id: 'v1' }, { id: 'v2' }],
+      resultInfo: {
+        page: 1,
+        perPage: 20,
+        count: null,
+        totalPages: 3,
+        totalCount: 55,
+        cursor: 'cur-next',
+      },
+    });
+
+    expect(
+      parseCloudflareApiPage(
+        {
+          success: true,
+          result: [],
+          result_info: {
+            page: 1,
+            per_page: 1,
+            total_pages: 0,
+            total_count: 0,
+            cursor: '   ',
+          },
+        },
+        'items',
+      ),
+    ).toEqual({
+      items: [],
+      resultInfo: {
+        page: 1,
+        perPage: 1,
+        count: null,
+        totalPages: 0,
+        totalCount: 0,
+        cursor: null,
+      },
+    });
+
+    expect(
+      parseCloudflareApiPage(
+        {
+          success: true,
+          result: [{ id: 'v1' }],
+          result_info: { cursor: null },
+        },
+        'items',
+      ),
+    ).toEqual({
+      items: [{ id: 'v1' }],
+      resultInfo: {
+        page: null,
+        perPage: null,
+        count: null,
+        totalPages: null,
+        totalCount: null,
+        cursor: null,
+      },
+    });
+
+    // Invalid response wrappers & invalid result_info fields throw fail-closed
+    const invalidPages: unknown[] = [
+      null,
+      { success: false, result: [] },
+      { success: true, result: { wrong: [] } },
+      { success: true, result: [], result_info: null },
+      { success: true, result: [], result_info: [] },
+      { success: true, result: [], result_info: 'bad' },
+      { success: true, result: [], result_info: { page: 0 } },
+      { success: true, result: [], result_info: { page: -1 } },
+      { success: true, result: [], result_info: { page: 1.5 } },
+      { success: true, result: [], result_info: { page: '1' } },
+      { success: true, result: [], result_info: { per_page: 0 } },
+      { success: true, result: [], result_info: { per_page: -5 } },
+      { success: true, result: [], result_info: { per_page: 2.5 } },
+      { success: true, result: [], result_info: { total_pages: -1 } },
+      { success: true, result: [], result_info: { total_pages: 1.2 } },
+      { success: true, result: [], result_info: { total_count: -1 } },
+      { success: true, result: [], result_info: { total_count: Number.NaN } },
+      { success: true, result: [], result_info: { cursor: 123 } },
+      { success: true, result: [], result_info: { cursor: {} } },
+    ];
+    expect(invalidPages.length).toBeGreaterThan(0);
+    for (const badPage of invalidPages) {
+      expect(
+        () => parseCloudflareApiPage(badPage, 'items'),
+        JSON.stringify(badPage),
+      ).toThrow();
+    }
+
+    // result_info がなく、既定のページサイズに満たない場合
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: null,
+        currentPage: 1,
+        pageItemCount: 5,
+        fetchedCount: 5,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Page-based continuation, exact maxPages fit, maxPages exceeded, totalCount mismatch, empty set, page mismatch
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 3,
+          totalCount: 55,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 20,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: true, nextPage: 2 });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 20,
+          totalPages: 3,
+          totalCount: 55,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 55,
+        maxPages: 3,
+      }),
+    ).toEqual({ hasMore: false });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 20,
+          totalPages: 4,
+          totalCount: 70,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 60,
+        maxPages: 3,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'MAX_PAGES_EXCEEDED' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 20,
+          totalPages: 2,
+          totalCount: 40,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 39,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 0,
+          totalCount: 0,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: false });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 20,
+          totalPages: 2,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 15,
+        maxPages: 5,
+      }),
+    ).toEqual({ hasMore: false });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 3,
+          totalCount: 55,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 40,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'PAGE_NUMBER_MISMATCH' });
+
+    // Cursor-based continuation and maxPages cap
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: null,
+          perPage: 20,
+          totalPages: null,
+          totalCount: null,
+          cursor: 'tok-2',
+        },
+        currentPage: 1,
+        fetchedCount: 20,
+        maxPages: 2,
+      }),
+    ).toEqual({ hasMore: true, nextPage: 2, nextCursor: 'tok-2' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: null,
+          perPage: 20,
+          totalPages: null,
+          totalCount: null,
+          cursor: 'tok-3',
+        },
+        currentPage: 2,
+        fetchedCount: 40,
+        maxPages: 2,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'MAX_PAGES_EXCEEDED' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: null,
+          perPage: 20,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        pageItemCount: 15,
+        fetchedCount: 35,
+        maxPages: 2,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Count-only pagination (totalPages === null, totalCount !== null)
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: null,
+          totalCount: 30,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 20,
+        maxPages: 5,
+      }),
+    ).toEqual({ hasMore: true, nextPage: 2 });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 20,
+          totalPages: null,
+          totalCount: 30,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 30,
+        maxPages: 5,
+      }),
+    ).toEqual({ hasMore: false });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: null,
+          totalCount: 30,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 5,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 20,
+          totalPages: null,
+          totalCount: 30,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 2,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'MAX_PAGES_EXCEEDED' });
+
+    // Invalid pagination inputs fail closed
+    for (const badInput of [
+      { resultInfo: null, currentPage: 0, fetchedCount: 0, maxPages: 5 },
+      { resultInfo: null, currentPage: 1, fetchedCount: -1, maxPages: 5 },
+      { resultInfo: null, currentPage: 1, fetchedCount: 0, maxPages: 0 },
+      { resultInfo: null, currentPage: 1.5, fetchedCount: 0, maxPages: 5 },
+    ]) {
+      expect(
+        decideNextCloudflarePage(badInput),
+        JSON.stringify(badInput),
+      ).toEqual({
+        hasMore: false,
+        incompleteReason: 'INVALID_PAGINATION_INPUT',
+      });
+    }
+
+    expect(() =>
+      parseCloudflareApiPage(
+        {
+          success: true,
+          result: { deployments: [{ id: 'd1' }, { id: 'd2' }] },
+          result_info: { page: 2, per_page: 10, count: 10, total_pages: 3 },
+        },
+        'deployments',
+      ),
+    ).toThrow(/result_info\.count \(10\) と配列件数 \(2\) が一致しません/);
+
+    expect(
+      parseCloudflareApiPage(
+        {
+          success: true,
+          result: { deployments: [{ id: 'd1' }, { id: 'd2' }] },
+          result_info: { page: 2, per_page: 10, count: 2, total_pages: 3 },
+        },
+        'deployments',
+      ).resultInfo,
+    ).toEqual({
+      page: 2,
+      perPage: 10,
+      count: 2,
+      totalPages: 3,
+      totalCount: null,
+      cursor: null,
+    });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 10,
+          count: 2,
+          totalPages: 3,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 22,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 10,
+          count: 2,
+          totalPages: null,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 22,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 10,
+          count: 2,
+          totalPages: null,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 22,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+  });
+
+  it('resolveNextGraphqlCursor requires explicit hasNextPage===false and valid non-repeating endCursor', () => {
+    const seen = new Set<string>();
+    expect(
+      resolveNextGraphqlCursor(
+        { hasNextPage: true, endCursor: 'CUR_1' },
+        seen,
+        'GitHub Deployments',
+      ),
+    ).toBe('CUR_1');
+    expect(
+      resolveNextGraphqlCursor(
+        { hasNextPage: false, endCursor: null },
+        seen,
+        'GitHub Deployments',
+      ),
+    ).toBeNull();
+    expect(() =>
+      resolveNextGraphqlCursor(null, new Set(), 'GitHub Deployments'),
+    ).toThrow(/pageInfo が欠落/);
+    expect(() =>
+      resolveNextGraphqlCursor(
+        { hasNextPage: 'false', endCursor: null },
+        new Set(),
+        'GitHub Deployments',
+      ),
+    ).toThrow(/hasNextPage が不正/);
+    expect(() =>
+      resolveNextGraphqlCursor(
+        { hasNextPage: true, endCursor: null },
+        new Set(),
+        'GitHub Deployments',
+      ),
+    ).toThrow(/endCursor が欠落/);
+    expect(() =>
+      resolveNextGraphqlCursor(
+        { hasNextPage: true, endCursor: 'CUR_1' },
+        seen,
+        'GitHub Deployments',
+      ),
+    ).toThrow(/endCursor が重複/);
+  });
+});
+
+describe('Evidence classification and page cursors', () => {
+  it('distinguishes empty fields from examples and technical terms', () => {
+    const allowedSamples = [
+      '解答例: tsc -p tsconfig.solutions.json 合格',
+      '例: 第 03 章',
+      '（例: 第 03 章）',
+      '実行例: pnpm test 合格',
+      'src/layouts/Base.astro の `<title>` 修正',
+      '`Map<string, number>`',
+      '<details><summary>pnpm test</summary>\n全件合格\n</details>',
+      '<details><summary>...</summary>全件合格</details>',
+      '<strong>合格</strong> (<a href="https://example.com">log</a>)',
+    ];
+    expect(allowedSamples.length).toBeGreaterThan(0);
+    for (const sample of allowedSamples) {
+      expect(isPlaceholderText(sample), sample).toBe(false);
+    }
+
+    // Memo cells with technical inline code or 解答例: must pass validateCanonicalMemoContent
+    for (const memoSample of [
+      '解答例: tsc -p tsconfig.solutions.json 合格',
+      '例: 第 03 章',
+      '（例: 第 03 章）',
+      'src/layouts/Base.astro の `<title>` 修正',
+      '`Map<string, number>`',
+    ]) {
+      const parsed = parseCanonicalPrMemo(
+        makePrBody({ impact: memoSample, evidence: memoSample }),
+        REPO,
+      );
+      expect(parsed.ok, memoSample).toBe(true);
+      if (parsed.ok) {
+        expect(validateCanonicalMemoContent(parsed), memoSample).toEqual({
+          ok: true,
+          reason: 'OK',
+        });
+      }
+    }
+
+    const rejectedSamples = [
+      '未記入',
+      '（未記入）',
+      '(未記入)',
+      '**未記入**',
+      '`未記入`',
+      '<変更箇所、影響する章・機能・経路と選定理由>',
+      '<実施した確認結果と証跡要約または証跡リンク>',
+      '<EV-xxxx>',
+      '`<EV-xxxx>`',
+      '`<公開前必須の対象・観点・項目 ID（例 X-11）>`',
+    ];
+    expect(rejectedSamples.length).toBeGreaterThan(0);
+    for (const sample of rejectedSamples) {
+      expect(isPlaceholderText(sample), sample).toBe(true);
+    }
+  });
+
+  it('exports unified isNoneOrEmptyValue and rejects 特になし, 未記入, （未記入）, dashes, pipes, and formatted empty tokens in validateCanonicalMemoContent', () => {
+    expect(isNoneOrEmptyValue).toBe(isNoneOrEmptyValueFromShared);
+
+    const emptyOrNoneInputs: unknown[] = [
+      null,
+      undefined,
+      '',
+      '   \t\n ',
+      'なし',
+      '特になし',
+      '該当なし',
+      '未検証なし',
+      '未検証項目なし',
+      '未記入',
+      '（未記入）',
+      '(未記入)',
+      'none',
+      'NONE',
+      'n/a',
+      'N/A',
+      '-',
+      '--',
+      '---',
+      '|',
+      '||',
+      ':--',
+      '---:',
+      '**特になし**',
+      '`未記入`',
+      '_なし_',
+      '~~none~~',
+      '**`（未記入）`**',
+    ];
+    expect(emptyOrNoneInputs.length).toBeGreaterThan(0);
+    for (const val of emptyOrNoneInputs) {
+      expect(isNoneOrEmptyValue(val), String(val)).toBe(true);
+    }
+
+    const concreteInputs = [
+      '運用スクリプトのみ',
+      'CI pass',
+      'なし（観点 18 のみ）',
+      '未記入項目なし',
+      '`Map<string, number>`',
+    ];
+    expect(concreteInputs.length).toBeGreaterThan(0);
+    for (const val of concreteInputs) {
+      expect(isNoneOrEmptyValue(val), val).toBe(false);
+    }
+
+    const noneMemoValues = [
+      '特になし',
+      '未記入',
+      '（未記入）',
+      '(未記入)',
+      '--',
+      '---',
+      '\\|',
+      '**特になし**',
+      '`未記入`',
+      '_なし_',
+      '~~n/a~~',
+      ':--',
+      '---:',
+    ];
+    expect(noneMemoValues.length).toBeGreaterThan(0);
+    for (const badVal of noneMemoValues) {
+      const parsedImpact = parseCanonicalPrMemo(
+        makePrBody({ impact: badVal }),
+        REPO,
+      );
+      expect(parsedImpact.ok, `impact:${badVal}`).toBe(true);
+      if (parsedImpact.ok) {
+        expect(
+          validateCanonicalMemoContent(parsedImpact),
+          `impact:${badVal}`,
+        ).toEqual({
+          ok: false,
+          reason: 'IMPACT_SUMMARY_MISSING',
+        });
+      }
+
+      const parsedEvidence = parseCanonicalPrMemo(
+        makePrBody({ evidence: badVal }),
+        REPO,
+      );
+      expect(parsedEvidence.ok, `evidence:${badVal}`).toBe(true);
+      if (parsedEvidence.ok) {
+        expect(
+          validateCanonicalMemoContent(parsedEvidence),
+          `evidence:${badVal}`,
+        ).toEqual({
+          ok: false,
+          reason: 'EVIDENCE_MISSING',
+        });
+      }
+    }
+  });
+
+  it('decideNextCloudflarePage honors usedCursor on page 2+ default page:1 responses and returns cleanly for empty Workers', () => {
+    // Cursor pagination page 2+ with Cloudflare default page: 1 and cursor: null finishes cleanly when usedCursor=true
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 2,
+          totalCount: 35,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 35,
+        maxPages: 10,
+        usedCursor: true,
+      }),
+    ).toEqual({ hasMore: false });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 35,
+        maxPages: 10,
+        usedCursor: true,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Contrast: usedCursor=false still rejects page mismatch
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 2,
+          totalCount: 35,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 35,
+        maxPages: 10,
+        usedCursor: false,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'PAGE_NUMBER_MISMATCH' });
+
+    // usedCursor=true still enforces TOTAL_COUNT_MISMATCH on final page
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 2,
+          totalCount: 35,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 30,
+        maxPages: 10,
+        usedCursor: true,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    // Brand-new empty Worker (totalCount: 0, fetchedCount: 0) stops cleanly even when totalPages: 0 or page differs
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 0,
+          perPage: 20,
+          totalPages: 0,
+          totalCount: 0,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: false });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 0,
+          totalCount: 0,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 0,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Contrast: non-zero totalCount with 0 fetched still fails with TOTAL_COUNT_MISMATCH
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: 0,
+          totalCount: 1,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 10,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+  });
+});
+
+describe('Cross-page data integrity', () => {
+  it('decideNextCloudflarePage enforces cross-page result_info presence, monotonic totals, omitted total fallback, and cursor termination count completeness', () => {
+    // Anomaly 1: page 2 drops result_info -> RESULT_INFO_DROPPED
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: null,
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'RESULT_INFO_DROPPED' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: null,
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: false,
+        expectedTotalPages: 3,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'RESULT_INFO_DROPPED' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: null,
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: false,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'RESULT_INFO_DROPPED' });
+
+    // Contrast boundary: null result_info when hadResultInfo=false and expectations already met stops cleanly
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: null,
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: false,
+        expectedTotalPages: 2,
+        expectedTotalCount: 20,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Anomaly 2: page 2 omits total_pages/total_count while expectedTotalPages=3 / expectedTotalCount=21 -> continues to page 3
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: true, nextPage: 3 });
+
+    // Page 3 omitting totals still checks targetTotalCount=21 on final page
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 10,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 10,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 21,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Count-only omission (expectedTotalPages=null, expectedTotalCount=21) still continues to page 3
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: null,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: true, nextPage: 3 });
+
+    // Anomaly 3: shrinking total_pages (3->2) or total_count (21->20) fails closed even if cursor is present
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: 2,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_PAGES_SHRANK' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: 2,
+          totalCount: 21,
+          cursor: 'next-cursor',
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_PAGES_SHRANK' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: 3,
+          totalCount: 20,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_SHRANK' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: 3,
+          totalCount: 0,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 0,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_SHRANK' });
+
+    // Monotonic equality and growth remain allowed, and grown targetTotalCount is enforced on final page
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: 3,
+          totalCount: 25,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 2,
+        expectedTotalCount: 20,
+      }),
+    ).toEqual({ hasMore: true, nextPage: 3 });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: 2,
+          totalCount: 25,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 2,
+        expectedTotalCount: 20,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    // Zero boundary expectations (0 is valid, not INVALID_PAGINATION_INPUT)
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 10,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 10,
+        expectedTotalPages: 0,
+        expectedTotalCount: 0,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Cursor pagination terminating (cursor: null) while fetchedCount < targetTotalCount fails closed with TOTAL_COUNT_MISMATCH
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: null,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 20,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 21,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // Cursor pagination terminating (cursor: null) while currentPage < targetTotalPages fails closed with TOTAL_PAGES_MISMATCH
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 10,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_PAGES_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 10,
+          totalPages: 3,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_PAGES_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 10,
+          totalPages: null,
+          totalCount: null,
+          cursor: null,
+        },
+        currentPage: 2,
+        fetchedCount: 20,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+        expectedTotalPages: 2,
+      }),
+    ).toEqual({ hasMore: false });
+
+    // targetTotalCount=0 & fetchedCount=0 must NOT silently mask page mismatch or remaining expectedTotalPages
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 2,
+          perPage: 10,
+          totalPages: null,
+          totalCount: 0,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 2,
+        expectedTotalCount: null,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'PAGE_NUMBER_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 10,
+          totalPages: null,
+          totalCount: 0,
+          cursor: null,
+        },
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+        expectedTotalPages: 2,
+        expectedTotalCount: null,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_PAGES_MISMATCH' });
+
+    // Invalid cross-page expectations fail closed
+    for (const badInput of [
+      {
+        resultInfo: null,
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 5,
+        expectedTotalPages: -1,
+      },
+      {
+        resultInfo: null,
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 5,
+        expectedTotalCount: -1,
+      },
+      {
+        resultInfo: null,
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 5,
+        expectedTotalPages: 1.5,
+      },
+      {
+        resultInfo: null,
+        currentPage: 1,
+        fetchedCount: 0,
+        maxPages: 5,
+        expectedTotalCount: 1.5,
+      },
+    ]) {
+      expect(
+        decideNextCloudflarePage(badInput),
+        JSON.stringify(badInput),
+      ).toEqual({
+        hasMore: false,
+        incompleteReason: 'INVALID_PAGINATION_INPUT',
+      });
+    }
+
+    expect(() =>
+      parseCloudflareApiPage(
+        {
+          success: true,
+          result: { deployments: [{ id: 'd1' }, { id: 'd2' }] },
+          result_info: { page: 2, per_page: 10, count: 10, total_pages: 3 },
+        },
+        'deployments',
+      ),
+    ).toThrow(/result_info\.count \(10\) と配列件数 \(2\) が一致しません/);
+
+    expect(
+      parseCloudflareApiPage(
+        {
+          success: true,
+          result: { deployments: [{ id: 'd1' }, { id: 'd2' }] },
+          result_info: { page: 2, per_page: 10, count: 2, total_pages: 3 },
+        },
+        'deployments',
+      ).resultInfo,
+    ).toEqual({
+      page: 2,
+      perPage: 10,
+      count: 2,
+      totalPages: 3,
+      totalCount: null,
+      cursor: null,
+    });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 10,
+          count: 2,
+          totalPages: 3,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 22,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalPages: 3,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 1,
+          perPage: 10,
+          count: 2,
+          totalPages: null,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 22,
+        maxPages: 10,
+        usedCursor: true,
+        hadResultInfo: true,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+
+    expect(
+      decideNextCloudflarePage({
+        resultInfo: {
+          page: 3,
+          perPage: 10,
+          count: 2,
+          totalPages: null,
+          totalCount: 21,
+          cursor: null,
+        },
+        currentPage: 3,
+        fetchedCount: 22,
+        maxPages: 10,
+        hadResultInfo: true,
+        expectedTotalCount: 21,
+      }),
+    ).toEqual({ hasMore: false, incompleteReason: 'TOTAL_COUNT_MISMATCH' });
+  });
+});
+
+describe('Manual operation input guards', () => {
+  const liveState = makeLiveState(SHA_A);
+  const versionId = liveState.lastDeployed?.cfVersionId ?? '';
+
+  it.each([
+    { targetSha: 'invalid', rollbackVersionId: versionId },
+    { targetSha: SHA_A, rollbackVersionId: '' },
+    { targetSha: SHA_A, rollbackVersionId: '  ' },
+  ])('rejects malformed rollback input %j before matching history', (input) => {
+    expect(
+      validateRollbackTarget({
+        liveState,
+        ...input,
+        cfVersions: [{ id: versionId }],
+      }),
+    ).toEqual({ ok: false, reason: 'INVALID_ROLLBACK_INPUT' });
+  });
+
+  const override = {
+    deploymentId: 50,
+    recoveryAction: 'INDETERMINATE',
+    confirmNotDeployed: true,
+    targetDeploymentId: 50,
+    reason: 'Cloudflare confirmed',
+    cfApiError: false,
+  };
+  it.each(['', ' ', '\n\t'])(
+    'requires an audit reason for destructive reconcile (%j)',
+    (reason) => {
+      expect(evaluateManualReconcileOverride({ ...override, reason })).toEqual({
+        allowed: false,
+        reason: 'OVERRIDE_REASON_REQUIRED',
+      });
+    },
+  );
+  it('allows reconcile when all inputs are valid', () => {
+    expect(evaluateManualReconcileOverride(override)).toEqual({
+      allowed: true,
+      reason: 'OK',
+    });
+  });
+  it.each([
+    [{ confirmNotDeployed: false }, 'CONFIRM_NOT_SET'],
+    [{ cfApiError: true }, 'CF_API_ERROR'],
+    [{ targetDeploymentId: null }, 'TARGET_DEPLOYMENT_ID_MISMATCH'],
+    [{ targetDeploymentId: 50.1 }, 'TARGET_DEPLOYMENT_ID_MISMATCH'],
+    [{ recoveryAction: 'BACKFILL_SUCCESS' }, 'OVERRIDE_NOT_APPLICABLE'],
+  ])('rejects invalid reconcile input %j', (input, reason) => {
+    expect(evaluateManualReconcileOverride({ ...override, ...input })).toEqual({
+      allowed: false,
+      reason,
+    });
   });
 });

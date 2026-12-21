@@ -1,0 +1,618 @@
+---
+import { Code } from 'astro-expressive-code/components';
+import BaseLayout from '../layouts/BaseLayout.astro';
+
+const requestSnippet = `import { describe, test } from '@e2e-dev/web';
+import { expect } from 'e2e';
+
+describe('todos seeded by API', () => {
+  test('API でデータ作成して一覧を検証する', async ({ request, browser, screen, app }) => {
+    // request はブラウザの cookie を送らない。先にページを開いて sid を読み、ヘッダーで渡す
+    await app.open('/todos');
+    await screen.getByRole('status').filter({ hasText: /^0 remaining$/ }).waitFor();
+    const sid = (await browser.cookies('/api/todos')).find((cookie) => cookie.name === 'sid')?.value;
+    if (!sid) throw new Error('sid cookie is missing');
+
+    const res = await request.post('/api/todos', {
+      headers: { 'X-Session-Id': sid },
+      json: { title: 'リリース確認' },
+    });
+    if (res.status < 200 || res.status >= 300) throw new Error(\`POST /api/todos failed with \${res.status}\`);
+
+    await app.open('/todos');
+
+    await expect(screen.getByRole('list', 'Todos').getByRole('checkbox', 'リリース確認')).toBeVisible();
+  });
+});`;
+
+const fixturesModuleSnippet = `import { test as base } from '@e2e-dev/web';
+
+// テストスコープのフィクスチャは第 1 型引数、worker フィクスチャは第 2 型引数へ定義（worker フィクスチャは共有モジュールへ分ける）
+export const test = base.extend<{ seed: void }, { apiToken: string }>({
+  apiToken: [
+    async ({}, use) => {
+      await use('token-from-worker');
+    },
+    { scope: 'worker' },
+  ],
+  seed: [
+    async ({ app, screen, browser, request }, use) => {
+      // base.step は test.step と同じ。準備をステップにまとめ、use() はステップの外で呼ぶ（中で呼ぶと STEP_NOT_AWAITED）
+      await base.step('Reset the todos', async () => {
+        // sid cookie はページが最初に API を呼んだ後に付くので、残件数の表示を待ってから読む
+        await app.open('/todos');
+        await screen.getByRole('status').filter({ hasText: /^0 remaining$/ }).waitFor();
+        const sid = (await browser.cookies('/api/todos')).find((cookie) => cookie.name === 'sid')?.value;
+        if (!sid) throw new Error('sid cookie is missing');
+        // request は cookie を送らないので、ブラウザの sid をヘッダーで渡す
+        const reset = await request.post('/api/reset', { headers: { 'X-Session-Id': sid } });
+        if (reset.status !== 204) throw new Error(\`POST /api/reset failed with \${reset.status}\`);
+      });
+      await use();
+    },
+    { auto: true },
+  ],
+});`;
+
+const fixtureTestSnippet = `import { expect } from 'e2e';
+import { test } from './fixtures';
+
+test.describe('todos', { platforms: ['web'] }, () => {
+  test('runs only on web', async ({ app, screen }) => {
+    // await test.step で手順に名前を付ける。入れ子にするとレポートで階層になる
+    await test.step('Add a todo', async () => {
+      await app.open('/todos');
+      await test.step('Submit the form', async () => {
+        await screen.getByLabel('New todo').fill('Check release');
+        await screen.getByRole('button', 'Add').tap();
+      });
+    });
+
+    await expect(screen.getByRole('status')).toHaveText('1 remaining');
+  });
+});`;
+
+const reporterSnippet = `import { htmlReporter } from '@e2e-dev/html-reporter';
+import { web } from '@e2e-dev/web';
+import { defineConfig } from 'e2e';
+import { junit } from 'e2e/reporters';
+
+export default defineConfig({
+  tests: ['tests/**/*.e2e.ts'],
+  targets: [
+    {
+      engine: web(),
+      app: { url: 'https://testing-sandbox.rymetry.workers.dev/' },
+    },
+  ],
+  reporters: [
+    'list',
+    junit({ outputFile: 'reports/junit.xml' }),
+    htmlReporter(),
+  ],
+});`;
+
+const tocItems = [
+  { id: 'locators', label: 'ロケータ優先順' },
+  { id: 'expect', label: 'expect マッチャー' },
+  { id: 'request', label: 'request・ネットワーク' },
+  { id: 'agent', label: 'AI Agent API' },
+  { id: 'cli', label: 'CLI・ステップ実行' },
+  { id: 'reporters', label: 'フィクスチャ・test.step・設定' },
+];
+---
+
+<BaseLayout
+  title="リファレンス"
+  description="e2e のロケータ優先順、expect マッチャー、request フィクスチャ、AI Agent API、CLI、レポーター早見表。"
+  isHome={false}
+>
+  <div class="ref-page lab-container">
+    <header class="ref-header">
+      <h1 class="ref-h1">リファレンス</h1>
+      <p class="ref-header-desc">
+        e2e のロケータ優先順、expect マッチャー、request フィクスチャ、AI Agent API、CLI コマンド、設定テンプレートの早見表です。
+      </p>
+    </header>
+
+    <div class="ref-layout">
+      <nav class="ref-toc" aria-label="リファレンス目次" data-pagefind-ignore>
+        <p class="ref-toc-title">このページの目次</p>
+        <ul class="ref-toc-list">
+          {tocItems.map((item) => (
+            <li>
+              <a href={`#${item.id}`} class="ref-toc-link">{item.label}</a>
+            </li>
+          ))}
+        </ul>
+      </nav>
+
+      <div class="ref-sections">
+        <!-- 1. Locators -->
+        <section id="locators" class="ref-section">
+          <h2 class="lab-heading">ロケータ優先順と操作 API</h2>
+          <p class="ref-lead">
+            アクセシビリティ属性に基づくロケータを優先すると、DOM 構造や CSS クラス変更に強いテストになります（詳細は
+            <a href="/chapters/02-locators/" class="lab-link">第 02 章</a>）。
+          </p>
+
+          <div class="table-wrap">
+            <table class="ref-table">
+              <thead>
+                <tr>
+                  <th>優先度</th>
+                  <th>API</th>
+                  <th>用途とポイント</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono-accent">1</td>
+                  <td class="mono-cell">screen.getByRole(role, name)</td>
+                  <td>ボタン・リンク・見出し・チェックボックスなど最優先で使用</td>
+                </tr>
+                <tr>
+                  <td class="mono-accent">2</td>
+                  <td class="mono-cell">screen.getByLabel(text)</td>
+                  <td>ラベルと紐づくフォーム入力欄の取得</td>
+                </tr>
+                <tr>
+                  <td class="mono-accent">3</td>
+                  <td class="mono-cell">screen.getByPlaceholder(text)</td>
+                  <td>ラベルがない検索欄などのフォールバック</td>
+                </tr>
+                <tr>
+                  <td class="mono-accent">4</td>
+                  <td class="mono-cell">screen.getByText(text)</td>
+                  <td>見出しや本文テキストの表示確認</td>
+                </tr>
+                <tr>
+                  <td class="mono-accent">5</td>
+                  <td class="mono-cell">screen.getByTestId(id)</td>
+                  <td>動的な表示文言で一意指定しにくい要素の最終手段</td>
+                </tr>
+                <tr>
+                  <td class="mono-muted">操作拡張</td>
+                  <td class="mono-cell">locator.blur() / tap(&#123; count &#125;) / setInputFiles(&#123; name, mimeType, buffer &#125;)</td>
+                  <td>フォーカス解除、連続タップ、インメモリファイル送信</td>
+                </tr>
+                <tr>
+                  <td class="mono-muted">スクロール</td>
+                  <td class="mono-cell">screen.scrollTo(edge) / locator.scrollTo(edge)</td>
+                  <td>ページ全体、またはページの中の一覧を端（top / bottom / left / right）までスクロール</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 2. expect -->
+        <section id="expect" class="ref-section">
+          <h2 class="lab-heading">主要 expect マッチャー</h2>
+          <p class="ref-lead">
+            <code>expect(locator)</code> のマッチャーは条件を満たすまで自動リトライします（詳細は
+            <a href="/chapters/03-expect/" class="lab-link">第 03 章</a>）。
+          </p>
+
+          <div class="table-wrap">
+            <table class="ref-table">
+              <thead>
+                <tr>
+                  <th>マッチャー</th>
+                  <th>検証内容</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono-cell">toBeVisible() / toBeHidden()</td>
+                  <td>要素の表示・非表示状態</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">toHaveText() / toContainText()</td>
+                  <td>完全一致または部分一致テキスト</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">toHaveValue() / toBeChecked() / toBeEnabled() / toBeDisabled()</td>
+                  <td>入力値（ARIA ウィジェット含む）・チェック・活性 / 非活性状態</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">toHaveCount(n) / toBeEmpty()</td>
+                  <td>要素件数、および入力欄やコンテナが空であること</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">toBeInViewport(&#123; ratio &#125;)</td>
+                  <td>指定割合以上がビューポート内に収まっていること</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">expect(response).toBeOK()</td>
+                  <td>request フィクスチャ応答が 2xx であること</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">expect(fn).toPass() / expect.poll(fn, &#123; intervals &#125;)</td>
+                  <td>複数検証ブロックや非同期値のポーリングリトライ</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 3. request & browser -->
+        <section id="request" class="ref-section">
+          <h2 class="lab-heading">request フィクスチャとブラウザ制御</h2>
+          <p class="ref-lead">
+            テストランナーで標準提供される <code>request</code> フィクスチャ（<a href="/chapters/10-api-testing/" class="lab-link">第 10 章</a>）に加え、ブラウザ制御（<a href="/chapters/05-app-and-browser/" class="lab-link">第 05 章</a>）、外部サービス連携（<a href="/chapters/15-services/" class="lab-link">第 15 章</a>）、<code>@e2e-dev/core</code> のマルチセッション・単体自動化（<a href="/chapters/16-core-and-multi-session/" class="lab-link">第 16 章</a>）をまとめています。なお、自作フィクスチャに <code>request</code> という名前を付けると組み込みの <code>request</code> を拡張・置換します（型は変えられません）。アプリ固有のラッパーには <code>api</code> など別の名前を付けてください。
+          </p>
+
+          <Code code={requestSnippet} lang="ts" title="request フィクスチャと cookies()" />
+
+          <div class="table-wrap">
+            <table class="ref-table">
+              <thead>
+                <tr>
+                  <th>API</th>
+                  <th>役割</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono-cell">request.get / post / put / patch / delete / head / fetch</td>
+                  <td>app.url 基準の相対パス解決・json オプション・actionTimeout・レポート記録に対応</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">defineService / services</td>
+                  <td>アプリが呼ぶメール API などの依存を実行前に起動し、テストから services フィクスチャで使う（第 15 章）</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">launch(web(), &#123; app &#125;) / host.newSession()</td>
+                  <td>@e2e-dev/core と @e2e-dev/web/engine でテスト内の第 2 セッション（レポート上は launch-1）やランナーなしの単体自動化を起動。状態の暗号化保存は SessionState、エラー判定は isE2EError（第 16 章）</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">browser.cookies(urls?)</td>
+                  <td>URL 指定で Cookie を取得。request はブラウザの cookie を送らないので、値をヘッダーで渡す</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">browser.setNetwork('offline' | 'online')</td>
+                  <td>オフライン障害や再接続時の UI 挙動を検証</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">browser.route / waitForResponse / waitForRequest / waitForURL</td>
+                  <td>Playwright 互換 URL glob（? はリテラル、&#123;a,b&#125; 展開、相対パスは app.url 解決）</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">browser.waitForRequest(pattern | predicate)</td>
+                  <td>操作前に Promise.all で登録し、応答を待たずに WebRequest を返す</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">PageResponse.request</td>
+                  <td>waitForResponse が返したレスポンスに対応するリクエスト（WebRequest）を読む</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">browser.clock.install / pauseAt</td>
+                  <td>app.open 前に install(&#123; time &#125;) で偽の時計を入れ、pauseAt で止めてタイマーを手動制御</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">browser.clock.runFor / fastForward</td>
+                  <td>runFor は途中で期限が来たタイマーをすべて発火、fastForward は先へ飛んで各タイマーを最大 1 回だけ発火</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">browser.clock.resume / setFixedTime</td>
+                  <td>resume は止めた時計を実時間で進め直し、setFixedTime は Date.now() と new Date() を固定（タイマーは動き続ける）</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 4. AI Agent -->
+        <section id="agent" class="ref-section">
+          <h2 class="lab-heading">AI Agent API とリプレイキャッシュ</h2>
+          <p class="ref-lead">
+            <code>agent.act</code> の手順は、操作後に観測可能な画面や URL の変化があり、かつ後に続く確認（locator の expect や agent.assert など）が通った試行の終わりにキャッシュへ記録されます（変化の無いステップは <code>no-change</code> となり保存されません）。次回の実行で記録が画面に一致すると、モデルを呼ばずに再生できます。assert / waitFor / extract は毎回モデルを呼びます。ランナーなしの単体セッションでも、<code>createAgent</code> で同じ操作とリプレイキャッシュを使えます（詳細は
+            <a href="/chapters/06-agent-steps/" class="lab-link">第 06 章</a>・
+            <a href="/chapters/07-replay-cache/" class="lab-link">第 07 章</a>・
+            <a href="/chapters/16-core-and-multi-session/" class="lab-link">第 16 章</a>）。
+          </p>
+
+          <div class="table-wrap">
+            <table class="ref-table">
+              <thead>
+                <tr>
+                  <th>メソッド / フラグ</th>
+                  <th>用途</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono-agent">agent.act(instruction)</td>
+                  <td>自然言語で操作を実行し、観測可能な変化と後続の確認が通れば手順をリプレイキャッシュへ保存</td>
+                </tr>
+                <tr>
+                  <td class="mono-agent">agent.assert(condition)</td>
+                  <td>画面状態を自然言語で検証（曖昧な場合は ASSERTION_INCONCLUSIVE）</td>
+                </tr>
+                <tr>
+                  <td class="mono-agent">agent.waitFor(condition)</td>
+                  <td>目的の画面状態になるまで待機</td>
+                </tr>
+                <tr>
+                  <td class="mono-agent">agent.extract(prompt, &#123; schema &#125;)</td>
+                  <td>画面から値を読み取り、指定したスキーマで検証して返す</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">--strict-cache / --no-cache</td>
+                  <td>壊れたキャッシュを REPLAY_STALE で即失敗させる（CI 向け）、またはキャッシュを使わず再推論（削除は e2e cache clear）</td>
+                </tr>
+                <tr>
+                  <td class="mono-agent">createAgent(session, &#123; model, cache &#125;)</td>
+                  <td>@e2e-dev/core/agent で単体セッションに agent を載せ、cacheKey 付きで act を記録・再生（第 16 章）</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 5. CLI & Step Debugging -->
+        <section id="cli" class="ref-section">
+          <h2 class="lab-heading">CLI コマンドとステップ実行デバッグ</h2>
+          <p class="ref-lead">
+            対話ステップ実行・HTML レポート閲覧やシャード統合・PR 差分ベースの自動探索を CLI から直接呼び出せます（詳細は
+            <a href="/chapters/08-debugging/" class="lab-link">第 08 章</a>・
+            <a href="/chapters/12-ci-and-reporters/" class="lab-link">第 12 章</a>・
+            <a href="/chapters/13-explore/" class="lab-link">第 13 章</a>）。
+          </p>
+
+          <div class="table-wrap">
+            <table class="ref-table">
+              <thead>
+                <tr>
+                  <th>コマンド / フラグ</th>
+                  <th>説明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono-cell">npx e2e run [path]</td>
+                  <td>テストを実行。複数レポーター併用（--reporter list,json）に対応</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">npx e2e run --step</td>
+                  <td>1 ステップずつ一時停止（TTY キー: Enter / s / l / n / a / q、非 TTY: --step next|rest|stop）</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">await screen.pause()</td>
+                  <td>任意箇所で一時停止。MCP open_session &#123; attach &#125; で接続可能</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">npx e2e report</td>
+                  <td>@e2e-dev/html-reporter が生成した HTML レポートをブラウザで開く</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">npx e2e merge-reports .e2e/shard-* --output .e2e/merged</td>
+                  <td>--shard で分けた全シャードの出力を 1 つのレポートに統合（0 件のシャードを含め 1 つでも欠けると終了コード 2）</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">npx e2e explore --changed-since origin/main</td>
+                  <td>コミットメッセージと差分（pull_request ジョブでは PR のタイトル・本文も）を踏まえて影響範囲を自律探索</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">npx e2e login &lt;provider&gt;</td>
+                  <td>openai / github-copilot / opencode-console / spacexsi のサブスクリプション認証</td>
+                </tr>
+                <tr>
+                  <td class="mono-cell">npx e2e mcp</td>
+                  <td>コーディングエージェント向け MCP サーバーを起動（open_session / tools / call / close_session。run_code は call 経由）</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 6. Reporters & Fixtures -->
+        <section id="reporters" class="ref-section">
+          <h2 class="lab-heading">フィクスチャ・test.step・プラットフォーム指定・レポーター</h2>
+          <p class="ref-lead">
+            フィクスチャは遅延評価され、<code>requires</code> の代わりに <code>&#123; platforms: ['web'] &#125;</code> を指定します。手順は <code>await test.step(title, fn)</code> で名前を付けて入れ子にでき、フィクスチャでは <code>use()</code> をステップの外で呼びます（詳細は
+            <a href="/chapters/04-test-structure/" class="lab-link">第 04 章</a>・
+            <a href="/chapters/12-ci-and-reporters/" class="lab-link">第 12 章</a>）。
+          </p>
+
+          <div class="code-grid">
+            <Code code={fixturesModuleSnippet} lang="ts" title="tests/fixtures.ts" />
+            <Code code={fixtureTestSnippet} lang="ts" title="tests/todos.e2e.ts" />
+            <Code code={reporterSnippet} lang="ts" title="レポーター設定（list / dot / line / json / junit / markdown / ctrf / htmlReporter）" />
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+</BaseLayout>
+
+<style>
+  .ref-page {
+    padding-top: 2rem;
+    padding-bottom: 3rem;
+  }
+
+  .ref-header {
+    margin-bottom: 1.75rem;
+  }
+
+  .ref-h1 {
+    margin: 0 0 0.5rem;
+    font-size: clamp(1.75rem, 3.2vw, 2.25rem);
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.025em;
+    color: var(--text-primary);
+  }
+
+  .ref-header-desc {
+    margin: 0;
+    max-width: 65ch;
+    color: var(--text-muted);
+  }
+
+  .ref-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2rem;
+  }
+
+  .ref-toc {
+    padding-block: 0.75rem;
+    border-top: 1px solid var(--border-hairline);
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .ref-toc-title {
+    display: none;
+    margin: 0 0 0.75rem;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .ref-toc-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.25rem;
+  }
+
+  .ref-toc-link {
+    display: inline-block;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--text-muted);
+    text-decoration: none;
+    transition: color 160ms var(--ease-precision);
+  }
+
+  .ref-toc-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .ref-sections {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3.25rem;
+  }
+
+  .ref-section {
+    scroll-margin-top: 5rem;
+  }
+
+  .ref-section h2 {
+    margin: 0 0 0.625rem;
+  }
+
+  .ref-lead {
+    margin: 0 0 1.25rem;
+    max-width: 65ch;
+    color: var(--text-muted);
+  }
+
+  .ref-lead code {
+    font-size: var(--text-sm);
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 3px;
+    padding: 0.1rem 0.35rem;
+    color: var(--text-primary);
+  }
+
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-top: 1px solid var(--border-hairline);
+    margin-top: 1rem;
+  }
+
+  .ref-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--text-sm);
+    line-height: 1.6;
+  }
+
+  .ref-table thead {
+    background-color: var(--bg-surface);
+  }
+
+  .ref-table th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--text-primary);
+    padding: 0.75rem;
+    border-bottom: 1px solid var(--border-hairline);
+    white-space: nowrap;
+  }
+
+  .ref-table td {
+    padding: 0.75rem;
+    border-bottom: 1px solid var(--border-hairline);
+    vertical-align: top;
+    color: var(--text-primary);
+  }
+
+  .mono-cell {
+    font-family: var(--font-mono);
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .mono-accent {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: var(--accent) !important;
+  }
+
+  .mono-agent {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--semantic-agent) !important;
+  }
+
+  .mono-muted {
+    font-family: var(--font-mono);
+    color: var(--text-muted) !important;
+  }
+
+  .code-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+    margin-top: 1rem;
+  }
+
+  @media (min-width: 1024px) {
+    .ref-layout {
+      grid-template-columns: 220px minmax(0, 1fr);
+      gap: 2.5rem;
+      align-items: start;
+    }
+
+    .ref-toc {
+      position: sticky;
+      top: 5rem;
+      padding: 0 1.25rem 0 0;
+      border-top: 0;
+      border-bottom: 0;
+      border-right: 1px solid var(--border-hairline);
+    }
+
+    .ref-toc-title {
+      display: block;
+    }
+
+    .ref-toc-list {
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+  }
+</style>

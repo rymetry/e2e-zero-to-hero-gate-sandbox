@@ -1,0 +1,309 @@
+name: Deploy Production (Manual Operations)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '例外操作種別'
+        type: choice
+        required: true
+        options:
+          - catch-up
+          - early-deploy
+          - rollback
+          - seed-baseline
+          - reconcile
+      target_sha:
+        description: '対象 SHA（40 桁。例外復旧は現在稼働 SHA。catch-up/early-deploy 空欄時は main HEAD、rollback/seed-baseline は必須）'
+        type: string
+        required: false
+        default: ''
+      rollback_version_id:
+        description: 'rollback 時の復帰先 Cloudflare Worker Version ID'
+        type: string
+        required: false
+        default: ''
+      cf_deployed_at:
+        description: 'seed-baseline・例外復旧時の Cloudflare 実配信時刻（ISO 8601 UTC）'
+        type: string
+        required: false
+        default: ''
+      cf_version_id:
+        description: 'seed-baseline・例外復旧時の Cloudflare Worker Version ID'
+        type: string
+        required: false
+        default: ''
+      cf_deployment_id:
+        description: 'seed-baseline・例外復旧時の Cloudflare Deployment ID'
+        type: string
+        required: false
+        default: ''
+      legacy_baseline_build_id:
+        description: '旧版の build-info.json 未提供時のみ、移行時に SHA と実配信を照合した Workers Builds ID'
+        type: string
+        required: false
+        default: ''
+      reason:
+        description: '実行理由（catch-up / early-deploy / rollback で必須。手動 reconcile と旧版 seed-baseline は確認根拠を含める）'
+        type: string
+        required: false
+        default: ''
+      confirm_not_deployed_on_cloudflare:
+        description: 'reconcile 時、Cloudflare 実環境で未配信を人間が確認済みの場合のみ true'
+        type: boolean
+        required: false
+        default: false
+      recovery_kind:
+        description: 'reconcile の復旧方法。通常は standard。例外は保留中に対象 ID、理由、稼働 SHA と Cloudflare 各値を指定'
+        type: choice
+        required: false
+        default: standard
+        options:
+          - standard
+          - exclude-failed
+          - missing-run
+          - duplicate
+      target_deployment_id:
+        description: 'reconcile で未成立の基準登録または未配信を解消する単一 GitHub Deployment ID'
+        type: string
+        required: false
+        default: ''
+
+permissions: {}
+
+jobs:
+  verify-and-build:
+    if: github.ref == 'refs/heads/main' && (inputs.mode == 'catch-up' || inputs.mode == 'early-deploy')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
+      deployments: read
+    outputs:
+      should_deploy: ${{ steps.gate.outputs.should_deploy }}
+      target_sha: ${{ steps.gate.outputs.target_sha }}
+      deploy_mode: ${{ steps.gate.outputs.deploy_mode }}
+      deploy_request_id: ${{ steps.gate.outputs.deploy_request_id }}
+      base_deployed_sha: ${{ steps.gate.outputs.base_deployed_sha }}
+      base_deployment_id: ${{ steps.gate.outputs.base_deployment_id }}
+      hold_event_id: ${{ steps.gate.outputs.hold_event_id }}
+      pre_release_decision: ${{ steps.gate.outputs.pre_release_decision }}
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - name: Checkout trusted main scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          path: .gate
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Validate manual deploy preconditions
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DEPLOY_MODE: ${{ inputs.mode }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+          DEPLOY_REASON: ${{ inputs.reason }}
+          GIT_CWD: .gate
+          RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+          RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+          SITE_URL: ${{ vars.SITE_URL }}
+        run: |
+          set -euo pipefail
+          node .gate/scripts/deploy-production.mjs verify-and-build
+
+      - name: Checkout pinned target SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.gate.outputs.target_sha }}
+          path: .target
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: .target/package.json
+          cache: true
+          cache_dependency_path: .target/pnpm-lock.yaml
+
+      - name: Verify and build pinned target SHA without production secrets
+        working-directory: .target
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          BUILD_GIT_SHA: ${{ steps.gate.outputs.target_sha }}
+          DEPLOY_REQUEST_ID: ${{ steps.gate.outputs.deploy_request_id }}
+        run: |
+          set -euo pipefail
+          bash .agents/hooks/self-test.sh
+          pnpm install --frozen-lockfile
+          bash .github/scripts/sync-skills.sh --check
+          pnpm check
+          pnpm test
+          pnpm build
+
+      - name: Write artifact manifest and SHA-256
+        id: manifest
+        env:
+          DIST_DIR: deploy-artifact/dist
+          MANIFEST_OUT: deploy-artifact/deploy-manifest.json
+          WRANGLER_CONFIG: .target/wrangler.jsonc
+          TARGET_SHA: ${{ steps.gate.outputs.target_sha }}
+          DEPLOY_MODE: ${{ steps.gate.outputs.deploy_mode }}
+          DEPLOY_REQUEST_ID: ${{ steps.gate.outputs.deploy_request_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p deploy-artifact
+          cp -R .target/dist deploy-artifact/dist
+          node .gate/scripts/deploy-production.mjs write-artifact-manifest
+
+      - name: Upload verified build bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-manual-bundle-${{ github.run_id }}
+          path: deploy-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: verify-and-build
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      !cancelled() &&
+      (
+        ((inputs.mode == 'catch-up' || inputs.mode == 'early-deploy') &&
+         needs.verify-and-build.result == 'success' &&
+         needs.verify-and-build.outputs.should_deploy == 'true') ||
+        inputs.mode == 'rollback' ||
+        inputs.mode == 'seed-baseline' ||
+        inputs.mode == 'reconcile'
+      )
+    runs-on: ubuntu-latest
+    environment:
+      name: production-manual
+      deployment: false
+    concurrency:
+      group: production-deploy
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      actions: read
+      deployments: write
+    outputs:
+      outcome: ${{ steps.execute.outputs.outcome }}
+    steps:
+      - name: Checkout trusted main deploy scripts and isolated Wrangler lockfile
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          path: .gate
+          persist-credentials: false
+
+      - name: Download verified build bundle
+        if: inputs.mode == 'catch-up' || inputs.mode == 'early-deploy'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-manual-bundle-${{ github.run_id }}
+          path: deploy-bundle
+
+      - name: Set up pnpm
+        if: inputs.mode == 'catch-up' || inputs.mode == 'early-deploy' || inputs.mode == 'rollback'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: .gate/package.json
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+
+      - name: Install isolated deploy-only Wrangler without lifecycle scripts
+        if: inputs.mode == 'catch-up' || inputs.mode == 'early-deploy' || inputs.mode == 'rollback'
+        run: |
+          set -euo pipefail
+          pnpm --dir .gate/.github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+
+      - name: Execute approved manual production operation
+        id: execute
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
+          RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+          MODE: ${{ inputs.mode }}
+          TARGET_SHA: ${{ needs.verify-and-build.outputs.target_sha || inputs.target_sha }}
+          DEPLOY_MODE: ${{ needs.verify-and-build.outputs.deploy_mode || inputs.mode }}
+          DEPLOY_REQUEST_ID: ${{ needs.verify-and-build.outputs.deploy_request_id }}
+          BASE_DEPLOYED_SHA: ${{ needs.verify-and-build.outputs.base_deployed_sha }}
+          BASE_DEPLOYMENT_ID: ${{ needs.verify-and-build.outputs.base_deployment_id }}
+          EXPECTED_HOLD_EVENT_ID: ${{ needs.verify-and-build.outputs.hold_event_id }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.verify-and-build.outputs.manifest_sha256 }}
+          PRE_RELEASE_DECISION: ${{ needs.verify-and-build.outputs.pre_release_decision }}
+          ROLLBACK_VERSION_ID: ${{ inputs.rollback_version_id }}
+          CF_DEPLOYED_AT: ${{ inputs.cf_deployed_at }}
+          CF_VERSION_ID: ${{ inputs.cf_version_id }}
+          CF_DEPLOYMENT_ID: ${{ inputs.cf_deployment_id }}
+          LEGACY_BASELINE_BUILD_ID: ${{ inputs.legacy_baseline_build_id }}
+          DEPLOY_REASON: ${{ inputs.reason }}
+          CONFIRM_NOT_DEPLOYED_ON_CLOUDFLARE: ${{ inputs.confirm_not_deployed_on_cloudflare }}
+          RECOVERY_KIND: ${{ inputs.recovery_kind }}
+          TARGET_DEPLOYMENT_ID: ${{ inputs.target_deployment_id }}
+          BUNDLE_DIR: deploy-bundle
+          SITE_URL: ${{ vars.SITE_URL }}
+          SELF_JOB_NAME: deploy
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            catch-up|early-deploy)
+              node .gate/scripts/deploy-production.mjs deploy
+              ;;
+            rollback)
+              node .gate/scripts/deploy-production.mjs rollback
+              ;;
+            seed-baseline)
+              node .gate/scripts/deploy-production.mjs seed-baseline
+              ;;
+            reconcile)
+              node .gate/scripts/deploy-production.mjs reconcile
+              ;;
+            *)
+              echo "Unsupported mode: $MODE" >&2
+              exit 1
+              ;;
+          esac
+
+  notify-post-deploy:
+    needs: deploy
+    if: >-
+      needs.deploy.result == 'success' &&
+      (needs.deploy.outputs.outcome == 'success' ||
+       needs.deploy.outputs.outcome == 'success_live_unverified') &&
+      inputs.mode != 'seed-baseline'
+    runs-on: ubuntu-latest
+    permissions:
+      deployments: read
+      actions: write
+    steps:
+      - name: Trigger post-deploy Viewpoint 18 reminder workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run post-deploy-reminder.yml --ref main

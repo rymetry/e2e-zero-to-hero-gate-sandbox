@@ -1,0 +1,141 @@
+name: Dependabot Skill Sync
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches: [main]
+
+concurrency:
+  group: dependabot-skill-sync-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  prepare-skill-sync:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_diff: ${{ steps.prepare.outputs.has-diff }}
+      synced_packages: ${{ steps.fetch.outputs.synced-packages }}
+
+    steps:
+      - name: Checkout trusted default branch scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .base
+          sparse-checkout: |
+            /scripts/
+            /.github/scripts/
+            /package.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Fetch Dependabot update metadata
+        id: fetch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node .base/scripts/dependabot-fetch.mjs --pr "$PR_NUMBER" --mode skill-sync
+
+      - name: Checkout PR head (read-only)
+        if: steps.fetch.outputs.has-synced-packages == 'true' && steps.fetch.outputs.npm-files-only == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .pr
+          persist-credentials: false
+
+      - name: Set up pnpm
+        if: steps.fetch.outputs.has-synced-packages == 'true' && steps.fetch.outputs.npm-files-only == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: .base/package.json
+
+      - name: Install dependencies without lifecycle scripts
+        if: steps.fetch.outputs.has-synced-packages == 'true' && steps.fetch.outputs.npm-files-only == 'true'
+        run: pnpm --dir .pr install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+
+      - name: Prepare skill sync bundle
+        id: prepare
+        if: steps.fetch.outputs.has-synced-packages == 'true' && steps.fetch.outputs.npm-files-only == 'true'
+        env:
+          PR_DIR: .pr
+          SYNC_SCRIPT: .base/.github/scripts/sync-skills.sh
+          BUNDLE_OUT: skill-sync-bundle.json
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_PACKAGES: ${{ steps.fetch.outputs.synced-packages }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node .base/scripts/prepare-skill-sync.mjs
+
+      - name: Upload skill sync bundle
+        if: steps.prepare.outputs.has-diff == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: skill-sync-bundle
+          path: skill-sync-bundle.json
+          retention-days: 1
+          if-no-files-found: error
+
+  apply-skill-sync:
+    needs: prepare-skill-sync
+    if: needs.prepare-skill-sync.outputs.has_diff == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+
+    steps:
+      - name: Checkout trusted default branch scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .base
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Download skill sync bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: skill-sync-bundle
+          path: .bundle
+
+      - name: Checkout PR head without running PR code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .pr
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Validate and apply skill sync bundle
+        env:
+          BUNDLE_PATH: .bundle/skill-sync-bundle.json
+          PR_DIR: .pr
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_TARGET_PACKAGES: ${{ needs.prepare-skill-sync.outputs.synced_packages }}
+        run: node .base/scripts/apply-skill-sync.mjs

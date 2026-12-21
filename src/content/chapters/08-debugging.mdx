@@ -1,0 +1,441 @@
+---
+chapterNumber: "08"
+order: 8
+part: "part-1"
+title: "デバッグ"
+summary: "失敗ブロックと trace.md の読み方、--step と screen.pause() によるステップ実行、エラーコード体系、sleep を書かない待ち方を学びます。"
+modelRequirement: "partial"
+estimatedMinutes: 35
+prerequisites:
+  - "第 05 章までを終えていること（5 番の故障例のみ第 06〜07 章とモデル設定が必要）"
+solutionFiles:
+  - filename: "read-the-failure.md"
+    lang: "markdown"
+    sourcePath: "08-debugging/read-the-failure.md"
+  - filename: "fixed.e2e.ts"
+    lang: "ts"
+    sourcePath: "08-debugging/fixed.e2e.ts"
+---
+
+## この章で分かること
+
+- 失敗ブロックの読み方: エラーコード、`expected` / `observed`、行、`❯ at`、`❯ app N errors`、`❯ trace`。
+- `trace.md` の Steps、App log、Screen at failure から**原因の場所**（テスト / ロケータ / アプリ）を切り分ける方法。
+- テスト全体の制限時間切れ（`timed-out` / `TEST_TIMEOUT`）と、そのとき待っていたステップの打ち切り（`cancelled` / `CANCELLED`）の読み分け。
+- **ステップ実行と一時停止**: `e2e run --step`（端末の対話キーと非 TTY コマンド）、`screen.pause()`、停止中テストへの MCP アタッチ（`open_session { attach }`）。
+- 直すときの道具: `file:line`、`--action-timeout`、`--retries 0`、`--last-failed`、`--headed`、`--video`、`--debug`、`--ai-trace`。
+- `sleep` を書かない理由と、代わりに書くもの。
+
+## 前提
+
+- [第 05 章](/chapters/05-app-and-browser/)までを終えていること。第 06〜07 章を飛ばして進める場合も、5 番を除く 1〜4・6 番、ステップ実行（`--step` / `screen.pause()`）、および `--last-failed` までモデルなしで実習できます（5 番のみ第 06〜07 章とモデル設定が必要です）。
+- 作業ディレクトリはハンズオン用プロジェクト `my-e2e-hands-on/` を前提とします。
+
+## 一緒にやってみる
+
+この章は「壊れたテストを読む」練習です。`tests/08-debugging/broken.e2e.ts` に 6 つの壊れたテストを `test.skip`（5・6 番は `skip` オプション）で用意します。1 つずつスキップを外して実行し、失敗ブロックと `trace.md` を読んでから、直した版（ページ下部の「解答例を見る」の `fixed.e2e.ts`）と見比べてください。
+
+ファイルは、1 番のブロック（`import` から始まります）の後に、2〜6 番のブロックを空行 1 つずつはさんでつなげて作ります。出力例の行番号（`:6:3` など）は、この組み立て方での値です。
+
+実行は `--grep` で 1 つだけ選ぶと速いです。
+
+```bash
+npx e2e run tests/08-debugging/broken.e2e.ts --grep "^1\." --action-timeout 5000
+```
+
+`--action-timeout 5000` は、見つからないロケータを 30 秒ではなく 5 秒であきらめさせるオプションです。直している間は付けておきます。
+
+### 1. ロケータが何にも一致しない
+
+```ts title="tests/08-debugging/broken.e2e.ts"
+import { test } from '@e2e-dev/web';
+import { expect } from 'e2e';
+
+test.skip('1. a locator that matches nothing', async ({ app, screen }) => {
+  await app.open('/todos');
+  await screen.getByRole('button', 'Create').tap(); // 画面のボタンは "Add"
+});
+```
+
+```text
+ FAIL  |web| tests/08-debugging/broken.e2e.ts > 1. a locator that matches nothing
+LOCATOR_NOT_FOUND: locator matched no nodes within getByRole("button", name: "Create")
+ ❯ tests/08-debugging/broken.e2e.ts:6:3
+      6|   await screen.getByRole('button', 'Create').tap();
+       |   ^
+ ❯ at https://testing-sandbox.…workers.dev/todos
+ ❯ trace .e2e/results/broken-1-a-locator-that-matches-nothing-…/trace.md
+```
+
+**読み方**: コードは `LOCATOR_NOT_FOUND`、ロケータは `button "Create"` です。`trace.md` の `## Screen at failure` を開くと、画面には `button "Add"` があって `Create` は無いと分かります。近い名前の部品があるときは、失敗ブロックに `❯ on screen #n… button "…"` という候補の行が出ます（第 02 章の `LOCATOR_AMBIGUOUS` で見ました）。
+
+**直し方**: 画面の言葉に合わせます。`fixed.e2e.ts` の 1 番です。
+
+### 2. アプリが到達しない期待
+
+```ts
+test.skip('2. an expectation the app never reaches', async ({ app, screen }) => {
+  await app.open('/slow');
+  await expect(screen.getByRole('status')).toHaveText('Loaded'); // Loaded は heading。status は消える
+});
+```
+
+```text
+ASSERTION_FAILED: expect.toHaveText failed
+locator: getByRole("status")
+expected: text "Loaded"
+observed: no node (match count 0)
+```
+
+**読み方**: `observed: no node` は「最後には一致する部品が無かった」という意味です。`trace.md` の Steps を見ると、`expect gave up after N reads in 5.0s: text "Loading…" (1 match) xN -> at …ms no node` のように、**待っている間に何を読んだか**が時系列で残っています。`status` は "Loading…" を出した後で消え、"Loaded" は `heading` として出た、と読み取れます。
+
+**直し方**: 期待を正しい部品に向けます。「消えたこと」は `toBeHidden()` で確認します。
+
+ここで 1 つ判断のコツです。観測値が途中で変わったか一定だったかだけで原因を決めず、まず**エラーコードが `TEST_TIMEOUT` か `ASSERTION_FAILED` か**を分け、そのうえで対象要素・期待値・`trace.md`（`Screen at failure` や `App log`）を確かめてから待ち時間不足を判断します。
+
+- **`TEST_TIMEOUT` で打ち切られた場合**（6 番のように `no node (0 matches) x18` のまま時間切れになる例を含む）は、観測値が一定でもアプリがまだ読み込み途中で、テスト全体の制限時間が足りていないことがあります。`Screen at failure` に読み込み中の表示が残っていれば制限時間を見直し、すでに別の安定画面へ進んでいるならロケータや期待値を疑います。
+- **`ASSERTION_FAILED` の場合**は、まずロケータが正しい要素を指しているか、期待値が合っているか、`App log` にサーバーエラーが出ていないか（4 番）を確認します。2 番のように `status` が `"Loading…"` から `no node` へ変わっても、期待値 `"Loaded"` とは無関係な要素を見ているならタイムアウトを延ばしても通りません。一方、3 番のように `textContent()` で 1 回だけ読んでいるケースや、期待値が一瞬現れて別の状態へ移ったケースは、非同期更新との競合や待ち方の誤り（`expect(locator)` で待つべき箇所）が原因です。
+
+### 3. 非同期更新との競合（読み取りが早すぎる）
+
+```ts
+test.skip('3. a read that races the app', async ({ app, screen }) => {
+  await app.open('/todos');
+  await screen.getByLabel('New todo').fill('Buy milk');
+  await screen.getByRole('button', 'Add').tap();
+  const text = await screen.getByRole('status').textContent(); // 読んだ瞬間はまだ 0 かもしれない
+  expect(text).toBe('1 remaining');
+});
+```
+
+```text
+ASSERTION_FAILED: expected "0 remaining" to be "1 remaining"
+ ❯ tests/08-debugging/broken.e2e.ts:19:16
+     19|   expect(text).toBe('1 remaining');
+```
+
+**読み方**: 失敗した行は `expect(text)` ですが、原因はその 1 行上です。`textContent()` は 1 回読むだけで、アプリが更新する前の値を持ってきました。公開 URL への往復は数百ミリ秒かかるので、ローカルでは通るのに公開 URL では落ちる、という形で現れます（第 03 章）。
+
+**直し方**: `await expect(screen.getByRole('status')).toHaveText('1 remaining')` に書き換えます。
+
+ここで **`sleep` を書かない**理由をまとめます。`await new Promise((r) => setTimeout(r, 2000))` のような固定の待ちは、遅い環境では足りず、速い環境では無駄です。e2e には待つ道具が揃っています。
+
+| 待ちたいもの | 書くもの |
+| --- | --- |
+| 途中の画面表示・状態（準備・遷移待ち） | `await ロケータ.waitFor()`（必要に応じて `filter({ hasText })` や `{ state: 'hidden' }` で絞る） |
+| 途中の URL 遷移（準備・遷移待ち） | `await browser.waitForURL(...)` |
+| テスト末尾の画面状態の検証（文字、表示、個数） | `await expect(ロケータ).マッチャー()` |
+| テスト末尾の URL・タイトルの検証 | `await expect(browser).toHaveURL(...)` / `toHaveTitle(...)` |
+| 言葉でしか言えない状態 | `await agent.waitFor('…')`（モデルが要る） |
+| API や DB の値 | `await expect.poll(() => 読む関数).マッチャー()` |
+| 複数ステップのまとまり | `await expect(async () => { ... }).toPass()` |
+
+### 4. アプリが裏で失敗している
+
+```ts
+test.skip('4. the app fails behind the scenes', async ({ app, browser, screen }) => {
+  await browser.route('**/api/todos', async (route) => {
+    if (route.request.method === 'POST') {
+      await route.fulfill({ status: 500, json: { error: 'boom' } }); // サーバーが落ちた状況を作る
+      return;
+    }
+    await route.continue();
+  });
+  await app.open('/todos');
+  await screen.getByLabel('New todo').fill('Buy milk');
+  await screen.getByRole('button', 'Add').tap();
+  await expect(screen.getByRole('status')).toHaveText('1 remaining');
+});
+```
+
+```text
+ASSERTION_FAILED: expect.toHaveText failed
+locator: getByRole("status")
+expected: text "1 remaining"
+observed: text "0 remaining" (match count 1)
+ ❯ at https://testing-sandbox.…workers.dev/todos
+ ❯ app 1 error logged
+   × network error: POST https://testing-sandbox.…workers.dev/api/todos 500 Internal Server Error
+ ❯ trace .e2e/results/broken-4-the-app-fails-behind-the-…/trace.md
+```
+
+**読み方**: 3 番とそっくりですが、`❯ app 1 error logged` とその下の行が違います。アプリのエラーは最初の 3 件までここに出ます。全部を見るときは `trace.md` の `## App log` を開きます。
+
+```text
+- step 4 · ✗ network error: `POST https://…/api/todos 500 Internal Server Error`
+```
+
+Add を押したときの API が 500 を返していました。テストは正しく、アプリ側の問題です。**`observed` が最後まで同じ値で、App log にエラーがあるなら、テストではなくアプリを疑う**、が判断の順序です。
+
+**直し方**: ここでは `route` でわざと 500 にしているので、直すべきはテストではなくアプリです。`fixed.e2e.ts` の 4 番は、Add の tap と `browser.waitForResponse({ method: 'POST', url: '**/api/todos' })` を `Promise.all` で組にして待ち、POST の応答が 4xx/5xx でないことを明示的に確かめる書き方にしてあります。URL だけを渡すとメソッドを問わず一致するので、同じ URL への GET（`app.open` 時の一覧の読み込み）と区別できません。本物のアプリが落ちたときに、画面の文字ではなく API の状態で失敗するようになります。
+
+### 5. モデルがゴールに到達できない
+
+```ts
+test(
+  '5. an agent goal the app cannot satisfy',
+  { tags: ['agent'], skip: 'wanted failure: remove skip to see it' },
+  async ({ app, agent }) => {
+    await app.open('/todos');
+    await agent.act('mark the todo named "Nonexistent" as done'); // そんな todo は無い
+  },
+);
+```
+
+`skip: '…'` を消して、`--debug` 付きで実行します。
+
+```bash
+npx e2e run tests/08-debugging/broken.e2e.ts --grep "^5\." --debug
+```
+
+```text
+SEED_DATA_MISSING: agent.act failed: The Todos page loaded and shows an empty list with 0 remaining; no todo named "Nonexistent" is present to mark done.
+ ❯ tests/08-debugging/broken.e2e.ts:41:5
+
+[e2e debug] agent steps (execution order, model chatgpt.responses/gpt-6-luna)
+  step                                                      total   model  observe  action  calls  tokens in/out      cached  cost
+  agent.act "mark the todo named \"Nonexistent\" as done"  4582ms  4442ms    230ms     0ms      2        8590/70  60% (5120)     -
+```
+
+**読み方**: `agent.act` の失敗には、モデルの説明がそのまま付きます。コードが `SEED_DATA_MISSING` なのは、モデルが「前提のデータが無い」と判断したからです（製品の不具合なら `ACTION_FAILED`、操作できない UI なら `AUTOMATION_UNSUPPORTED`、モデルが回答を拒否したなら `MODEL_REFUSED`）。同じゴールでも、モデルの判断でコードが変わることがあります。手元で ChatGPT のサブスクリプションを使って 3 回実行したところ、2 回は `ASSERTION_FAILED`（ゴールを果たせないと判断した場合）、1 回は `SEED_DATA_MISSING` でした。Claude Code の ACP では `ACTION_FAILED` になったこともあります。どのコードでも直し方は同じで、ゴールの前提を先に作ることです。`--debug` の表で、何回モデルを呼び、何トークン使ったかが分かります。各ステップの会話の記録（transcript）も `.e2e/results/<テスト>/attempt-1/` に保存されます。
+
+**直し方**: ゴールの前提を先に作ります。todo を追加してからマークするか、[第 11 章](/chapters/11-page-objects-and-visual/)の `seedTodos` のように API で用意します。5 番には実行できる解答例がありません。`fixed.e2e.ts` に入っているのは 1〜4 番と 6 番で、5 番は `read-the-failure.md` に直し方の方針だけを書いています。
+
+モデルが**間違った操作**をしたときは、[第 06 章 第 5 節](/chapters/06-agent-steps/)で扱った設定を次の順で見直します。1. ゴールを画面の言葉に直す、2. `context` / `agentContext` で語彙を足す、3. `system` で振る舞いを変える。`--ai-trace` を付けると `.e2e/ai-trace.json` にモデル呼び出しごとの入力と出力が残ります（入力は伏せ字処理済みで、画像はバイト数に置き換わります。リプレイしたステップはモデルを呼ばないので残りません）。大きいので `npx unbox-ai runs .e2e/ai-trace.json` で読みます。
+
+### 6. テスト全体の制限時間を超える
+
+```ts
+test(
+  '6. a test timeout shorter than the app needs',
+  { timeout: 2_000, skip: 'wanted failure: remove skip to see it' },
+  async ({ app, screen }) => {
+    await app.open('/slow');
+    await expect(screen.getByRole('heading', 'Loaded')).toBeVisible(); // Loaded は開いてから 2 秒後に出る。テスト全体の制限時間も 2 秒
+  },
+);
+```
+
+`timeout` は、フィクスチャのセットアップ、`beforeEach`、本体を合わせたテスト全体の制限時間です（[第 04 章](/chapters/04-test-structure/)）。`skip: '…'` を消して実行します。
+
+```bash
+npx e2e run tests/08-debugging/broken.e2e.ts --grep "^6\."
+```
+
+```text
+   × |web| tests/08-debugging/broken.e2e.ts > 6. a test timeout shorter than the app needs (timed-out) 3.30s
+     → test timed out after 2000 ms in phase body
+
+ FAIL  |web| tests/08-debugging/broken.e2e.ts > 6. a test timeout shorter than the app needs
+TEST_TIMEOUT: test timed out after 2000 ms in phase body
+ ❯ at https://testing-sandbox.…workers.dev/slow
+ ❯ trace .e2e/results/broken-6-a-test-timeout-shorter-than-…/trace.md
+```
+
+**読み方**: テストの状態は `failed` ではなく `timed-out`、コードは `TEST_TIMEOUT` です。失敗ブロックに `❯ tests/…:行` の行が無いので、どこで止まったかは `trace.md` で確かめます。冒頭の `Look at:` は `tests/08-debugging/broken.e2e.ts:50`（`expect` の行）を指しています。Steps の 2 つ目のステップ（`expect.toBeVisible`）には、`✓` や `✗` ではなく横線の印と **`CANCELLED`** が付き、その下に読み取りの記録が残ります。
+
+```text
+   - expect gave up after 18 reads in 1.6s: no node (0 matches) x18
+```
+
+この `expect` は、自分の待ち時間（既定 5 秒）を使い切って失敗したのではありません。1.6 秒待ったところでテスト全体の 2 秒が尽きたので、打ち切られました。`report.json` にも、テストとステップの状態が別々に残ります。
+
+```bash
+node -e "const a=require('./.e2e/report.json').run.results.find(r => r.status === 'timed-out').attempts.at(-1); console.log(a.status, a.error.code); for (const s of a.steps) console.log(s.api, s.status, s.error?.code ?? '')"
+```
+
+```text
+timed-out TEST_TIMEOUT
+app.open passed
+expect.toBeVisible cancelled CANCELLED
+```
+
+失敗の原因を表すのはテストの `TEST_TIMEOUT` で、終了コードは 1 です。`CANCELLED` は「時間切れの瞬間にどこで待っていたか」を示す印であり、このステップ自体に誤りがあるとは限りません。Screen at failure には `status "Loading…"` が残っていて、ページがまだ読み込み中だったと分かります。
+
+**直し方**: "Loaded" は開いてから 2 秒後に出るので、期待は正しく、テストの制限時間が足りません。`fixed.e2e.ts` の 6 番は `timeout` の指定を外し、既定の 120 秒に戻しています。待っていたものがいつまでも来ない場合（2 番のように期待が間違っている場合など）は、制限時間を延ばさずに期待を直します。
+
+### 7. ステップ実行と一時停止（`--step` / `screen.pause()` / MCP アタッチ）
+
+e2e では、テストを 1 ステップずつ止めながら画面やログを確認できます。
+
+#### `e2e run --step` で 1 ステップずつ進める
+
+以下の例は `tests/08-debugging/fixed.e2e.ts` に対して動かします。まだ作成していない場合は、先に章末の「自分でやってみる」または解答例の `fixed.e2e.ts` を用意してから試してください（存在しないまま実行すると `NO_TESTS` になります）。
+
+```bash
+npx e2e run tests/08-debugging/fixed.e2e.ts --grep "1\. fixed" --step --headed
+```
+
+最初のステップを実行した後、次のステップの前で一時停止します。`--headed` を一緒に付けるとブラウザを目で見ながら進められます。下の出力例の `fixed.e2e.ts:8` は、解答例の `fixed.e2e.ts`（1 行目がコメント）での行番号です。自分で書いたファイルでは、行番号がずれることがあります。
+
+```text
+ ❯ |web| tests/08-debugging/fixed.e2e.ts 0/1
+   └── debugging fixes > 1. fixed: use the name on screen (k3f9)
+       ✓ app.open "/todos" 412ms
+       ⏸ step 2  locator.fill "getByLabel("New todo")"  tests/08-debugging/fixed.e2e.ts:8
+
+Paused (k3f9) at step 2
+  press enter to run this step, press h to show help, press q to quit
+```
+
+端末（TTY）のプロンプトでは次のキーが使えます。
+
+| キー | 動作 |
+| --- | --- |
+| `Enter` | 停止中の 1 ステップを実行し、次のステップでまた止める |
+| `s` | 現在の画面のアクセシビリティツリーを表示（`j`/`k` でスクロール、`q` で戻る） |
+| `l` | 現在の attempt の App log を最新行から表示 |
+| `n` | このテストの残りを続けて実行し、次のテストで止める |
+| `a` | 残りの実行を止めずに最後まで流す |
+| `h` | キー一覧を表示・非表示 |
+| `q` / `Esc` | 実行を中断する（終了コード 130） |
+
+一時停止中の時間はステップ・テスト・実行のタイムアウトには加算されません。`--step` は 1 テストずつ順番に実行され、CI、`--watch`、`--workers` が 2 以上の指定とは併用できません。
+
+#### 端末が無い環境（コーディングエージェントのシェルなど）での `--step`
+
+標準入力または標準出力が TTY でない環境では、`--step` はテストをバックグラウンドで保持し、最初の停止ステップと画面ツリーを表示してすぐ戻ります。同じディレクトリから次のサブコマンドで操作します。
+
+```bash
+npx e2e run tests/08-debugging/fixed.e2e.ts --grep "1\. fixed" --step
+npx e2e run --step next   # 1 ステップ進めて次の停止点で戻る
+npx e2e run --step rest   # 残りを止めずに最後まで実行する
+npx e2e run --step stop   # 実行を中断する（終了コード 130）
+```
+
+同じディレクトリで同時に保持できるステップ実行は 1 つまでで、操作が無いまま 30 分経つと自動終了します。
+
+#### `screen.pause()` で任意の行にブレークポイントを置く
+
+特定の行だけ止めたいときは、テスト本体・`beforeEach`・フィクスチャのセットアップ内に `await screen.pause()` を書きます。`--step` を付けない通常の `e2e run` でもその行で止まります。
+
+```ts
+test('inspects the screen halfway', async ({ app, screen }) => {
+  await app.open('/todos');
+  await screen.getByLabel('New todo').fill('Buy milk');
+  await screen.pause(); // ここで一時停止
+  await screen.getByRole('button', 'Add').tap();
+
+  await expect(screen.getByRole('status')).toHaveText('1 remaining');
+});
+```
+
+CI 環境で `screen.pause()` に到達すると即座に `PAUSE_UNAVAILABLE` で失敗するため、コミット前に必ず削除してください。
+
+#### 停止中のテストに MCP でアタッチする
+
+停止ヘッダーに表示される ID（上の例では `k3f9`）を使うと、同じディレクトリで動いている `e2e mcp` サーバーから停止中のテスト画面に直接アタッチできます（第 14 章）。
+
+```text
+open_session {attach: "k3f9"}
+```
+
+アタッチ中は `observe` や `locate`、`run_code` でライブ画面を調べられ、`close_session` でテストを停止状態のままデタッチできます。元の端末で `Enter` を押すか `npx e2e run --step next` を実行するとテストが再開します。
+
+### 8. 代表的なエラーコードと終了コード
+
+e2e のエラーはすべてクラス（終了コードを決める）とコード（原因を示す）を持ちます。終了コードの優先順位は `130 > 4 > 3 > 2 > 1 > 0` です（1 = テスト失敗、2 = 設定・収集・ポリシー、3 = インフラ・環境、4 = ランナー内部エラー、130 = 中断）。
+
+| コード | 主な原因 | クラス（終了コード） |
+| --- | --- | --- |
+| `LOCATOR_NOT_FOUND` | タイムアウト内に一致する部品が見つからない | test (1) |
+| `LOCATOR_AMBIGUOUS` | 単一操作のロケータに複数一致した（即座に失敗） | test (1) |
+| `INVALID_LOCATOR` | ロケータ引数や Playwright セレクタ構文（不正な CSS / XPath 等）が誤っている | test (1) |
+| `ASSERTION_FAILED` | `expect` のマッチャーや `agent.assert` が不一致 | test (1) |
+| `ACTION_FAILED` | 操作不能・タイムアウト、または `request` のネットワーク失敗 | test (1) |
+| `STEP_NOT_AWAITED` | ステップや `expect.poll` / `toPass` に `await` を付け忘れてテスト本体が終了した | test (1) |
+| `TEST_TIMEOUT` | テスト全体の制限時間（`timeout`）を超えた。そのとき待っていたステップは `CANCELLED` になる | test (1) |
+| `PAUSE_UNAVAILABLE` | `CI` 環境で `screen.pause()` を呼んだ | test (1) |
+| `MODEL_REFUSED` | モデルがプロンプトを拒否した（`content-filter`） | test (1) |
+| `SEED_DATA_MISSING` | agent が前提データの不足を検知した | configuration (2) |
+| `CANCELLED` | 実行中の操作が打ち切られた（テストの制限時間切れで止まったステップ、MCP の `open_session` の中断、`@e2e-dev/core` の `AbortSignal` によるキャンセルなど） | test (1) / infrastructure (3) |
+| `NODE_UNSUPPORTED` | 対応外の Node.js / Bun / Deno ランタイム、または Bun で `e2e/runner` API を呼んだ | infrastructure (3)（CLI 起動直後は終了コード 2） |
+
+代表的なコードの原因と対処はこのサイトの [エラーコード逆引き](/errors/)（`/errors/`）に、全コードの一覧は公式の [Errors リファレンス](https://e2e.com/docs/reference/errors) にまとまっています。
+
+### 直すときの道具
+
+| 道具 | 何をするか | 使う場面 |
+| --- | --- | --- |
+| `ファイル:行` | その行で始まるテストだけ実行 | 1 つを直している間 |
+| `--grep "パターン"` | テスト名で絞る | 名前で選びたいとき |
+| `--action-timeout 5000` | 操作の待ち時間を短く | 見つからないロケータを早く失敗させる |
+| `--retries 0` | 再試行しない | CI 設定が再試行するとき |
+| `--last-failed` | 前回失敗したテストだけ | 複数直した後の確認 |
+| `--headed` | ブラウザを表示して実行 | 目で見たいとき |
+| `--step` / `screen.pause()` | 1 ステップずつ、または任意の行で停止 | 途中の画面・ログを対話的に追うとき |
+| `--video` | 動画を録画して残す | 一瞬の挙動を後で見たいとき |
+| `--debug` | ステップ表と transcript | モデルの挙動とコスト |
+| `--ai-trace` | モデルへの全入出力 | モデルが何を見たか |
+| `--no-cache` | リプレイせずライブで実行 | 古い記録を疑うとき（第 07 章） |
+
+`--last-failed` を試してみます。`--last-failed` は**直前 1 回の通常実行**が書いた `.e2e/report.json` から失敗したテストだけを読みます。1 番と 2 番を別々に実行したり、直前に通る `fixed.e2e.ts` を挟んだりすると直前のレポートが上書きされ、再実行対象が変わったり、失敗 0 件で `NO_TESTS` になったりします。
+
+1 番と 2 番の両方の `test.skip` を外した状態で、1 回の実行にまとめて失敗させてから `--last-failed` を実行します。
+
+```bash
+npx e2e run tests/08-debugging/broken.e2e.ts --grep "^[12]\." --action-timeout 5000
+npx e2e run --last-failed --action-timeout 5000
+```
+
+```text
+   × 1. a locator that matches nothing
+   × 2. an expectation the app never reaches
+      Tests  2 failed | 0 passed (2)
+```
+
+その 2 つだけが走り、結果は `.e2e/results/<テスト>/rerun-1/` に、前回の `attempt-1/` を残したまま書かれます。
+
+確認が終わったら、後続章や CI の全体実行で故障例が落ちないよう、`tests/08-debugging/broken.e2e.ts` の 1〜6 番はすべて `test.skip`（5・6 番は `skip` オプション）へ戻しておきます。修正版の `tests/08-debugging/fixed.e2e.ts` はそのまま残して構いません。
+
+### 直す順番
+
+失敗したとき、毎回この順で見てください。
+
+1. **エラーコード**を読みます。意味と直し方は [エラーコード逆引き](/errors/) や公式の [Errors リファレンス](https://e2e.com/docs/reference/errors) で確認します。
+2. **`expected` / `observed`** を読みます。`observed` が「無い」なら部品、「違う値」なら期待かタイミングを疑います。
+3. **`❯ app N errors`** があれば `trace.md` の App log を見ます。アプリのエラーなら、テストより先にアプリを疑います。
+4. **`trace.md` の Steps** で、失敗の前の各ステップが画面をどう変えたかを追います。`screen: unchanged` は「前回の観測と比べて記録対象の画面差分が無かった」という意味で、パスワード入力のように値が伏せられる操作や裏の通信など正常な操作後にも出ます。操作が効いたかどうかは URL・App log・後続ステップの結果と合わせて判断します。
+5. **Screen at failure** で、その瞬間の画面にある部品の名前を確かめます。必要なら `--step` や `screen.pause()` で途中の画面を止めて見ます。
+6. 1 つ直したら `ファイル:行` と `--action-timeout 5000` で**その 1 つだけ**再実行します。直るまで `--no-cache` は付けません。
+7. 全部通ったら、`--no-cache` で 1 回ライブ実行します（agent を使うテストのみ）。
+
+失敗ブロックを読んだ後に、もう一度最初から画面を操作して確かめ直す必要はほとんどありません。必要な情報はすでに実行ログと `trace.md` に記録されています。
+
+## 参考ドキュメント
+
+- [Debugging a run](https://e2e.com/docs/debugging)（公式ドキュメント）: 全部。`Step through a test` と `Pause a test` も確認してください。
+- [Errors リファレンス](https://e2e.com/docs/reference/errors) とサイト内の [エラーコード逆引き](/errors/): 辞書として。「Exit codes」の表を先に読んでください。
+- [test リファレンス](https://e2e.com/docs/reference/test#timeout): `timeout`、`test.setTimeout`、`test.slow`。
+- オフライン補足: `npx e2e guide debugging` または `node_modules/e2e/docs/debugging.mdx`。
+
+## 自分でやってみる
+
+`broken.e2e.ts` の 1〜6 について、手元のメモに「失敗ブロックのどの行を見て」「`trace.md` のどこを見て」「何が原因と判断したか」を 1 行ずつ書いてから、自分で `fixed.e2e.ts` を書いて通してみてください。5 番は方針を考えるところまでで構いません（解答例も方針の解説だけです）。演習を終えたら、`broken.e2e.ts` のスキップ指定をすべて元に戻し、`npx e2e run tests/08-debugging/fixed.e2e.ts` が通る状態を保ちます。
+
+答え合わせはページ下部の「解答例を見る」（`read-the-failure.md` と `fixed.e2e.ts`）を確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| `COLLECTION_ERROR`: `test.skip(condition, reason)` | `test.skip('名前', { オプション }, 本体)` と書いた | オプション付きで登録時にスキップするなら `test('名前', { skip: '理由' }, 本体)` |
+| `STEP_NOT_AWAITED` | `tap()` や `expect(...)` に `await` を付け忘れた | 非同期ステップに必ず `await` を付ける |
+| `PAUSE_UNAVAILABLE` | `screen.pause()` を消さずに CI で走らせた | デバッグが終わったら `screen.pause()` を削除する |
+| `TEST_TIMEOUT` で、ステップが `CANCELLED` | テストの `timeout` が、テストの中の待ち（ページの表示など）より短い | 待ちが正当なら `timeout` や `test.slow()` で延ばす。来ないものを待っているなら期待を直す |
+| `INVALID_LOCATOR` | セレクタ構文（CSS / XPath など）やロケータ引数が不正 | 正しいセマンティックロケータ（`getByRole` など）に直す |
+| 直したのに同じ失敗 | 古い記録のリプレイ、または別のテストを実行している | `--no-cache`、`ファイル:行` の行番号を確認 |
+| `--last-failed` が `NO_LAST_RUN` | 前回の `report.json` が無い | 一度ふつうに実行する |
+| `--last-failed` が `NO_TESTS`、または件数が想定より少ない | 直前の通常実行が全件成功したか、失敗例を別々の実行で分けて上書きした | 再実行したいテストを 1 回の通常実行で失敗させてから `--last-failed` を呼ぶ |
+| 失敗が再現しない | タイミング依存 | `--video` で動画を録画し、`trace.md` の読み取り記録で値の変化を見る |
+
+## まとめ
+
+- 失敗ブロックは「コード → expected / observed → 行 → app のエラー（数と最初の 3 件）→ trace」の順で読みます。
+- `trace.md` の Steps（読み取りの履歴）、App log、Screen at failure で、テスト・ロケータ・アプリのどれが原因かを切り分けます。
+- `TEST_TIMEOUT` はテスト全体の制限時間切れです。そのとき待っていたステップは `CANCELLED` になり、どこで待っていたかが分かります。
+- 途中の状態を見たいときは `--step`（TTY キー / 非 TTY サブコマンド）や `screen.pause()`、必要なら MCP の `open_session { attach }` を使います。
+- `sleep` は書きません。途中の待機には `locator.waitFor()` / `browser.waitForURL()`、末尾の検証には `expect`、自然言語条件には `agent.waitFor`、値やブロックの再試行には `expect.poll` / `toPass` を使います。
+- 直すときは 1 つだけ、`--action-timeout 5000` で、リプレイキャッシュの記録を活かして再実行します。
+
+次の[第 09 章: 認証と秘密情報](/chapters/09-authentication/)では、ログインを 1 回だけ行って使い回す「セッション」と、秘密情報の扱いを学びます（モデル不要）。

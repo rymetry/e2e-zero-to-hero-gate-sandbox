@@ -1,0 +1,315 @@
+---
+chapterNumber: "07"
+order: 7
+part: "part-1"
+title: "リプレイキャッシュ"
+summary: "確認済み agent.act の記録とゼロモデル呼び出しリプレイ、キャッシュ鍵の条件と unique()、--no-cache・--strict-cache（未記録ステップ含む挙動）・e2e cache CLI・費用の見積もりを学びます。"
+modelRequirement: "required"
+estimatedMinutes: 25
+prerequisites:
+  - "第 06 章を終えていること"
+  - "LLM モデルが設定されていること"
+solutionFiles:
+  - filename: "rename.e2e.ts"
+    lang: "ts"
+    sourcePath: "07-replay-cache/rename.e2e.ts"
+---
+
+## この章で分かること
+
+- 通った `act` の操作が**記録**され、次の実行ではモデルを呼ばずに<strong>リプレイ（再生）</strong>される仕組み。
+- 記録される条件（`act` の後に続く確認が通ること）と、記録の**鍵**に何が含まれるか。
+- `--no-cache`、`--strict-cache`、モード（`read-write` / `read-only` / `off`）、`e2e cache` コマンド、`.e2e/cache/` をコミットする理由、費用の見積もり。
+
+## 前提
+
+- [第 06 章](/chapters/06-agent-steps/)を終えていること。モデルが必要です。
+
+## 一緒にやってみる
+
+### 1. 2 回走らせて違いを見る
+
+`tests/07-replay-cache/cache.e2e.ts` を作ります。
+
+```ts title="tests/07-replay-cache/cache.e2e.ts"
+import { describe, expect, test, unique } from 'e2e';
+
+describe('replay cache', {
+  tags: ['agent'],
+  agentContext: 'After Add, the input clears first and the new todo appears in the Todos list a moment later. Observe the screen again before deciding it did not appear.',
+}, () => {
+  test('a checked act is recorded, then replayed', async ({ app, agent, screen }) => {
+    await app.open('/todos');
+    const result = await agent.act('add a todo named {title}', { params: { title: 'Recorded' } });
+    console.log('cache:', result.cache?.mode, result.cache?.reason ?? '');
+
+    await expect(screen.getByRole('checkbox', 'Recorded')).toBeVisible(); // この確認が通ると記録される
+  });
+
+  test('an unchecked act runs live every time', async ({ app, agent }) => {
+    await app.open('/todos');
+    const result = await agent.act('add a todo named {title}', { params: { title: 'Unchecked' } });
+    console.log('cache:', result.cache?.mode, result.cache?.reason ?? '');
+    // Todo が追加されたことを確認せずにテストが終わるため、この act は記録されない
+  });
+
+  test('unique keeps the key stable while the value changes', async ({ app, agent, screen }) => {
+    await app.open('/todos');
+    const title = `Run ${Date.now()}`; // 元の文字列を手元に残して検証に使う
+    const result = await agent.act('add a todo named {title}', {
+      params: { title: unique(title) }, // 毎回違う値だが、キャッシュの鍵には影響しない
+    });
+    console.log('cache:', result.cache?.mode, result.cache?.reason ?? '');
+
+    await expect(screen.getByRole('checkbox', title)).toBeVisible();
+  });
+});
+```
+
+1 回目を実行します。
+
+```bash
+npx e2e run tests/07-replay-cache
+```
+
+```text
+   ✓ ... a checked act is recorded, then replayed > agent.act "add a todo named {title}" 7.11s · 4 model calls
+cache: missed no-entry
+   ✓ ... an unchecked act runs live every time > agent.act "add a todo named {title}" 7.97s · 4 model calls
+cache: missed no-entry
+   ✓ ... unique keeps the key stable while the value changes > agent.act "add a todo named {title}" 8.35s · 4 model calls
+cache: missed no-entry
+         AI  54.5k tokens · 52% cached · 12 model calls
+      Cache  3 missed · 1 not saved
+```
+
+2 回目を同じコマンドで実行します。
+
+```text
+   ✓ ... a checked act is recorded, then replayed > agent.act "add a todo named {title}" 831ms
+cache: self-finalized
+   ✓ ... an unchecked act runs live every time > agent.act "add a todo named {title}" 7.67s · 4 model calls
+cache: missed no-entry
+   ✓ ... unique keeps the key stable while the value changes > agent.act "add a todo named {title}" 806ms
+cache: self-finalized
+         AI  18.2k tokens · 43% cached · 4 model calls
+      Cache  2 replayed · 1 missed · 1 not saved
+```
+
+**観察ポイント**
+
+- 1 つ目と 3 つ目は 2 回目に **0.8 秒、モデル呼び出し 0 回**になりました（`self-finalized` は「記録をリプレイして、結果も一致した」）。トークンは 54,500 から 18,200 に減り、残った 18,200 は 2 つ目のテストの分です。
+- 2 つ目は `act` の後にキャッシュの状態をログに出すだけで、Todo が追加されたかを確認していません。そのため 1 回目の操作は記録されず、2 回目も `missed no-entry` になります。`trace.md` には次の理由が残ります。
+
+```text
+cache: no replay: nothing recorded for this step yet; recording not saved: no check passed after this step
+```
+
+- 3 つ目は `title` に元の文字列を保持したまま `params` 側だけ `unique(title)` で包んで渡しています。毎回違うタイトルでも鍵に入らないためリプレイされつつ、末尾の `expect` では元の `title` で作成した項目そのものを確かめられます。
+
+### 2. 何が記録されるか
+
+同じテストで複数の `act` を実行した場合は、最後に結果をまとめて確認できます。たとえば、空の一覧に 2 回の `act` で Todo を 1 件ずつ追加し、末尾の `expect` で結果を確かめると、`read-write` モードでは両方の `act` が記録されます。また、準備の `act` の直後に `locator.waitFor()` や `browser.waitForURL()` を置いておけば（[第 06 章](/chapters/06-agent-steps/)第 3 節）、その後のステップでテストが失敗しても、確認済みの準備ステップは記録されたまま残ります。
+
+確認が通って記録された `act` 1 つにつき、保存先（既定は `.e2e/cache/`、`E2E_CACHE_DIR` 設定時はそのディレクトリ）に 1 つの JSON ができます。`npx e2e cache ls` や `npx e2e cache stats` で一覧とサイズを確認でき、中身もそのまま読めます。
+
+```bash
+npx e2e cache ls
+npx e2e cache stats
+```
+
+JSON の中身も少しだけ覗いてみます。直前の `npx e2e cache stats` が表示する `directory`（`E2E_CACHE_DIR` の `~` 展開や `cache.dir` 設定も含めて解決済みの保存先）から、キャッシュファイル（64 桁の 16 進数 `.json`）だけを読み、1 つ目のテストの `recordedFor.testId`（完全一致）に当たる記録の主要フィールドを表示します。
+
+```bash
+node -e '
+const { execSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+const stats = execSync("npx e2e cache stats", { encoding: "utf8" });
+const dir = stats.match(/^directory +(.+)$/m)?.[1]?.replace(/\r$/, "");
+const target = "tests/07-replay-cache/cache.e2e.ts::replay%20cache::a%20checked%20act%20is%20recorded%2C%20then%20replayed";
+const entry = (dir && fs.existsSync(dir) ? fs.readdirSync(dir) : [])
+  .filter((f) => /^[a-f0-9]{64}\.json$/.test(f))
+  .map((f) => { try { const d = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")); return d?.schemaVersion === "trace-1" ? d.payload : null; } catch { return null; } })
+  .find((p) => p?.recordedFor?.testId === target);
+if (!entry) {
+  console.log("記録が見つかりません。第 1 節のテスト（npx e2e run tests/07-replay-cache）を実行してください。");
+  process.exit(0);
+}
+const { actions, recordedFor, recordedBy, startPath, endPath } = entry;
+console.log(JSON.stringify({ actions, recordedFor, recordedBy, startPath, endPath }, null, 1));
+'
+```
+
+```json
+{
+ "actions": [
+  { "name": "type", "summary": "type \"Recorded\" into textbox \"New todo\"",
+    "target": { "role": "textbox", "name": "New todo", "testId": "new-todo-input" }, "value": "Recorded" },
+  { "name": "tap", "summary": "tap button \"Add\"",
+    "target": { "role": "button", "name": "Add", "testId": "add-todo" } }
+ ],
+ "recordedFor": { "testId": "tests/07-replay-cache/cache.e2e.ts::replay%20cache::a%20checked%20act%20...", "targetId": "web", "instructionDigest": "...", "paramsDigest": "...", "agent": "default" },
+ "recordedBy": { "provider": "chatgpt.responses", "model": "gpt-6-luna" },
+ "startPath": "/todos", "endPath": "/todos"
+}
+```
+
+**観察ポイント**
+
+- キャッシュの記録は「操作の列」です。操作の対象は**ロールと名前と test id**で覚えています。リプレイ時はこれで部品を探し直すので、HTML が多少変わっても、名前が同じならリプレイできます。
+- `recordedFor` は、どのテストのどのゴールを記録したかを示す情報です。記録の**鍵**（ファイル名になるハッシュ）には、テストファイルとテスト名、ターゲット、ゴールの文（`instructionDigest`）、`params` の値（`paramsDigest`）、agent の名前（と `context`、`agentContext`）のほか、使うエンジンの種類、`projectId`、アプリの identity なども含まれます。**このどれかを変えると別の鍵になり、記録し直し**です。テスト名を変えるだけで、そのテストの全ゴールが再記録されます。
+- モデルを変更したりエンジンを更新したりしても、キャッシュは無効化されません。
+- `startPath` / `endPath` は、リプレイできる条件です。記録時と違うページで始まると、先頭の操作（`tool` と `resize` は読み飛ばします）がページ遷移（`navigate`）でない限りリプレイせず `wrong-context` になります（`tool` や `resize` の後に `navigate` から始まる記録なら、別のページから始めても遷移してリプレイできます）。
+
+### 3. リプレイの仕組みと、リプレイできないとき、`--strict-cache`
+
+リプレイは、記録した操作を順に実行し、終わった画面が記録時と一致するか（出た部品、消えた部品、URL）を見ます。一致しなければ、**その場からモデルが引き継ぎます**（hand-off）。失敗にはなりません。`result.cache.reason` と `trace.md` に理由が出ます。
+
+| `reason` | 意味 |
+| --- | --- |
+| `no-entry` | 記録が無い（初回、または鍵が変わった） |
+| `wrong-context` | 記録時と違うページで始まった（先頭の `tool`・`resize` を除いた最初の操作が `navigate` でない場合） |
+| `target-not-found` / `target-ambiguous` | 記録した部品が見つからない / 複数ある |
+| `end-mismatch` | 操作後の画面が記録時と違う |
+| `gap` | 安全にリプレイできない操作を含む（変更を伴うプロジェクトツールの呼び出し、画面から読んだ値・現在の日付から求めた値・スクリーンショットから読んだ値の入力） |
+| `truncated` | 記録が上限に達した（1 ステップで 50 を超える操作、4,096 文字を超える文字列や登録済みの秘密の値そのものの入力）、または使える説明（ロールと名前と test id）が無い部品を操作した |
+
+`truncated` の記録はリプレイされないので、ステップを変えるまで毎回ライブで実行されます（`result.cache` は `missed truncated`）。気付けるように、既定のレポーターはそのステップの行の末尾に `not replayed: truncated` を毎回出します。次の行は公式の Caching ガイドの例です。
+
+```text
+   ✓ adds a note > agent.act "Add a note to the first row" 9.41s · 3 model calls · not replayed: truncated
+```
+
+直すには、ゴールを小さなステップに分けるか、秘密の値を `Secret` のハンドルで渡します（[第 09 章](/chapters/09-authentication/)）。名前の無い部品を操作したときは、その部品に名前（ラベル）を付けるか、名前のあるコンテナに入れます。ほかの理由で記録が使われなかったときは、この行には出ません。実行の最後の `Cache` の行と `trace.md` で確かめます。
+
+アプリが変わってリプレイできなくなると、毎回モデルが引き継いで費用がかかります。気付かずに放置しないために、CI では `--strict-cache`（または `e2e.config.ts` の `cache: { strict: true }`）を付けて **`REPLAY_STALE`**（終了コード 2、リトライなし）で失敗させる運用があります（[第 12 章](/chapters/12-ci-and-reporters/)）。
+
+`--strict-cache` には次の重要な挙動があります。
+
+- **既存の記録がリプレイできなくなった場合**（UI の変化、記録の破損など）: モデルを呼ばず `REPLAY_STALE` で即失敗します。またキャッシュファイルの書き込みも削除も行いません。鍵が変わったステップは未記録として扱われますが、ファイルストアに同じステップの記録が別の鍵で残っているときは `REPLAY_STALE` になります。
+- **未記録のステップ（新しく追加した、またはゴールの文や `params` を変えたステップ）、または `gap` / `truncated` な記録**: `--strict-cache` 下でも失敗させず、通常どおりライブ実行されます（`truncated` の記録なら、上の `not replayed: truncated` が出ます）。新しく追加したばかりのステップやそもそもリプレイ不可能なステップで開発が止まらないための設計です。
+
+### 4. `assert` / `waitFor` / `extract` は記録されない
+
+[第 06 章](/chapters/06-agent-steps/)で触れたとおり、これらは毎回モデルを呼びます。「判断」は記録できないからです。
+
+| 呼び出し | 2 回目以降のモデル呼び出し |
+| --- | --- |
+| `act` の後にロケータやブラウザで確認 | リプレイ成功時は 0 回 |
+| `act` の後に `agent.assert` / `agent.waitFor` で確認 | リプレイ成功時は確認分のみ |
+| `act` の後に確認なし | 新規記録が保存されないため、未記録なら毎回ライブ実行（既存記録があれば再生されるが、`read-write` では試行後に削除） |
+| `assert` / `extract` | 既定で 1〜2 回 |
+| `waitFor` | 判定ごとに通常 1 回（応答形式の修正分は追加） |
+| `expect` / `screen` の操作 | 0 回 |
+
+`waitFor` は最初に 1 回判定します。既定では画面や URL が変わると再判定し、変化が続く間は `interval`（既定 3 秒）ごとに最大 1 回判定します。
+
+なお、確認として認められるのは `expect(locator)`、`expect(browser)`、`locator.waitFor()`、`browser.waitForURL()`、`agent.assert`、`agent.waitFor` です。素の値に対する `expect(value).toBe(...)` や `expect.poll(...)`、`textContent()` などの読み取り、`agent.extract(...)`、別の `agent.act`、テストが通っただけでは記録の確認になりません。
+
+費用を抑えるには、`act` で行った操作の結果をロケータの `expect` で確かめます。画面の内容を言葉で判断する必要がある場合は `agent.assert` を使います。
+
+### 5. モードと `--no-cache`
+
+| モード | リプレイ | 記録 | 既定 |
+| --- | --- | --- | --- |
+| `read-write` | する | する | ローカル |
+| `read-only` | する | しない | CI（`cache` 未設定のとき） |
+| `off` | しない | しない | `--no-cache` を付けた実行 |
+
+```bash
+npx e2e run tests/07-replay-cache --no-cache
+```
+
+**観察ポイント**: 全部ライブで走り、既存の記録は書き換えません。使うのは次の 2 つの場面です。
+
+- 「リプレイが古いせいで通っているのでは」を疑うとき（[第 08 章](/chapters/08-debugging/)）。
+- テストを直し終えた後、1 回だけライブで通して「モデルでも到達できる」ことを確かめるとき。
+
+テストを**直している最中**は `--no-cache` を付けないでください。通った `act` のリプレイが効かなくなり、1 回の修正ごとに全ゴールの費用がかかります。同じ理由で、直している最中にテスト名やゴールの文を変えないでください（鍵が変わって再記録になります）。
+
+キャッシュを別の場所と共有するには 2 つの方法があり、どちらも同じ `projectId`（または `package.json` の `name`）が必要です（公式ドキュメント [Share the cache across checkouts](https://e2e.com/docs/cache#share-the-cache-across-checkouts)）。どちらも無いとプロジェクトの絶対パスから計算した環境依存の ID が使われ、別ディレクトリや CI ではキャッシュが一致しません（`--strict-cache` では `REPLAY_STALE` になります）。[環境セットアップ](/chapters/setup/)の `e2e.config.ts` で `projectId: 'my-e2e-hands-on'` を固定しているのはそのためです。
+
+- **ローカルの複数 worktree / チェックアウト間で共有する**: `E2E_CACHE_DIR=~/.cache/my-app/e2e` や `--cache-dir` で共有ディレクトリを指定します。`E2E_CACHE_DIR` が設定されている間は、テスト実行も `e2e cache`（`ls` / `stats` / `clear`）もすべてその共有ディレクトリを対象とし、リポジトリ内の `.e2e/cache/` は読み書きされません。`--cache-dir` を明示した場合は `E2E_CACHE_DIR` より優先されます。
+
+### 6. `.e2e/cache/` をコミットする
+
+- **チームや CI と Git 経由で共有する**: `e2e init` は `.gitignore` に `.e2e/cache/` を追加しますが、チームや CI とキャッシュの記録を共有したいときはその行を外して `.e2e/cache/` をコミットします。
+
+`projectId`（または `package.json` の `name`）を後から追加・変更してコミット用の記録を作り直すときは、`E2E_CACHE_DIR` が付いたままだと共有先へ書き込まれ、`.e2e/cache/` に古い記録が残ります（また `e2e cache clear` を実行すると共有先を全消去してしまいます）。次のように保存先を `.e2e/cache` へ明示して再記録し、対象と Git の差分を確かめてからコミットします。
+
+```bash
+# E2E_CACHE_DIR を使っていた場合は解除するか、--cache-dir .e2e/cache を明示する
+npx e2e cache stats --cache-dir .e2e/cache
+npx e2e run tests/07-replay-cache --cache-dir .e2e/cache
+git status .e2e/cache
+```
+
+古い鍵のファイルが `.e2e/cache/` に不要なまま残っている場合は、`npx e2e cache stats --cache-dir .e2e/cache` の `directory` がリポジトリ内の `.e2e/cache` であることを確かめたうえで、古いファイルだけを削除するか、`--cache-dir .e2e/cache` を付けて空にしてから記録し直します。
+
+- CI は既定で `read-only` かつ `retries: 1` です。初回試行で記録がリプレイできる限りモデルを呼びませんが、テストが失敗して再試行に入ると、`--strict-cache` を付けていない限りリプレイを使わずライブ実行（`missed retry`）になるためモデル費用が発生し得ます（`--strict-cache` 下でも、未記録のステップや `gap` / `truncated` な記録はライブ実行されます）。
+- リプレイで通ったテストは記録を書き換えません。ファイルが変わるのは、初めて記録したとき、hand-off で修復された後、記録が削除されたときです。e2e の更新で記録の照合方法が変わると、全件が新しい鍵になり、次の実行で記録し直されます。
+- 記録は**テストデータ**として扱い、記録し直した PR で差分をレビューします（シークレット以外の入力文字列はそのまま保存されるため、機密値を直書きしていないかも確認します）。
+
+### 7. 費用の目安と CI でのプロバイダ選び
+
+この章の 1 回目は 12 回のモデル呼び出しで 54,500 トークンでした。サブスクリプション（ChatGPT、GitHub Copilot、OpenCode Console、SuperGrok の `spacexsi`）なら、ローカル実行を契約中のプランで賄えます（OpenCode Zen はワークスペースのクレジットから課金されます）。CI では基本的に API キーを使います（Vercel AI Gateway、OpenRouter、Anthropic、OpenAI、OpenCode Console の `OPENCODE_API_KEY` など）。
+
+- `act` 1 回: 4 回前後のモデル呼び出し、15,000〜20,000 トークン（画面の大きさで変わる）。
+- `assert` / `extract` 1 回: 1,000〜2,000 トークン。
+- 記録が効いた `act`: 0。
+
+`--debug` を付けると、ステップごとのトークン数と、プロバイダ側でキャッシュされた入力の割合（`cached`）が表で出ます（[第 08 章](/chapters/08-debugging/)）。
+
+### 完成形
+
+```bash
+npx e2e run tests/07-replay-cache
+```
+
+2 回目以降は `Cache 2 replayed · 1 missed · 1 not saved` で、3 つとも通ります。既存のキャッシュ（共有先・ローカルとも）を消さずに初回と 2 回目の差を比べたいときは、空の一時ディレクトリを作って同じ保存先で 2 回実行します。
+
+```bash
+CACHE_DIR=$(mktemp -d)
+npx e2e run tests/07-replay-cache --cache-dir "$CACHE_DIR"
+npx e2e run tests/07-replay-cache --cache-dir "$CACHE_DIR"
+```
+
+ローカルの `.e2e/cache` 自体を初期化して最初から試したい場合は、確認・消去・再実行のすべてに `--cache-dir .e2e/cache` をそろえて実行します（`npx e2e cache stats --cache-dir .e2e/cache` → `npx e2e cache clear --cache-dir .e2e/cache` → `npx e2e run tests/07-replay-cache --cache-dir .e2e/cache`）。
+
+## 参考ドキュメント
+
+- [Caching ガイド](https://e2e.com/docs/cache): 「When a recording is written」「What must match」「Why a step was not replayed」「Limits and gaps」「Share the cache across checkouts」「Commit the replay cache」「Fail on a stale recording」。
+- [Subscriptions ガイド](https://e2e.com/docs/subscriptions): サブスクリプション（`openai`、`github-copilot`、`opencode-console`、`spacexsi`）と CI の制約。
+- [CLI リファレンス（e2e cache）](https://e2e.com/docs/reference/cli#e2e-cache): `ls`、`stats`、`clear` の使い方。
+- オフライン参照・CLI 補足: `node_modules/e2e/docs/cache.mdx` や `npx e2e guide agent` の「The replay cache」も参照できます。
+
+## 自分でやってみる
+
+`tests/07-replay-cache/rename.e2e.ts` を作り、次を試してください（コードは第 06 章の 1 つ目のテストとほぼ同じで構いません）。todo のタイトルは変数 1 つにまとめ、`params` と `expect` の両方でその変数を使います。`params` の値だけを書き換えると、`expect` が待つタイトルと食い違ってテストが失敗するからです。
+
+1. `act` + `expect` のテストを書き、2 回走らせて 2 回目が `self-finalized` になることを確認します。
+2. **テスト名だけ**を変えて走らせ、`missed no-entry` に戻ることを確かめます。
+3. 名前を戻し、今度は**タイトルの変数の値だけ**を変えて走らせ、同じく `missed` になることを確認します（`params` に渡る値が変わるので、鍵も変わります）。
+4. 手元のメモに「キャッシュの鍵に入るもの」を自分の言葉でまとめます。
+
+この演習は「変えて走らせて見る」ことが本体です。詰まったらページ下部の「解答例を見る」を開いて確認してください。
+
+## よくある失敗
+
+| 症状 | 原因 | 直し方 |
+| --- | --- | --- |
+| 毎回 `missed no-entry`（または `not saved`） | `act` の後に確認（`expect(locator)` 等）が無い、操作後に観測可能な画面・URL の変化が無く `no-change` で保存されなかった、または毎回鍵が変わる（`Date.now()` を `unique` で包んでいない等） | `expect` を置く。毎回変わる値は `unique()`。画面や URL が変わらないステップは保存されない仕様のためライブ実行として扱う |
+| 直したのに古い挙動で通る | リプレイされている | `--no-cache` で 1 回確認 |
+| 毎回 `not replayed: truncated` | 記録が上限に達した（操作が多すぎる、長い文字列や秘密の値そのものを入力した等）、または名前の無い部品を操作した | ゴールを小さなステップに分ける。秘密は `Secret` で渡す。名前の無い部品には名前（ラベル）を付けるか、名前のあるコンテナに入れる |
+| `REPLAY_STALE` | `--strict-cache` 下で既存の記録がリプレイできなくなった（UI の変化など）、または同じステップの記録が別の鍵で残っている | ローカルで `read-write`（`--strict-cache` なし）で走らせて記録し直し、コミット |
+| テスト名を変えたら遅くなった | 鍵が変わって再記録 | 仕様。名前は最初に決める |
+
+## まとめ
+
+- `act` の後の確認（`expect(locator)` 等）が通ると attempt の終わりに記録され、次回はリプレイされます。ただし、操作後に観測できる画面や URL の変化が無いステップは、確認が通っても `no-change` 扱いとなり保存されません（付録 A のツール専用ステップなど）。`assert` 系は毎回モデルを呼びます。
+- 鍵にはテスト名・ファイル・ゴールの文・`params`・agent が入ります。毎回変わる値は `unique()` で包みます。
+- リプレイできないときはモデルが引き継ぎます。CI では `--strict-cache` で古い記録の陳腐化を検知できます（未記録ステップはライブ実行されます）。
+- `--no-cache` を使うのは「疑うとき」と「仕上げの 1 回」だけです。`.e2e/cache/` はコミットして共有できます。
+
+次の[第 08 章: デバッグ](/chapters/08-debugging/)では、失敗したテストの読み解き方（失敗ブロック、`trace.md`、エラーコード、`--headed` / `--debug` / `--step` / `screen.pause()`）を扱います。

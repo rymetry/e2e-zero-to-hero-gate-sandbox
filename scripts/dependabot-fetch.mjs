@@ -238,8 +238,13 @@ function safeParseYamlOrNull(raw) {
  * ライブ PR のメタデータ・コミット・変更ファイル・エコシステム固有の差分データを取得する。
  * @param {string} repo
  * @param {number} prNumber
+ * @param {typeof fetchFileAtRef} [readFileAtRef]
  */
-export function fetchLiveDependabotPrContext(repo, prNumber) {
+export function fetchLiveDependabotPrContext(
+  repo,
+  prNumber,
+  readFileAtRef = fetchFileAtRef,
+) {
   if (typeof repo !== 'string' || !REPO_PATTERN.test(repo)) {
     throw new Error(`リポジトリ指定が不正です: ${String(repo)}`);
   }
@@ -301,26 +306,18 @@ export function fetchLiveDependabotPrContext(repo, prNumber) {
     );
 
     if (isAllNpm) {
-      const basePackageJsonRaw = fetchFileAtRef(
+      const basePackageJsonRaw = readFileAtRef(
         repo,
         'package.json',
         pr.baseSha,
       );
-      const headPackageJsonRaw = fetchFileAtRef(
+      const headPackageJsonRaw = readFileAtRef(
         repo,
         'package.json',
         pr.headSha,
       );
-      const baseLockfileRaw = fetchFileAtRef(
-        repo,
-        'pnpm-lock.yaml',
-        pr.baseSha,
-      );
-      const headLockfileRaw = fetchFileAtRef(
-        repo,
-        'pnpm-lock.yaml',
-        pr.headSha,
-      );
+      const baseLockfileRaw = readFileAtRef(repo, 'pnpm-lock.yaml', pr.baseSha);
+      const headLockfileRaw = readFileAtRef(repo, 'pnpm-lock.yaml', pr.headSha);
 
       ecosystemData = {
         basePackageJson: safeParseJsonOrNull(basePackageJsonRaw),
@@ -331,8 +328,8 @@ export function fetchLiveDependabotPrContext(repo, prNumber) {
     } else if (isAllWorkflows) {
       const workflowFiles = changedFiles.map((filePath) => ({
         path: filePath,
-        baseContent: fetchFileAtRef(repo, filePath, pr.baseSha),
-        headContent: fetchFileAtRef(repo, filePath, pr.headSha),
+        baseContent: readFileAtRef(repo, filePath, pr.baseSha),
+        headContent: readFileAtRef(repo, filePath, pr.headSha),
       }));
 
       const tagRefs = collectUpdatedActionTagRefs(workflowFiles);
