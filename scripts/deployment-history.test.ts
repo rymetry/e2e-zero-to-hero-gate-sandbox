@@ -28,7 +28,7 @@ describe.each(['deploy', 'guide', 'reminder'] as const)(
         expect(args).toContain('owner=owner');
         expect(args).toContain('name=site');
         expect(args).toContainEqual(
-          expect.stringMatching(/^(env|environment)=sandbox-539ca95$/),
+          expect.stringMatching(/^(env|environment)=sandbox-check-16$/),
         );
         const query = args.find((arg) => arg.startsWith('query='));
         expect(query).toContain('first: 100');
@@ -46,7 +46,7 @@ describe.each(['deploy', 'guide', 'reminder'] as const)(
         });
         const node = {
           databaseId,
-          environment: 'sandbox-539ca95',
+          environment: 'sandbox-check-16',
           latestStatus: null,
           payload,
           ...(deploy ? { commit: { oid: sha } } : { commitOid: sha }),

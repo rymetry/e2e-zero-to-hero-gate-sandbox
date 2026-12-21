@@ -256,7 +256,7 @@ describe('parseStrictIsoMs / isSha40 / parseStructuredKeyValues', () => {
   });
 
   it('exports stable release-gate protocol constants', () => {
-    expect(DEPLOY_RECORD_ENVIRONMENT).toBe('sandbox-539ca95');
+    expect(DEPLOY_RECORD_ENVIRONMENT).toBe('sandbox-check-16');
     expect(DEPLOY_RECORD_SCHEMA).toBe('deploy-record-v2');
     expect(REQUIRED_CHECK_NAME).toBe('check');
     expect(GITHUB_ACTIONS_APP_ID).toBe(15368);
@@ -805,7 +805,7 @@ describe('evaluateHoldIssue & evaluateStopConfirmation', () => {
           deployments: [
             {
               databaseId: id,
-              environment: 'sandbox-539ca95',
+              environment: 'sandbox-check-16',
               payload: { schema: 'deploy-record-v2' },
               latestState,
             },
@@ -833,19 +833,19 @@ describe('evaluateHoldIssue & evaluateStopConfirmation', () => {
           },
           {
             databaseId: 202,
-            environment: 'sandbox-539ca95',
+            environment: 'sandbox-check-16',
             payload: { schema: 'deploy-record-v1' },
             latestState: 'in_progress',
           },
           {
             databaseId: 203,
-            environment: 'sandbox-539ca95',
+            environment: 'sandbox-check-16',
             payload: null,
             latestState: 'in_progress',
           },
           {
             databaseId: 204,
-            environment: 'sandbox-539ca95',
+            environment: 'sandbox-check-16',
             payload: { schema: 'deploy-record-v2' },
             latestState: 'failure',
           },
@@ -1004,35 +1004,35 @@ describe('deriveLiveDeploymentState', () => {
     const mixed = deriveLiveDeploymentState([
       {
         databaseId: 10,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: null,
       },
       {
         databaseId: 11,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'IN_PROGRESS',
       },
       {
         databaseId: 12,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'QUEUED',
       },
       {
         databaseId: 13,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'PENDING',
       },
       {
         databaseId: 14,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: { schema: 'deploy-record-v2', targetSha: SHA_A },
         latestState: 'FAILURE',
@@ -1051,7 +1051,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 16,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_E,
         payload: { schema: 'deploy-record-v1', targetSha: SHA_E },
         latestState: 'SUCCESS',
@@ -1063,7 +1063,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 17,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_E,
         payload: null,
         latestState: 'SUCCESS',
@@ -1075,7 +1075,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 210,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -1094,7 +1094,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 205,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_B,
         payload: {
           schema: 'deploy-record-v2',
@@ -1111,7 +1111,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 300,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_D0,
         payload: {
           schema: 'deploy-record-v2',
@@ -1122,7 +1122,7 @@ describe('deriveLiveDeploymentState', () => {
       },
       {
         databaseId: 180,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_C,
         payload: {
           schema: 'deploy-record-v2',
@@ -1181,7 +1181,7 @@ describe('deriveLiveDeploymentState', () => {
     const baseline = deriveLiveDeploymentState([
       {
         databaseId: 400,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -1213,7 +1213,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 401,
-          environment: 'sandbox-539ca95',
+          environment: 'sandbox-check-16',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -1239,7 +1239,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 402,
-          environment: 'sandbox-539ca95',
+          environment: 'sandbox-check-16',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -1265,7 +1265,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 405,
-          environment: 'sandbox-539ca95',
+          environment: 'sandbox-check-16',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -1289,7 +1289,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 403,
-          environment: 'sandbox-539ca95',
+          environment: 'sandbox-check-16',
           sha: 'not-a-sha',
           payload: {
             schema: 'deploy-record-v2',
@@ -1312,7 +1312,7 @@ describe('deriveLiveDeploymentState', () => {
       deriveLiveDeploymentState([
         {
           databaseId: 404,
-          environment: 'sandbox-539ca95',
+          environment: 'sandbox-check-16',
           sha: SHA_A,
           payload: {
             schema: 'deploy-record-v2',
@@ -2738,7 +2738,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
         liveState: makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
           {
             databaseId: 901,
-            environment: 'sandbox-539ca95',
+            environment: 'sandbox-check-16',
             sha: SHA_B,
             payload: { schema: 'deploy-record-v2', targetSha: SHA_B },
             latestState: 'queued',
@@ -2960,7 +2960,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     const liveWithRollback = makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
       {
         databaseId: 260,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -3234,7 +3234,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
         liveState: makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
           {
             databaseId: 902,
-            environment: 'sandbox-539ca95',
+            environment: 'sandbox-check-16',
             sha: SHA_B,
             payload: { schema: 'deploy-record-v2', targetSha: SHA_B },
             latestState: 'in_progress',
@@ -3646,7 +3646,7 @@ describe('evaluateNormalPrRelease & selectHighestEligibleCommit', () => {
     const liveWithRollback = makeLiveState(SHA_A, '2026-12-19T01:00:00Z', [
       {
         databaseId: 270,
-        environment: 'sandbox-539ca95',
+        environment: 'sandbox-check-16',
         sha: SHA_A,
         payload: {
           schema: 'deploy-record-v2',
@@ -8817,7 +8817,7 @@ describe('recovery of an interrupted first rollout', () => {
     };
     expect(() =>
       planDeploymentRecovery([target, peer, baseline, corrupt], 2, 'duplicate'),
-    ).toThrow('配信と停止確認に必要な sandbox-539ca95 の配信記録が不正です');
+    ).toThrow('配信と停止確認に必要な sandbox-check-16 の配信記録が不正です');
   });
 
   it.each([
