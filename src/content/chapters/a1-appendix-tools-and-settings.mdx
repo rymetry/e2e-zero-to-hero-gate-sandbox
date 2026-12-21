@@ -250,7 +250,7 @@ E2E_TELEMETRY_DEBUG=1 npx e2e list tests/01-setup-and-first-run
 ```
 
 ```text
-[telemetry] {"event":"e2e_cli_session","properties":{"os":"darwin","arch":"arm64","ci":false,"coding_agent":"claude-code","e2e_version":"0.26.0","command":"list","flags":[],"exit_code":0,"error_code":null,"duration_ms":311,"distinct_id":"07c4…","project_id":"bef4…",…}}
+[telemetry] {"event":"e2e_cli_session","properties":{"os":"darwin","arch":"arm64","ci":false,"coding_agent":"claude-code","e2e_version":"0.26.1","command":"list","flags":[],"exit_code":0,"error_code":null,"duration_ms":311,"distinct_id":"07c4…","project_id":"bef4…",…}}
 ```
 
 止めるなら、どれか 1 つで足ります。
@@ -310,9 +310,9 @@ e2e の周辺パッケージと、必要になったときに読む公式ドキ�
 | **`@e2e-dev/electron`** | [Electron ガイド](https://e2e.com/docs/electron) / [Reference](https://e2e.com/docs/reference/electron) | Electron アプリをテストしたいとき。`screen`・`expect`・`agent` はほかのプラットフォームと同じで、複数のウィンドウ、メインプロセスでのコード実行、ダイアログ、ダウンロードは `electron` フィクスチャで扱う。実験的な機能なので、`@e2e-dev/electron` の版を完全一致（`^` なし）で固定する |
 | **Next.js 連携** | [Next.js ガイド](https://e2e.com/docs/frameworks/nextjs) | `next dev` / `next start` の自動切替、`allowedDevOrigins`、App Router の `role="alert"` 対策を知りたいとき |
 | **Self-healing** | [Self-healing ガイド](https://e2e.com/docs/self-healing) | UI 変更時にリプレイからライブエージェントへハンドオフし、記録を自動修復する詳細を知りたいとき |
-| **ホステッドブラウザ・端末** | [Integrations（Browsers and devices）](https://e2e.com/docs/integrations) | CI で自前ブラウザや端末を用意せず、Cloudflare Browser Run、Kernel、Notte（`@e2e-dev/notte`）、Expo Simulators（`@e2e-dev/eas`）、Limrun、TestMu AI、BrowserStack、E2B、Revyl（`@e2e-dev/revyl`）を使いたいとき。同じページの Lightpanda、Moli（`@e2e-dev/moli`）、smol は自分のマシンで動かすブラウザ |
-| **メールのテスト**（`agentmail` / `resend`） | [AgentMail](https://e2e.com/docs/integrations) / [Resend](https://e2e.com/docs/integrations) | アプリが送ったメールの件名や本文をテストで確かめたいとき。AgentMail はテストごとに受信箱を作ってそこに届いたメールを読み、Resend はアプリが Resend から送ったメールを読む。どちらも API キーが要る |
-| **API エミュレータ**（`emulate`） | [emulate](https://e2e.com/docs/integrations) | GitHub、Stripe、Resend などの外部 API を、API キーもネットワークも使わないローカルのエミュレータに置き換えたいとき。エミュレータは service（[第 15 章](/chapters/15-services/)の `defineService`）として起動し、その URL をアプリに渡す |
+| **ホステッドブラウザ・端末** | [Integrations（Browsers and devices）](https://e2e.com/docs/integrations#browsers-and-devices) | CI で自前ブラウザや端末を用意せず、Cloudflare Browser Run、Kernel、Notte（`@e2e-dev/notte`）、Expo Simulators（`@e2e-dev/eas`）、Limrun、TestMu AI、BrowserStack、E2B、Revyl（`@e2e-dev/revyl`）を使いたいとき。同じページの Lightpanda、Moli（`@e2e-dev/moli`）、smol は自分のマシンで動かすブラウザ |
+| **メールのテスト**（`agentmail` / `resend`） | [AgentMail](https://e2e.com/docs/integrations/agentmail) / [Resend](https://e2e.com/docs/integrations/resend) | アプリが送ったメールの件名や本文をテストで確かめたいとき。AgentMail はテストごとに受信箱を作ってそこに届いたメールを読み、Resend はアプリが Resend から送ったメールを読む。どちらも API キーが要る |
+| **API エミュレータ**（`emulate`） | [emulate](https://e2e.com/docs/integrations/emulate) | GitHub、Stripe、Resend などの外部 API を、API キーもネットワークも使わないローカルのエミュレータに置き換えたいとき。エミュレータは service（[第 15 章](/chapters/15-services/)の `defineService`）として起動し、その URL をアプリに渡す |
 | **公式サンプル集** | [Example projects](https://e2e.com/docs/example-projects) | Vite、Next.js、Astro、Angular、Expo、SwiftUI、Compose、Flutter、.NET MAUI のサンプルを `npx e2e init --example with-vite` などで試したいとき |
 | **カスタム Executor** | [Custom executors](https://e2e.com/docs/executors) | agent の「考えて操作する」ループ自体を差し替えたいとき（上級者向け） |
 | **エンジン自作** | [Writing an engine](https://e2e.com/docs/writing-an-engine) | Web / モバイル / デスクトップ以外の独自対象を駆動するエンジンを自作するとき |

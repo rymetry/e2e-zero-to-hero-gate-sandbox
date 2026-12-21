@@ -1,6 +1,6 @@
 # Agent Context
 
-**e2e Zero to Hero**（`rymetry/e2e-zero-to-hero`）は、e2e inc. が提供するエージェント型 E2E テストフレームワーク `e2e`（`e2e@0.26.0` / `@e2e-dev/web@0.17.2` / `@e2e-dev/core@0.26.0` 基準）をゼロから実務レベルまで学べる日本語ハンズオンサイトです。Astro（完全 SSG）+ Tailwind CSS v4 + Pagefind で構築し、Cloudflare Workers Static Assets へ配信します。
+**e2e Zero to Hero**（`rymetry/e2e-zero-to-hero`）は、e2e inc. が提供するエージェント型 E2E テストフレームワーク `e2e`（`e2e@0.26.1` / `@e2e-dev/web@0.17.2` / `@e2e-dev/core@0.26.1` 基準）をゼロから実務レベルまで学べる日本語ハンズオンサイトです。Astro（完全 SSG）+ Tailwind CSS v4 + Pagefind で構築し、Cloudflare Workers Static Assets へ配信します。
 
 ## コマンド
 

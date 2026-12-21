@@ -52,13 +52,13 @@ solutionFiles:
 | テストの中で 2 つ目の独立したブラウザや端末を開く | `@e2e-dev/core`（この章の第 2〜3 節） |
 | テストランナーなしでスクリプト・ボット・データ投入などを動かす | `@e2e-dev/core`（この章の第 4〜6 節） |
 
-テストコードやスクリプトから `@e2e-dev/core` を直接 import するため、`my-e2e-hands-on/` に `@e2e-dev/core@0.26.0` が直接の依存として入っている状態にします（[環境セットアップ](/chapters/setup/)で 3 パッケージを固定済みの場合も同じコマンドで確認し、版を揃えられます）。
+テストコードやスクリプトから `@e2e-dev/core` を直接 import するため、`my-e2e-hands-on/` に `@e2e-dev/core@0.26.1` が直接の依存として入っている状態にします（[環境セットアップ](/chapters/setup/)で 3 パッケージを固定済みの場合も同じコマンドで確認し、版を揃えられます）。
 
 ```bash title="ターミナル"
-npm install --save-dev --save-exact @e2e-dev/core@0.26.0 @e2e-dev/web@0.17.2
+npm install --save-dev --save-exact @e2e-dev/core@0.26.1 @e2e-dev/web@0.17.2
 ```
 
-テストランナーを一切入れない別の単体プロジェクトで始める場合は、`e2e` を入れずに `@e2e-dev/core@0.26.0` と `@e2e-dev/web@0.17.2` だけを導入します（`package.json` に `"type": "module"` を入れておくと、`.ts` ファイルでそのまま ESM の `import` とトップレベル `await` が書けます）。
+テストランナーを一切入れない別の単体プロジェクトで始める場合は、`e2e` を入れずに `@e2e-dev/core@0.26.1` と `@e2e-dev/web@0.17.2` だけを導入します（`package.json` に `"type": "module"` を入れておくと、`.ts` ファイルでそのまま ESM の `import` とトップレベル `await` が書けます）。
 
 この章で使う読み込み先は 3 つに分かれます。
 
@@ -193,7 +193,7 @@ npx e2e run tests/16-core-and-multi-session
 ```
 
 ```text title="期待される出力"
- RUN  e2e v0.26.0 /path/to/my-e2e-hands-on
+ RUN  e2e v0.26.1 /path/to/my-e2e-hands-on
       run 01a2... · targets: web
 
  ✓ |web| tests/16-core-and-multi-session/shared-room.e2e.ts (3 tests) 9.11s

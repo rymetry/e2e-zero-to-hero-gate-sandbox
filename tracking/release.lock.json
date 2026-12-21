@@ -1,8 +1,8 @@
 {
   "$comment": "教材が前提にする e2e-inc/e2e のリリースタグ。pnpm release:diff -- --update <tag> で進める。",
-  "e2e": "e2e@0.26.0",
+  "e2e": "e2e@0.26.1",
   "@e2e-dev/web": "@e2e-dev/web@0.17.2",
-  "@e2e-dev/core": "@e2e-dev/core@0.26.0",
+  "@e2e-dev/core": "@e2e-dev/core@0.26.1",
   "@e2e-dev/acp": "@e2e-dev/acp@0.1.5",
   "@e2e-dev/html-reporter": "@e2e-dev/html-reporter@0.0.4",
   "@e2e-dev/github": "@e2e-dev/github@0.4.7",

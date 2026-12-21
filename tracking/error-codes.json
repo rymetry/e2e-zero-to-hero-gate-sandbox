@@ -1,6 +1,6 @@
 {
   "$comment": "e2e のエラーコード一覧（e2e-inc/e2e の docs/reference/errors.mdx の表に載っているコード）と、そのうちエラー逆引き（src/lib/errors.ts）に載せないと決めたコード。codes は release.lock.json の e2e と同じ版の errors.mdx（devDependencies の e2e に同梱の node_modules/e2e/docs/reference/errors.mdx）から作り直す。作り直したら、新しいコードを逆引きに足すか notInReverseLookup に入れるかを決める。",
-  "source": "e2e@0.26.0 docs/reference/errors.mdx",
+  "source": "e2e@0.26.1 docs/reference/errors.mdx",
   "codes": [
     "ACTION_FAILED",
     "APP_ALREADY_RUNNING",

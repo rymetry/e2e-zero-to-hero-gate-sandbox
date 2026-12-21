@@ -336,7 +336,7 @@ export const slowService = defineService({
 
 **ローカル API エミュレータと `close()` を `yield` しない原則**
 
-GitHub、Stripe、Resend などの外部 API を API キーもネットワークもなしで再現したいときは、[`emulate`](https://e2e.com/docs/integrations) のようなローカル API エミュレータを service として起動できます。このとき、`close()` を持つエミュレータ本体を丸ごと `yield` してはいけません。どのテストからも `close()` を呼べてしまい、全ワーカーで共有する service が止まってしまうためです。`{ url: emulator.url }` や必要な読み取り関数だけをプレーンなオブジェクトにして `yield` し、終了処理は `yield` の後ろに置きます。
+GitHub、Stripe、Resend などの外部 API を API キーもネットワークもなしで再現したいときは、[`emulate`](https://e2e.com/docs/integrations/emulate) のようなローカル API エミュレータを service として起動できます。このとき、`close()` を持つエミュレータ本体を丸ごと `yield` してはいけません。どのテストからも `close()` を呼べてしまい、全ワーカーで共有する service が止まってしまうためです。`{ url: emulator.url }` や必要な読み取り関数だけをプレーンなオブジェクトにして `yield` し、終了処理は `yield` の後ろに置きます。
 
 ```ts
 import { createEmulator } from 'emulate';
@@ -372,7 +372,7 @@ export const resend = defineService({
 ## 参考ドキュメント
 
 - [Services](https://e2e.com/docs/services)（公式ドキュメント）: 全部。
-- [emulate](https://e2e.com/docs/integrations): ローカル API エミュレータを service として起動する例。
+- [emulate](https://e2e.com/docs/integrations/emulate): ローカル API エミュレータを service として起動する例。
 - [config リファレンス（services）](https://e2e.com/docs/reference/config#services): 起動と停止の順序、`startupTimeout` と `shutdownTimeout`、エラー一覧。
 - [config リファレンス（command）](https://e2e.com/docs/reference/config#command): `env` 関数、`inheritEnv`、`cwd`、`log`、`reuseExisting`。
 - [config リファレンス（Free ports）](https://e2e.com/docs/reference/config#free-ports): ポート `0` の `app.url`。
