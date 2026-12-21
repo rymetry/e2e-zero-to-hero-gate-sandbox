@@ -77,6 +77,20 @@ Cloudflare の配信時刻はミリ秒より細かい桁も含めて比較しま
 - **稼働 SHA の食い違い**　`/build-info.json` と最新の GitHub 配信記録が異なる場合、公開 SHA を再取得してから実行中ジョブと配信記録を読み戻します。照合中に最新の稼働記録が切り替わった場合は次回に再照合します。配信ジョブの実行中や、公開版が未確定の配信対象と一致するときは完了・復旧後に再照合します。未確定の履歴が残っていても、どの対象にも一致しない公開版は調査が必要です。差が確定すると無人照合ジョブが `LIVE_SHA_DRIFT` で失敗します。保留管理 Issue を再オープンします。実行中の配信ジョブの完了を待ち、未確定配信が残った場合は承認付き `reconcile` で解消してから `STOP_CONFIRMED` を確認します。Cloudflare Dashboard の Deployment ID・Version ID・実配信時刻・公開 SHA と GitHub の記録を照合します。未確定の Deployment がない場合、`reconcile` は既存の成功記録を修復しません。既知の記録済み版へ戻すと決めた場合は `rollback` を承認付きで実行し、公開 SHA と配信記録の一致を確認します。復旧中も保留を維持し、直接の `wrangler deploy` / `rollback` や `pnpm cf:deploy` は使用しません。
 - **観点 18 の履歴**　`post-deploy-reminder.yml` は作成者と本文先頭の識別行に加え、生成時のタイトルか識別行直後の見出しを確認し、閉じた Issue の履歴も調べます。引用・コードフェンス・HTML 要素内の識別行は投稿先の特定にも既通知の判定にも使いません。空行や行末の空白、ラベルの変更は履歴に影響しません。先頭にメモを追記した場合は自動生成されたタイトルと識別行直後の見出しも照合します。未通知の配信があり、候補外の Issue にも通知履歴が見つかった場合は新規作成を止めます。停止時は既存 Issue の先頭に `<!-- post-deploy-check:deployments -->` を一つだけ復元し、自動生成時のタイトルか直後の見出しも戻して再実行します。通知コメントの識別情報は保持します。公開 SHA と対象配信 SHA の不一致警告が出た場合、後続配信の有無も調べ、対象版の観点 18 を別々に記録します。
 
+### 定期補完の実行が見当たらないとき
+
+1. 対象リポジトリで次のコマンドを実行し、観測日時（UTC）、既定ブランチの SHA と cron、ワークフローの状態、定期実行の ID を記録します。
+
+   ```bash
+   gh api 'repos/{owner}/{repo}' --jq .default_branch
+   gh api 'repos/{owner}/{repo}/actions/workflows/deploy-production.yml' --jq '[.id,.state,.path]'
+   gh run list --workflow deploy-production.yml --event schedule --limit 10 --json databaseId,createdAt,headSha,status,conclusion
+   gh run list --event schedule --limit 10 --json workflowName,databaseId,createdAt,headSha
+   ```
+
+2. 実行があれば候補選定と `readonly-reconcile` の結果、配信ジョブ、配信記録と通知を照合します。実行が0件の場合は、配信判定による停止とは区別します。既定ブランチの定義・変更履歴、Actions の有効状態、cron を変更したアカウント、同時期の他の定期実行と [GitHub Status](https://www.githubstatus.com/) を確認します。
+3. [GitHub の定期実行](https://docs.github.com/en/actions/how-tos/troubleshoot-workflows)は遅延や欠落があり得ます。30分は起動予定の間隔です。未実行が続く場合は日時・対象 SHA・比較結果を添えて管理者へ連絡します。未配信を解消する場合は対象と公開状態を確認し、承認付きの例外操作を使います。push の再実行や手動操作の成功は、定期実行の検収には含めません。
+
 ## 5. Dependabot 自動マージ・スキル同期・緊急停止
 
 - **自動マージ対象**: 公開保留中・公開可能時とも、通常 npm patch/minor（`0.x` minor・ルート開発用 `wrangler` 含む、cooldown なし）と許可済み非 major Actions（案 2a: 7 日 cooldown・許可 Action・40 桁 SHA 固定・GitHub Tags API 実コミット照合・バージョン更新のみの差分）を自動承認・自動マージします。`pnpm-lock.yaml` は標準 `YAML.safe_load` で直接解決版と peer 依存を区別します。同期コミットを含む手動対象は追加コミットを保持したまま確認します。`strict: true` で自動対象の Dependabot PR が `main` の更新を取り込む必要がある場合は、PR コメントの `@dependabot rebase` を使用します。GitHub の `Update branch` ボタンは人間名義のコミットを追加することがあり、`UNVERIFIED_OR_FOREIGN_COMMIT` で自動マージ・自動配信の対象外となります。停止状態を取得できない場合は予約解除を試み、解除に成功しても異常終了します。Actions の失敗原因と予約の読み戻し結果を確認します。

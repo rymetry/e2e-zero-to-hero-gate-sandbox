@@ -9667,6 +9667,19 @@ describe('approved single-record recovery', () => {
     },
   );
 
+  it.each([
+    ['exclude-failed', () => [legacy(), live()]],
+    ['missing-run', () => [interruptedSeed()]],
+  ] as const)(
+    'rejects a non-deployment confirmation for %s without a pending dispatch',
+    async (kind, records) => {
+      const { cli, sent, env } = scenario(kind, records());
+      env.CONFIRM_NOT_DEPLOYED_ON_CLOUDFLARE = 'true';
+      await expect(cli.cmdReconcile()).rejects.toThrow('RECOVERY_CONFIRM');
+      expect(sent).toEqual([]);
+    },
+  );
+
   it('allows a new baseline registration after clearing an unregistered seed with a missing run', async () => {
     const { cli, sent, outputs, env } = scenario('missing-run', [
       interruptedSeed(),
