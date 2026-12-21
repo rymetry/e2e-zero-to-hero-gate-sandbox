@@ -1,0 +1,50 @@
+name: Restore isolated test page
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  deployments: read
+
+jobs:
+  bootstrap:
+    if: github.repository == 'rymetry/e2e-zero-to-hero-gate-sandbox' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment:
+      name: production-manual
+      deployment: false
+    concurrency:
+      group: production-deploy
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26
+      - run: pnpm --dir .github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: 検証用 main と保留状態と専用 Worker を確認する
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/issues/7" --jq .state)" = open
+          test "$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=sandbox-release-22eae19" --jq length)" = 0
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          jq -e '.name == "e2e-zero-to-hero-gate-sandbox" and .workers_dev == true and .assets.directory == "./dist" and (keys - ["$schema","name","compatibility_date","assets","workers_dev","preview_urls","previews","observability"] == [])' wrangler.jsonc
+      - name: 実験開始時点の隔離専用ページへ戻す
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          base="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/e2e-zero-to-hero-gate-sandbox"
+          printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" | curl --silent --show-error --fail --config - "$base/deployments" |
+            jq -e '.success and (.result.deployments[0].id == "3843fe11-db32-4e44-a700-0c9c1829c148") and (.result.deployments[0].versions == [{"version_id":"d76c0044-fe4f-4c06-9a73-9a3468374b02","percentage":100}])'
+          .github/wrangler/node_modules/.bin/wrangler rollback b95c3a67-ee8c-4be5-acfc-495b0b475465 --config wrangler.jsonc --yes --message "deployRequestId=rb-$GITHUB_RUN_ID-1-03b33742e0ed mode=rollback targetSha=03b33742e0ed979d704f2b092dd14dd31b0c7051"

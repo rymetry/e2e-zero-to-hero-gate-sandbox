@@ -573,7 +573,7 @@ export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
     const { databaseId, environment, latestState } = record;
     if (!isPositiveId(databaseId) || ids.has(databaseId)) {
       throw new Error(
-        'sandbox-legacy-10 の配信記録が不正です（ID の重複または欠損）',
+        'sandbox-release-22eae19 の配信記録が不正です（ID の重複または欠損）',
       );
     }
     ids.add(databaseId);
@@ -591,14 +591,14 @@ export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
       (!terminal && !GRAPHQL_PENDING_STATES.includes(latestState))
     ) {
       throw new Error(
-        '配信と停止確認に必要な sandbox-legacy-10 の配信記録が不正です',
+        '配信と停止確認に必要な sandbox-release-22eae19 の配信記録が不正です',
       );
     }
   }
 }
 
 /**
- * 明示的な配信記録（sandbox-legacy-10）から現在の稼働 SHA・最新切り戻し・未確定配信を算出する。
+ * 明示的な配信記録（sandbox-release-22eae19）から現在の稼働 SHA・最新切り戻し・未確定配信を算出する。
  * 稼働版の順序は Cloudflare 実配信時刻（cfDeployedAt）のみを使い、GitHub 登録時刻で代用しない。
  * @param {readonly {
  *   databaseId: number,
