@@ -10,7 +10,6 @@ on:
   workflow_run:
     workflows: [CI, Deploy Production, Deploy Production (Manual Operations)]
     types: [completed]
-  deployment_status:
   push:
     branches: [main]
   schedule:
@@ -72,8 +71,6 @@ jobs:
       github.event_name == 'schedule' ||
       (github.event_name == 'issues' &&
       format('{0}', github.event.issue.number) == vars.RELEASE_HOLD_ISSUE_NUMBER) ||
-      (github.event_name == 'deployment_status' &&
-      github.event.deployment.environment == 'sandbox-release-3207501') ||
       github.event_name == 'workflow_run' ||
       (github.event_name == 'workflow_dispatch' && inputs.pr_number == '')
     runs-on: ubuntu-latest
