@@ -116,6 +116,7 @@ function makeHoldIssueResponse(
             stateReason: 'NOT_PLANNED',
             author: { login: 'rymetry' },
             timelineItems: {
+              totalCount: 1,
               nodes: [
                 {
                   id: holdEventId,
@@ -140,6 +141,7 @@ function makeHoldIssueResponse(
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: holdEventId,
@@ -492,6 +494,153 @@ describe('fetchCloudflareState validation', () => {
   });
 });
 
+describe('cmdReconcile record identity', () => {
+  const request = 'fwd-500-1-333333333333';
+  const pending = makeGraphqlDeploymentNode({
+    databaseId: 201,
+    sha: SHA_NEW,
+    deployRequestId: request,
+    latestState: 'QUEUED',
+    latestDescription: 'v1 phase=pre-fence',
+  });
+  const success = makeGraphqlDeploymentNode({
+    databaseId: 202,
+    sha: SHA_NEW,
+    deployRequestId: request,
+  });
+
+  function reconcile(
+    records: (typeof pending)[],
+    { runId = 500, status = 'completed', override = false, match = true } = {},
+  ) {
+    const sent: unknown[] = [];
+    const summary: string[] = [];
+    const outputs: Record<string, string> = {};
+    const cli = createDeployProductionCli({
+      env: {
+        GH_REPO: REPO,
+        GITHUB_RUN_ID: '900',
+        CONFIRM_NOT_DEPLOYED_ON_CLOUDFLARE: String(override),
+        TARGET_DEPLOYMENT_ID: override ? '201' : '',
+        DEPLOY_REASON: '手動で確認',
+      },
+      ghJson: ([, url]) => {
+        if (url === 'graphql') return makeDeploymentsGraphqlResponse(records);
+        if (url.includes('/statuses?')) return [];
+        if (url === `repos/${REPO}/actions/runs/500`) {
+          if (runId === 0) throw new Error('HTTP 503');
+          return { id: runId, status };
+        }
+        throw new Error(url);
+      },
+      fetchCloudflareState: async () => ({
+        cfDeployments: match
+          ? [
+              {
+                id: CF_DEP_NEW,
+                createdOn: '2026-12-19T02:01:00Z',
+                message: `deployRequestId=${request} mode=forward targetSha=${SHA_NEW}`,
+                versions: [{ versionId: CF_VER_NEW, percentage: 100 }],
+              },
+            ]
+          : [],
+        cfVersions: [{ id: CF_VER_NEW, tag: request }],
+      }),
+      ghSend: (_method, path, payload) => sent.push({ path, payload }),
+      writeOutputs: (out) => Object.assign(outputs, out),
+      appendSummary: (lines) => summary.push(...lines),
+    });
+    return { result: cli.cmdReconcile(), summary, outputs, sent };
+  }
+
+  it.each([
+    {
+      second: { ...pending, databaseId: 202 },
+      override: false,
+      match: true,
+      count: 2,
+    },
+    {
+      second: { ...pending, databaseId: 202 },
+      override: true,
+      match: false,
+      count: 2,
+    },
+    { second: success, override: true, match: true, count: 1 },
+    {
+      second: makeGraphqlDeploymentNode({
+        databaseId: 202,
+        sha: SHA_LIVE,
+        latestDescription:
+          'v1 at=2026-12-19T02:01:00Z ver=ver-new-333 dep=cfdep-new-333',
+      }),
+      override: false,
+      match: true,
+      count: 1,
+    },
+  ])(
+    'never reuses an ambiguous request or a recorded Cloudflare deployment %#',
+    async ({ second, override, match, count }) => {
+      const { result, summary, outputs, sent } = reconcile([pending, second], {
+        override,
+        match,
+      });
+      await expect(result).rejects.toThrow(`未確定の配信が ${count} 件`);
+      expect(sent).toEqual([]);
+      expect(outputs).toEqual({ outcome: 'indeterminate' });
+      expect(summary.join('\n')).toContain('AMBIGUOUS_DEPLOYMENT_IDENTITY');
+    },
+  );
+
+  it('still reconciles an unrelated claim when another request is ambiguous', async () => {
+    const other = makeGraphqlDeploymentNode({
+      databaseId: 203,
+      sha: SHA_OTHER,
+      deployRequestId: 'other',
+      latestState: null,
+    });
+    const { result, sent, outputs } = reconcile([pending, success, other]);
+    await expect(result).rejects.toThrow('未確定の配信が 1 件');
+    expect(sent).toEqual([
+      {
+        path: `repos/${REPO}/deployments/203/statuses`,
+        payload: {
+          state: 'failure',
+          auto_inactive: false,
+          description: 'v1 reconciled=not-started-pre-dispatch run=900',
+        },
+      },
+    ]);
+    expect(outputs).toEqual({ outcome: 'indeterminate' });
+  });
+
+  it.each([
+    { runId: 501, override: false, reason: 'SOURCE_RUN_ID_MISMATCH' },
+    { runId: 501, override: true, reason: 'SOURCE_RUN_ID_MISMATCH' },
+    { runId: 0, override: true, reason: 'SOURCE_RUN_UNAVAILABLE' },
+    {
+      runId: 500,
+      status: 'in_progress',
+      override: true,
+      reason: 'SOURCE_RUN_NOT_COMPLETED_OR_UNPROVEN',
+    },
+  ])(
+    'keeps pre-dispatch claims pending on $reason (override=$override)',
+    async ({ runId, status, override, reason }) => {
+      const { result, summary, sent, outputs } = reconcile([pending], {
+        runId,
+        status,
+        override,
+        match: false,
+      });
+      await expect(result).rejects.toThrow('未確定の配信が 1 件');
+      expect(sent).toEqual([]);
+      expect(outputs).toEqual({ outcome: 'indeterminate' });
+      expect(summary.join('\n')).toContain(reason);
+    },
+  );
+});
+
 describe('cmdReconcile pagination, single-target override, and conflict protection', () => {
   it.each(['queued', 'empty'])(
     'keeps a dispatch observed in GraphQL unresolved when REST history is %s',
@@ -526,7 +675,7 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
                 ];
           }
           if (url === `repos/${REPO}/actions/runs/500`) {
-            return { status: 'completed' };
+            return { id: 500, status: 'completed' };
           }
           throw new Error(`Unexpected ghJson: ${url}`);
         },
@@ -597,7 +746,7 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
           ];
         }
         if (url === `repos/${REPO}/actions/runs/500`) {
-          return { status: 'completed' };
+          return { id: 500, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
       },
@@ -663,7 +812,7 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
           return [];
         }
         if (url === `repos/${REPO}/actions/runs/501`) {
-          return { status: 'completed' };
+          return { id: 501, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
       },
@@ -738,7 +887,7 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
             throw new Error('HTTP 502 Bad Gateway');
           }
           if (url === `repos/${REPO}/actions/runs/502`) {
-            return { status: 'completed' };
+            return { id: 502, status: 'completed' };
           }
           throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
         },
@@ -802,7 +951,7 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
           ];
         }
         if (url.includes('/actions/runs/504')) {
-          return { status: 'completed' };
+          return { id: 504, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson: ${url}`);
       },
@@ -858,7 +1007,7 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
         ];
       }
       if (url.includes('/actions/runs/')) {
-        return { status: 'completed' };
+        return { id: Number(url.split('/').at(-1)), status: 'completed' };
       }
       throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
     };
@@ -967,7 +1116,7 @@ describe('cmdReconcile pagination, single-target override, and conflict protecti
           ];
         }
         if (url.includes('/actions/runs/701')) {
-          return { status: 'completed' };
+          return { id: 701, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
       },
@@ -1649,6 +1798,49 @@ describe('cmdRollback pair verification, CF version check, and post-rollback liv
     expect(effects).toContain('failure');
     expect(effects).not.toContain('rollback');
     expect(effects).not.toContain('in_progress');
+  });
+
+  it('rejects a new hold during the stop observation before claiming rollback', async () => {
+    const gh = makeRollbackBaseGhJson();
+    const effects: string[] = [];
+    let observedDeployments = false;
+    const cli = createDeployProductionCli({
+      env: {
+        GH_REPO: REPO,
+        CLOUDFLARE_ACCOUNT_ID: 'acc-1',
+        CLOUDFLARE_API_TOKEN: 'tok-1',
+        RELEASE_HOLD_ISSUE_NUMBER: '99',
+        TARGET_SHA: SHA_PREV,
+        ROLLBACK_VERSION_ID: CF_VER_PREV,
+        DEPLOY_REASON: 'Rollback test',
+        GITHUB_RUN_ID: '850',
+        SELF_JOB_NAME: 'rollback',
+      },
+      ghJson: (args) => {
+        const query = args.join(' ');
+        if (query.includes('deployments(')) observedDeployments = true;
+        if (observedDeployments && query.includes('issue(number:'))
+          return makeReopenedHold();
+        return gh(args);
+      },
+      ghSend: (_method, path, payload) => {
+        effects.push(
+          path.endsWith('/deployments')
+            ? 'created'
+            : String((payload as { state: string }).state),
+        );
+        return { id: 600, sha: SHA_PREV };
+      },
+      fetchCloudflareState: async () => {
+        effects.push('cloudflare');
+        return { cfDeployments: [], cfVersions: [{ id: CF_VER_PREV }] };
+      },
+      execWrangler: () => effects.push('rollback'),
+    });
+    await expect(cli.cmdRollback()).rejects.toThrow(
+      /STOP_INDETERMINATE.*HOLD_EVENT_ID_MISMATCH/,
+    );
+    expect(effects).toEqual([]);
   });
 
   it('blocks rollback before contacting Cloudflare if a queued record cannot be identified', async () => {
@@ -3620,6 +3812,135 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
     },
   );
 
+  it.each(['SUCCESS', 'FAILURE'])(
+    'reports a structurally corrupt finalized %s record even when another valid success exists',
+    async (latestState) => {
+      const corrupted = makeGraphqlDeploymentNode({
+        databaseId: 301,
+        sha: SHA_OTHER,
+        latestState,
+      });
+      corrupted.payload = JSON.stringify({
+        ...JSON.parse(corrupted.payload),
+        schema: 'unknown-schema',
+      });
+      const nodes = [
+        corrupted,
+        makeGraphqlDeploymentNode({ databaseId: 300, sha: SHA_LIVE }),
+      ];
+      const sent: unknown[] = [];
+      const outputs: Record<string, string> = {};
+      const summary: string[] = [];
+      const cli = createDeployProductionCli({
+        env: { GH_REPO: REPO, SITE_URL: 'https://example.test' },
+        ghJson: (args) => {
+          if (args.join(' ').includes('deployments(')) {
+            return makeDeploymentsGraphqlResponse(nodes);
+          }
+          throw new Error(args.join(' '));
+        },
+        fetchImpl: async () => makeJsonResponse({ sha: SHA_LIVE }),
+        ghSend: (...args) => sent.push(args),
+        writeOutputs: (out) => Object.assign(outputs, out),
+        appendSummary: (lines) => summary.push(...lines),
+        log: () => {},
+      });
+      await expect(cli.cmdReadonlyReconcile()).rejects.toThrow(
+        /production-release.*配信記録が不正/,
+      );
+      expect(summary.join('\n')).toContain('不正な確定済みレコード');
+      expect(summary.join('\n')).toContain(
+        'GitHub 記録の最新稼働 SHA: `取得不可',
+      );
+      summary.length = 0;
+      await expect(cli.cmdReconcile()).rejects.toThrow(
+        /production-release.*配信記録が不正/,
+      );
+      expect(outputs).toEqual({ outcome: 'indeterminate' });
+      expect(summary.join('\n')).toContain('不正な確定済みレコード');
+      expect(summary.join('\n')).not.toContain('未確定の配信はありません');
+      expect(sent).toEqual([]);
+    },
+  );
+
+  it('backfills a uniquely identified pending deployment but reports structurally corrupt finalized history as indeterminate', async () => {
+    const corrupt = makeGraphqlDeploymentNode({
+      databaseId: 302,
+      sha: SHA_LIVE,
+    });
+    corrupt.payload = '{}';
+    const requestId = 'fwd-303-1-333333333333';
+    const pending = makeGraphqlDeploymentNode({
+      databaseId: 303,
+      sha: SHA_NEW,
+      deployRequestId: requestId,
+      sourceRunId: 900,
+      latestState: 'IN_PROGRESS',
+      latestDescription: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
+    });
+    const sent: unknown[] = [];
+    const outputs: Record<string, string> = {};
+    const summary: string[] = [];
+    const cli = createDeployProductionCli({
+      env: { GH_REPO: REPO, GITHUB_RUN_ID: '901' },
+      ghJson: (args) => {
+        if (args.join(' ').includes('deployments(')) {
+          return makeDeploymentsGraphqlResponse([corrupt, pending]);
+        }
+        if (
+          args[1] ===
+          `repos/${REPO}/deployments/303/statuses?per_page=100&page=1`
+        ) {
+          return [
+            {
+              state: 'in_progress',
+              description: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
+            },
+          ];
+        }
+        if (args[1] === `repos/${REPO}/actions/runs/900`) {
+          return { id: 900, status: 'completed' };
+        }
+        throw new Error(args.join(' '));
+      },
+      fetchCloudflareState: async () => ({
+        cfDeployments: [
+          {
+            id: CF_DEP_NEW,
+            createdOn: '2026-12-19T02:00:00Z',
+            message: `deployRequestId=${requestId} mode=forward targetSha=${SHA_NEW}`,
+            versions: [{ versionId: CF_VER_NEW, percentage: 100 }],
+          },
+        ],
+        cfVersions: [{ id: CF_VER_NEW, tag: requestId }],
+      }),
+      ghSend: (...args) => sent.push(args),
+      writeOutputs: (out) => Object.assign(outputs, out),
+      appendSummary: (lines) => summary.push(...lines),
+    });
+    await expect(cli.cmdReconcile()).rejects.toThrow(
+      /production-release.*配信記録が不正/,
+    );
+    expect(sent).toEqual([
+      [
+        'POST',
+        `repos/${REPO}/deployments/303/statuses`,
+        {
+          state: 'success',
+          auto_inactive: false,
+          description: formatSuccessStatusDescription({
+            cfDeployedAt: '2026-12-19T02:00:00Z',
+            cfVersionId: CF_VER_NEW,
+            cfDeploymentId: CF_DEP_NEW,
+          }),
+        },
+      ],
+    ]);
+    expect(outputs).toEqual({ outcome: 'indeterminate' });
+    expect(summary.join('\n')).toContain('#303');
+    expect(summary.join('\n')).toContain('不正な確定済みレコード');
+  });
+
   it('cmdReconcile fails closed with outcome indeterminate when corrupt SUCCESS exists with 0 unresolved deployments, and returns noop when healthy', async () => {
     const corruptCases = [
       {
@@ -3766,7 +4087,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
           ];
         }
         if (url === `repos/${REPO}/actions/runs/599`) {
-          return { status: 'completed' };
+          return { id: 599, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
       },
@@ -3861,7 +4182,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
           ];
         }
         if (url === `repos/${REPO}/actions/runs/598`) {
-          return { status: 'completed' };
+          return { id: 598, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
       },
@@ -3939,7 +4260,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
           ];
         }
         if (url === `repos/${REPO}/actions/runs/597`) {
-          return { status: 'completed' };
+          return { id: 597, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson call: ${args.join(' ')}`);
       },
@@ -3976,6 +4297,7 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
   it('cmdReadonlyReconcile emits corrupt SUCCESS warning with reason in summary and log instead of silently reporting unregistered SHA', async () => {
     const runReadonly = async (
       nodes: ReturnType<typeof makeGraphqlDeploymentNode>[],
+      errorReason?: string,
     ) => {
       const summary: string[] = [];
       const logs: string[] = [];
@@ -4000,25 +4322,32 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
         appendSummary: (lines) => summary.push(...lines),
         log: (...args) => logs.push(args.map(String).join(' ')),
       });
-      await cli.cmdReadonlyReconcile();
+      if (errorReason) {
+        await expect(cli.cmdReadonlyReconcile()).rejects.toThrow(errorReason);
+      } else {
+        await cli.cmdReadonlyReconcile();
+      }
       return { summaryText: summary.join('\n'), logText: logs.join('\n') };
     };
 
     // Corrupt SUCCESS (MISSING_OR_INVALID_CF_DEPLOYED_AT) + older unresolved #199
-    const corruptWithUnresolved = await runReadonly([
-      makeGraphqlDeploymentNode({
-        databaseId: 200,
-        sha: SHA_LIVE,
-        latestState: 'SUCCESS',
-        latestDescription: 'corrupt-without-cf-meta',
-      }),
-      makeGraphqlDeploymentNode({
-        databaseId: 199,
-        sha: SHA_NEW,
-        latestState: 'IN_PROGRESS',
-        latestDescription: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
-      }),
-    ]);
+    const corruptWithUnresolved = await runReadonly(
+      [
+        makeGraphqlDeploymentNode({
+          databaseId: 200,
+          sha: SHA_LIVE,
+          latestState: 'SUCCESS',
+          latestDescription: 'corrupt-without-cf-meta',
+        }),
+        makeGraphqlDeploymentNode({
+          databaseId: 199,
+          sha: SHA_NEW,
+          latestState: 'IN_PROGRESS',
+          latestDescription: `v1 phase=${PHASE_CF_DISPATCH_STARTED}`,
+        }),
+      ],
+      'MISSING_OR_INVALID_CF_DEPLOYED_AT',
+    );
     for (const text of [
       corruptWithUnresolved.summaryText,
       corruptWithUnresolved.logText,
@@ -4030,14 +4359,17 @@ describe('corrupt SUCCESS deployment record handling in cmdReconcile and cmdRead
     }
 
     // Corrupt SUCCESS (INVALID_SUCCESS_DEPLOYMENT_SHA) with 0 unresolved
-    const corruptSha = await runReadonly([
-      makeGraphqlDeploymentNode({
-        databaseId: 201,
-        sha: SHA_LIVE,
-        payloadTargetSha: SHA_OTHER,
-        latestState: 'SUCCESS',
-      }),
-    ]);
+    const corruptSha = await runReadonly(
+      [
+        makeGraphqlDeploymentNode({
+          databaseId: 201,
+          sha: SHA_LIVE,
+          payloadTargetSha: SHA_OTHER,
+          latestState: 'SUCCESS',
+        }),
+      ],
+      'INVALID_SUCCESS_DEPLOYMENT_SHA',
+    );
     for (const text of [corruptSha.summaryText, corruptSha.logText]) {
       expect(text).toContain('INVALID_SUCCESS_DEPLOYMENT_SHA');
       expect(text).toContain('不正な SUCCESS レコード');
@@ -4112,7 +4444,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
           ];
         }
         if (url === `repos/${REPO}/actions/runs/1100`) {
-          return { status: 'completed' };
+          return { id: 1100, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson: ${url}`);
       },
@@ -4259,7 +4591,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
             ];
           }
           if (url === `repos/${REPO}/actions/runs/1102`) {
-            return { status: 'completed' };
+            return { id: 1102, status: 'completed' };
           }
           throw new Error(`Unexpected ghJson: ${url}`);
         },
@@ -4462,7 +4794,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
           ];
         }
         if (url === `repos/${REPO}/actions/runs/1104`) {
-          return { status: 'completed' };
+          return { id: 1104, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson: ${url}`);
       },
@@ -5165,7 +5497,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
           ];
         }
         if (url === `repos/${REPO}/actions/runs/1301`) {
-          return { status: 'completed' };
+          return { id: 1301, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson: ${url}`);
       },
@@ -5266,7 +5598,7 @@ describe('Cloudflare pagination & completeness guarantee', () => {
           ];
         }
         if (url === `repos/${REPO}/actions/runs/1302`) {
-          return { status: 'completed' };
+          return { id: 1302, status: 'completed' };
         }
         throw new Error(`Unexpected ghJson: ${url}`);
       },
@@ -5668,6 +6000,7 @@ describe('catch-up deployment after approval', () => {
     after = released,
     baseSha = SHA_PREV,
     expectedHold = 'CE_HOLD_10',
+    mode = 'catch-up',
   } = {}) {
     const summary: string[] = [];
     const wrangler: string[][] = [];
@@ -5676,7 +6009,7 @@ describe('catch-up deployment after approval', () => {
     const { bundleDir, gateDir, manifestSha256 } = prepareBundleAndGateDirs({
       bundleSubdir: 'deploy-bundle',
       targetSha: SHA_NEW,
-      deployMode: 'catch-up',
+      deployMode: mode,
       deployRequestId: requestId,
     });
     const sent: Array<{ method: string; path: string; payload: unknown }> = [];
@@ -5690,7 +6023,7 @@ describe('catch-up deployment after approval', () => {
         RELEASE_HOLD_ISSUE_NUMBER: '99',
         RELEASE_OWNERS: 'rymetry',
         TARGET_SHA: SHA_NEW,
-        DEPLOY_MODE: 'catch-up',
+        DEPLOY_MODE: mode,
         DEPLOY_REQUEST_ID: requestId,
         ...(baseSha && { BASE_DEPLOYED_SHA: baseSha }),
         EXPECTED_HOLD_EVENT_ID: expectedHold,
@@ -5771,6 +6104,16 @@ describe('catch-up deployment after approval', () => {
     return { outputs, sent, wrangler, cfReads, summary: summary.join('\n') };
   }
 
+  it('rejects rollback mode through the forward deployment command', async () => {
+    await expect(
+      deploy({
+        mode: 'rollback',
+        before: makeHoldIssueResponse('OPEN'),
+        expectedHold: 'open:99:initial',
+      }),
+    ).rejects.toThrow('未対応の DEPLOY_MODE です: rollback');
+  });
+
   it('stops catch-up if the live version changed to a different branch during approval', async () => {
     const result = await deploy({ includesLive: false });
     expect(result.outputs).toEqual({ outcome: 'aborted' });
@@ -5801,7 +6144,53 @@ describe('catch-up deployment after approval', () => {
     },
   );
 
+  function withReleaseTimelineCount(totalCount: unknown) {
+    const response = makeHoldIssueResponse('RELEASED');
+    Object.assign(response.data.repository.issue?.timelineItems ?? {}, {
+      totalCount,
+    });
+    return response;
+  }
+
+  it('accepts only the latest ClosedEvent from multiple previous closes', async () => {
+    const response = withReleaseTimelineCount(2);
+    const result = await deploy({ before: response, after: response });
+    expect(result.outputs.outcome).toBe('success');
+    expect(result.wrangler).toHaveLength(1);
+  });
+
+  const excessiveNodes = withReleaseTimelineCount(2);
+  const excessiveTimeline = excessiveNodes.data.repository.issue?.timelineItems;
+  if (excessiveTimeline) {
+    Object.assign(excessiveTimeline, {
+      nodes: [
+        {
+          id: 'CE_OLD',
+          actor: { login: 'rymetry' },
+          createdAt: '2026-12-18T23:00:00Z',
+          closer: null,
+        },
+        ...excessiveTimeline.nodes,
+      ],
+    });
+  }
   const blocked = [
+    {
+      state: excessiveNodes,
+      reason: 'HOLD_ISSUE_UNAVAILABLE',
+    },
+    {
+      state: { ...released, errors: [{ message: 'Partial GraphQL result' }] },
+      reason: 'HOLD_ISSUE_UNAVAILABLE',
+    },
+    {
+      state: withReleaseTimelineCount(0),
+      reason: 'HOLD_ISSUE_UNAVAILABLE',
+    },
+    {
+      state: withReleaseTimelineCount(undefined),
+      reason: 'HOLD_ISSUE_UNAVAILABLE',
+    },
     {
       state: makeHoldIssueResponse('MISSING_CLOSER'),
       reason: 'HOLD_CLOSED_UNTRUSTED',
@@ -6852,7 +7241,7 @@ describe('cross-page Cloudflare pagination completeness for /deployments and /ve
                 ];
           }
           if (url === `repos/${REPO}/actions/runs/1301`) {
-            return { status: 'completed' };
+            return { id: 1301, status: 'completed' };
           }
           throw new Error(`Unexpected ghJson: ${url}`);
         },
@@ -7108,7 +7497,7 @@ describe('cross-page Cloudflare pagination completeness for /deployments and /ve
             ];
           }
           if (url === `repos/${REPO}/actions/runs/1302`) {
-            return { status: 'completed' };
+            return { id: 1302, status: 'completed' };
           }
           throw new Error(`Unexpected ghJson: ${url}`);
         },
@@ -7736,12 +8125,13 @@ describe('cross-page Cloudflare pagination completeness for /deployments and /ve
             return {
               data: {
                 repository: {
+                  nameWithOwner: REPO,
                   issue: {
                     number: 77,
                     state: 'OPEN',
                     stateReason: null,
                     author: { login: 'rymetry' },
-                    timelineItems: { nodes: [] },
+                    timelineItems: { totalCount: 0, nodes: [] },
                   },
                 },
               },
@@ -7797,6 +8187,7 @@ describe('cross-page Cloudflare pagination completeness for /deployments and /ve
         (sent[0].body as { body?: string } | null)?.body ?? '',
       );
       expect(commentBody).toContain('STOP_INDETERMINATE');
+      expect(commentBody).toContain('STATE_FETCH_ERROR');
       expect(commentBody).not.toContain('STOP_CONFIRMED');
     }
   });

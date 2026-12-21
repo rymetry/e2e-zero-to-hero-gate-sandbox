@@ -10,10 +10,7 @@ import {
   DEPENDABOT_LOGIN,
   evaluateDependabotPolicy,
 } from './lib/dependabot-policy.mjs';
-import {
-  isGhHttpStatus,
-  resolveNextGraphqlCursor,
-} from './lib/release-shared.mjs';
+import { resolveNextGraphqlCursor } from './lib/release-shared.mjs';
 import {
   DEFAULT_REQUIRED_CHECK_NAME,
   GITHUB_ACTIONS_APP_ID,
@@ -250,7 +247,45 @@ function fetchLiveWorkflowState({ repo, ghJson = defaultGhJson }) {
       detail: 'ワークフロー状態の応答形式が不正です',
     };
   }
+  if (
+    !['active', 'disabled_manually', 'disabled_inactivity'].includes(
+      workflow.state,
+    )
+  ) {
+    return {
+      ok: false,
+      state: 'unknown',
+      detail: `ワークフロー状態の応答値が不正です: ${workflow.state}`,
+    };
+  }
   return { ok: true, state: workflow.state };
+}
+
+/**
+ * 変数 API はレート制限でも 403 を返す。GitHub の応答と gh の診断が両方あれば両方を照合する。
+ * @param {unknown} error
+ * @param {number} status
+ * @param {string} message
+ */
+function matchesVariableApiError(error, status, message) {
+  if (!error || typeof error !== 'object') return false;
+  const stdout = 'stdout' in error ? String(error.stdout ?? '').trim() : '';
+  const stderr = 'stderr' in error ? String(error.stderr ?? '').trim() : '';
+  const diagnostic = `gh: ${message} (HTTP ${status})`;
+  if (stderr && stderr !== diagnostic) return false;
+  if (!stdout) return stderr === diagnostic;
+
+  try {
+    const body = JSON.parse(stdout);
+    return (
+      body?.message === message &&
+      (body.status === status ||
+        body.status === String(status) ||
+        (body.status === undefined && stderr === diagnostic))
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -288,14 +323,20 @@ function fetchLivePausedVariableState({ repo, ghJson = defaultGhJson }) {
       label: `${trimmed || '(空文字)'} (Actions Variables 読み取り権限でライブ取得)`,
     };
   } catch (error) {
-    if (isGhHttpStatus(error, 404)) {
+    if (matchesVariableApiError(error, 404, 'Not Found')) {
       return {
         status: 'unset',
         value: null,
         label: '未設定 (HTTP 404)',
       };
     }
-    if (isGhHttpStatus(error, 403)) {
+    if (
+      matchesVariableApiError(
+        error,
+        403,
+        'Resource not accessible by integration',
+      )
+    ) {
       return {
         status: 'forbidden_403',
         value: null,
@@ -313,34 +354,17 @@ function fetchLivePausedVariableState({ repo, ghJson = defaultGhJson }) {
   }
 }
 
-/**
- * 起動時環境変数（DEPENDABOT_AUTO_MERGE_PAUSED スナップショット）、ワークフローライブ状態
- * （actions: read で GITHUB_TOKEN でも常時取得可能）、およびリポジトリ変数ライブ参照
- * （Actions Variables 読み取り権限がある場合のみ成功、GITHUB_TOKEN では HTTP 403）から停止状態を判定する。
- * 想定外の取得エラーは安全側（paused: true / PAUSE_STATUS_UNKNOWN）へ倒す。
- * @param {{
- *   repo: string,
- *   envPaused?: string,
- *   ghJson?: (args: string[], input?: string) => any,
- *   warn?: (...args: unknown[]) => void,
- * }} input
- * @returns {{ paused: boolean, reason: string, detail: string }}
- */
-export function checkLivePausedStatus({
-  repo,
-  envPaused = '',
-  ghJson = defaultGhJson,
-  warn = console.warn,
-}) {
-  if (isPausedValue(envPaused)) {
-    return {
-      paused: true,
-      reason: 'ENV_PAUSED',
-      detail: `起動時スナップショット ${PAUSED_VAR_NAME}=${envPaused.trim()} により自動マージ停止中です（GITHUB_TOKEN では実行中の変数変更をライブ再取得できないため、実行中ジョブ停止にはワークフロー無効化を併用してください）`,
-    };
-  }
+/** @param {string} envPaused */
+function pausedBySnapshot(envPaused) {
+  return {
+    paused: true,
+    reason: 'ENV_PAUSED',
+    detail: `起動時スナップショット ${PAUSED_VAR_NAME}=${envPaused.trim()} により自動マージ停止中です（GITHUB_TOKEN では実行中の変数変更をライブ再取得できないため、実行中ジョブ停止にはワークフロー無効化を併用してください）`,
+  };
+}
 
-  const workflowState = fetchLiveWorkflowState({ repo, ghJson });
+/** @param {ReturnType<typeof fetchLiveWorkflowState>} workflowState */
+function pausedByWorkflow(workflowState) {
   if (!workflowState.ok) {
     return {
       paused: true,
@@ -355,48 +379,79 @@ export function checkLivePausedStatus({
       detail: `ワークフロー ${WORKFLOW_FILE} が無効化されています (live state=${workflowState.state}, actions: read でライブ確認)`,
     };
   }
+  return null;
+}
+
+/**
+ * @param {ReturnType<typeof fetchLivePausedVariableState>} liveVar
+ * @param {string} envPaused
+ */
+function evaluateLiveVariable(liveVar, envPaused) {
+  switch (liveVar.status) {
+    case 'true':
+      return {
+        paused: true,
+        reason: 'LIVE_VAR_PAUSED',
+        detail: `リポジトリ変数 ${PAUSED_VAR_NAME}=${liveVar.value} をライブ参照で検知しました（Actions Variables 読み取り権限あり）`,
+      };
+    case 'false':
+    case 'unset':
+      return {
+        paused: false,
+        reason: 'ACTIVE',
+        detail: `ワークフロー active（actions: read でライブ確認）かつ ${PAUSED_VAR_NAME}=${liveVar.label} のため自動マージ有効です`,
+      };
+    case 'forbidden_403':
+      return isPausedValue(envPaused)
+        ? pausedBySnapshot(envPaused)
+        : {
+            paused: false,
+            reason: 'ACTIVE_WORKFLOW_FALLBACK',
+            detail: `${PAUSED_VAR_NAME} は起動時 env スナップショットのみ参照可能（ライブ再取得は HTTP 403）。各フェンスのライブ停止検知は ${WORKFLOW_FILE} の state（現在 active / actions: read で確認）に依存します`,
+          };
+    case 'error':
+      return {
+        paused: true,
+        reason: 'PAUSE_STATUS_UNKNOWN',
+        detail: `リポジトリ変数 ${PAUSED_VAR_NAME} のライブ確認に失敗したため安全側で停止します: ${liveVar.detail ?? ''}`,
+      };
+  }
+}
+
+/**
+ * PR 単位の停止フェンスでは停止済みと分かれば API を追加取得しない。
+ * @param {{
+ *   repo: string,
+ *   envPaused?: string,
+ *   ghJson?: (args: string[], input?: string) => any,
+ *   warn?: (...args: unknown[]) => void,
+ * }} input
+ * @returns {{ paused: boolean, reason: string, detail: string }}
+ */
+export function checkLivePausedStatus({
+  repo,
+  envPaused = '',
+  ghJson = defaultGhJson,
+  warn = console.warn,
+}) {
+  if (isPausedValue(envPaused)) return pausedBySnapshot(envPaused);
+
+  const workflowPause = pausedByWorkflow(
+    fetchLiveWorkflowState({ repo, ghJson }),
+  );
+  if (workflowPause) return workflowPause;
 
   const liveVar = fetchLivePausedVariableState({ repo, ghJson });
-  if (liveVar.status === 'true') {
-    return {
-      paused: true,
-      reason: 'LIVE_VAR_PAUSED',
-      detail: `リポジトリ変数 ${PAUSED_VAR_NAME}=${liveVar.value} をライブ参照で検知しました（Actions Variables 読み取り権限あり）`,
-    };
-  }
-  if (liveVar.status === 'false') {
-    return {
-      paused: false,
-      reason: 'ACTIVE',
-      detail: `ワークフロー active（actions: read でライブ確認）かつリポジトリ変数 ${PAUSED_VAR_NAME}=${liveVar.value}（ライブ確認済み）のため自動マージ有効です`,
-    };
-  }
-  if (liveVar.status === 'unset') {
-    return {
-      paused: false,
-      reason: 'ACTIVE',
-      detail: `ワークフロー active（actions: read でライブ確認）かつ ${PAUSED_VAR_NAME} 未設定のため自動マージ有効です`,
-    };
-  }
   if (liveVar.status === 'forbidden_403') {
     warn(
       `[warn] ${PAUSED_VAR_NAME} のライブ参照は HTTP 403（GITHUB_TOKEN では Actions Variables 読み取り不可）のため、${PAUSED_VAR_NAME} は起動時 env スナップショットのみ参照し、各フェンスのライブ停止検知は ${WORKFLOW_FILE} の状態（actions: read で現在 active を確認）で行います。実行中ジョブをライブ停止するには \`gh workflow disable ${WORKFLOW_FILE}\` を実行してください`,
     );
-    return {
-      paused: false,
-      reason: 'ACTIVE_WORKFLOW_FALLBACK',
-      detail: `${PAUSED_VAR_NAME} は起動時 env スナップショットのみ参照可能（ライブ再取得は HTTP 403）。各フェンスのライブ停止検知は ${WORKFLOW_FILE} の state（現在 active / actions: read で確認）に依存します`,
-    };
   }
-  return {
-    paused: true,
-    reason: 'PAUSE_STATUS_UNKNOWN',
-    detail: `リポジトリ変数 ${PAUSED_VAR_NAME} のライブ確認に失敗したため安全側で停止します: ${liveVar.detail ?? ''}`,
-  };
+  return evaluateLiveVariable(liveVar, envPaused);
 }
 
 /**
- * emergency-stop 用に、ワークフローのライブ状態と DEPENDABOT_AUTO_MERGE_PAUSED（env スナップショット＋ライブ参照）の両方を明示的に確認する。
+ * emergency-stop では確認結果を報告するため両方のライブ取得を試みる。
  * @param {{
  *   repo: string,
  *   envPaused?: string,
@@ -410,8 +465,6 @@ function inspectEmergencyStopPauseState({
   ghJson = defaultGhJson,
   warn = console.warn,
 }) {
-  const envPausedTrimmed = envPaused.trim();
-  const envPausedNormalized = envPausedTrimmed || 'unset';
   const workflowState = fetchLiveWorkflowState({ repo, ghJson });
   const liveVarState = fetchLivePausedVariableState({ repo, ghJson });
 
@@ -419,106 +472,19 @@ function inspectEmergencyStopPauseState({
     warn(
       `[warn][emergency-stop] ${WORKFLOW_FILE} のライブ状態を取得できませんでした: ${workflowState.detail}`,
     );
-    return {
-      workflowState,
-      liveVarState,
-      envPausedNormalized,
-      workflowStillActive: false,
-      pauseStatus: {
-        paused: true,
-        reason: 'PAUSE_STATUS_UNKNOWN',
-        detail: `${workflowState.detail}（停止状態を確定できません）`,
-      },
-    };
-  }
-
-  if (workflowState.state !== 'active') {
-    return {
-      workflowState,
-      liveVarState,
-      envPausedNormalized,
-      workflowStillActive: false,
-      pauseStatus: {
-        paused: true,
-        reason: 'WORKFLOW_DISABLED',
-        detail: `ワークフロー ${WORKFLOW_FILE} が無効化されています (live state=${workflowState.state}, actions: read でライブ確認)`,
-      },
-    };
-  }
-
-  warn(
-    `[warn][emergency-stop] ワークフロー ${WORKFLOW_FILE} のライブ状態は active のままです。GITHUB_TOKEN 実行中ジョブは ${PAUSED_VAR_NAME} の変更をライブ再取得できない（HTTP 403）ため、新規実行抑止と実行中フェンスのライブ停止を確実にするには \`gh workflow disable ${WORKFLOW_FILE}\` を実行してください`,
-  );
-
-  if (liveVarState.status === 'true') {
-    return {
-      workflowState,
-      liveVarState,
-      envPausedNormalized,
-      workflowStillActive: true,
-      pauseStatus: {
-        paused: true,
-        reason: 'LIVE_VAR_PAUSED',
-        detail: `リポジトリ変数 ${PAUSED_VAR_NAME}=${liveVarState.value} をライブ参照で確認しました（ただし ${WORKFLOW_FILE} のライブ状態は active のままです）`,
-      },
-    };
-  }
-
-  if (
-    liveVarState.status === 'forbidden_403' &&
-    isPausedValue(envPausedTrimmed)
-  ) {
-    return {
-      workflowState,
-      liveVarState,
-      envPausedNormalized,
-      workflowStillActive: true,
-      pauseStatus: {
-        paused: true,
-        reason: 'ENV_PAUSED',
-        detail: `起動時 env スナップショット ${PAUSED_VAR_NAME}=${envPausedTrimmed} で停止判定しました（${PAUSED_VAR_NAME} のライブ再取得は HTTP 403、かつ ${WORKFLOW_FILE} のライブ状態は active のままです）`,
-      },
-    };
-  }
-
-  if (liveVarState.status === 'error') {
-    return {
-      workflowState,
-      liveVarState,
-      envPausedNormalized,
-      workflowStillActive: true,
-      pauseStatus: {
-        paused: true,
-        reason: 'PAUSE_STATUS_UNKNOWN',
-        detail: `リポジトリ変数 ${PAUSED_VAR_NAME} のライブ確認に失敗したため停止状態を確定できません: ${liveVarState.detail ?? ''}`,
-      },
-    };
-  }
-
-  if (liveVarState.status === 'forbidden_403') {
-    return {
-      workflowState,
-      liveVarState,
-      envPausedNormalized,
-      workflowStillActive: true,
-      pauseStatus: {
-        paused: false,
-        reason: 'ACTIVE_WORKFLOW_FALLBACK',
-        detail: `${WORKFLOW_FILE} は active、${PAUSED_VAR_NAME} は起動時 env=${envPausedNormalized} かつライブ参照が HTTP 403（GITHUB_TOKEN では取得不可）のため停止未確認です`,
-      },
-    };
+  } else if (workflowState.state === 'active') {
+    warn(
+      `[warn][emergency-stop] ワークフロー ${WORKFLOW_FILE} のライブ状態は active のままです。GITHUB_TOKEN 実行中ジョブは ${PAUSED_VAR_NAME} の変更をライブ再取得できない（HTTP 403）ため、新規実行抑止と実行中フェンスのライブ停止を確実にするには \`gh workflow disable ${WORKFLOW_FILE}\` を実行してください`,
+    );
   }
 
   return {
     workflowState,
     liveVarState,
-    envPausedNormalized,
-    workflowStillActive: true,
-    pauseStatus: {
-      paused: false,
-      reason: 'ACTIVE',
-      detail: `${WORKFLOW_FILE} は active かつライブ参照で ${PAUSED_VAR_NAME} は停止値ではない（${liveVarState.label}）ため自動マージ有効状態です`,
-    },
+    envPausedNormalized: envPaused.trim() || 'unset',
+    pauseStatus:
+      pausedByWorkflow(workflowState) ??
+      evaluateLiveVariable(liveVarState, envPaused),
   };
 }
 
@@ -600,6 +566,11 @@ export function ensureAutoMergeDisabled({
   if (!prNode) {
     throw new Error(
       `PR #${prNumber} の autoMergeRequest read-back 結果を取得できませんでした`,
+    );
+  }
+  if (prNode.id !== nodeId) {
+    throw new Error(
+      `PR #${prNumber} の autoMergeRequest read-back の識別情報が一致しません`,
     );
   }
   if (prNode.autoMergeRequest !== null) {
@@ -785,25 +756,42 @@ export function runDependabotAutoMerge(deps = {}) {
         `PR #${targetPrNumber} の軽量メタデータを取得できませんでした`,
       );
     }
+    if (
+      prNode.number !== targetPrNumber ||
+      typeof prNode.id !== 'string' ||
+      !prNode.id.trim()
+    ) {
+      throw new Error(`PR #${targetPrNumber} の識別情報が一致しません`);
+    }
+    if (
+      prNode.autoMergeRequest === undefined ||
+      !['OPEN', 'CLOSED', 'MERGED'].includes(prNode.state) ||
+      typeof prNode.merged !== 'boolean' ||
+      (prNode.autoMergeRequest !== null &&
+        (!prNode.author?.login || !prNode.author?.__typename))
+    ) {
+      throw new Error(
+        `PR #${targetPrNumber} の識別情報または予約状態を取得できませんでした`,
+      );
+    }
     return {
-      number: Number(prNode.number ?? targetPrNumber),
-      nodeId: typeof prNode.id === 'string' ? prNode.id : '',
-      state: typeof prNode.state === 'string' ? prNode.state : '',
-      merged: prNode.merged === true,
+      number: prNode.number,
+      nodeId: prNode.id,
       headSha: typeof prNode.headRefOid === 'string' ? prNode.headRefOid : '',
-      author: prNode.author ?? null,
-      autoMergeRequest: prNode.autoMergeRequest ?? null,
+      isDependabotAuthor: isDependabotGraphqlAuthor(prNode.author),
+      isOpen: prNode.state === 'OPEN' && !prNode.merged,
+      hasReservation: prNode.autoMergeRequest !== null,
     };
   }
 
   /**
    * GraphQL ページネーションでオープンな全 Dependabot PR と autoMergeRequest を取得する。
    * @param {string} targetRepo
-   * @param {Map<number, { id: string, number: number, author: unknown, autoMergeRequest: unknown }>} observedPrs
+   * @param {Map<number, { id: string, number: number, autoMergeRequest: unknown }>} observedPrs
    */
   function listOpenDependabotPrs(targetRepo, observedPrs) {
     const [owner, name] = targetRepo.split('/');
-    /** @type {Array<{ id: string, number: number, author: unknown, autoMergeRequest: unknown }>} */
+    /** @type {Array<{ id: string, number: number, autoMergeRequest: unknown }>} */
     const prs = [];
     let incomplete = false;
     let cursor = null;
@@ -853,7 +841,6 @@ export function runDependabotAutoMerge(deps = {}) {
           const pr = {
             id: node.id,
             number: node.number,
-            author: node.author,
             autoMergeRequest: node.autoMergeRequest,
           };
           prs.push(pr);
@@ -930,26 +917,12 @@ export function runDependabotAutoMerge(deps = {}) {
     const selfRunId =
       Number.isInteger(rawRunId) && rawRunId > 0 ? rawRunId : null;
 
-    // Step 1: ワークフロー無効化のライブ確認（active のままでは STOP_CONFIRMED を返さない）
-    const {
-      workflowState,
-      liveVarState,
-      envPausedNormalized,
-      workflowStillActive,
-      pauseStatus,
-    } = inspectEmergencyStopPauseState({
-      repo,
-      envPaused,
-      ghJson,
-      warn,
-    });
-    const workflowDisabledLive =
-      workflowState.ok && workflowState.state !== 'active';
+    const { workflowState, liveVarState, envPausedNormalized, pauseStatus } =
+      inspectEmergencyStopPauseState({ repo, envPaused, ghJson, warn });
 
-    const lookupFailures = [];
-    const readList = (label, read) => {
+    const readList = (label, read, partial = () => []) => {
       try {
-        return read();
+        return { items: read(), complete: true, failures: [] };
       } catch (error) {
         const message = error instanceof Error ? error.message : '';
         const reason = message.includes('total_count')
@@ -957,35 +930,43 @@ export function runDependabotAutoMerge(deps = {}) {
           : message.includes('の ID が不正または重複')
             ? 'ID 不正または重複'
             : 'API エラーまたは応答不正';
-        lookupFailures.push(`${label}: ${reason}`);
         warn(`[warn][emergency-stop] ${label}の取得失敗 (${reason})`);
-        return null;
+        return {
+          items: partial(),
+          complete: false,
+          failures: [`${label}: ${reason}`],
+        };
       }
     };
+    const readRuns = (label) =>
+      readList(label, () => fetchOtherActiveWorkflowRuns(repo, selfRunId));
+    const readPrs = (label, retry = false) => {
+      const observed = new Map();
+      const attempt = (name) =>
+        readList(
+          name,
+          () => listOpenDependabotPrs(repo, observed),
+          () => [...observed.values()],
+        );
+      const first = attempt(label);
+      if (first.complete || !retry) return first;
+      const second = attempt(`${label}の再取得`);
+      return { ...second, failures: [...first.failures, ...second.failures] };
+    };
 
-    // Step 2: スイープ前の実行中・待機中 run 確認
-    const beforeRuns = readList('スイープ前の実行一覧', () =>
-      fetchOtherActiveWorkflowRuns(repo, selfRunId),
+    const beforeRuns = readRuns('スイープ前の実行一覧');
+    const initialPrs = readPrs('スイープ対象 PR 一覧', true);
+    const reservations = initialPrs.items.filter(
+      (pr) => pr.autoMergeRequest !== null,
     );
-    const activeRunsBeforeSweep = beforeRuns ?? [];
 
-    // Step 3: オープン Dependabot PR の自動マージ予約スイープ（ワークフロー active でもベストエフォートで解除）
-    const observedPrs = new Map();
-    const readPrs = () => listOpenDependabotPrs(repo, observedPrs);
-    const initialPrs =
-      readList('スイープ対象 PR 一覧', readPrs) ??
-      readList('スイープ対象 PR 一覧の再取得', readPrs);
-    const openPrs = initialPrs ?? [...observedPrs.values()];
     /** @type {number[]} */
     const disabledPrNumbers = [];
     /** @type {number[]} */
     const wouldDisablePrNumbers = [];
     /** @type {Array<{ prNumber: number, error: string }>} */
     const failedPrs = [];
-
-    for (const pr of openPrs) {
-      if (pr.autoMergeRequest === null) continue;
-      if (!isDependabotGraphqlAuthor(pr.author)) continue;
+    for (const pr of reservations) {
       if (dryRun) {
         log(
           `[dry-run][emergency-stop] PR #${pr.number} の auto-merge 予約を解除対象として検知しました`,
@@ -1013,101 +994,28 @@ export function runDependabotAutoMerge(deps = {}) {
       }
     }
 
-    if (dryRun) {
-      const stopStatus =
-        lookupFailures.length > 0 ? 'STOP_INDETERMINATE' : 'DRY_RUN';
-      const stopConfirmed = false;
-      const remainingAutoMergePrs = [...wouldDisablePrNumbers];
-      const otherActiveRuns = [...activeRunsBeforeSweep];
+    const afterRuns = dryRun ? null : readRuns('スイープ後の実行一覧');
+    const verifiedPrs = dryRun ? initialPrs : readPrs('スイープ後の PR 一覧');
+    const finalWorkflowState = dryRun
+      ? workflowState
+      : fetchLiveWorkflowState({ repo, ghJson });
 
-      writeOutputs({
-        stop_status: stopStatus,
-        pause_reason: pauseStatus.reason,
-        workflow_state: workflowState.state,
-        env_paused: envPausedNormalized,
-        live_var_state: liveVarState.status,
-        disabled_pr_numbers: '',
-        would_disable_pr_numbers: wouldDisablePrNumbers.join(','),
-        failed_pr_numbers: '',
-        failed_pr_count: '0',
-        remaining_auto_merge_count: initialPrs
-          ? String(remainingAutoMergePrs.length)
-          : 'unknown',
-        other_active_runs_count: beforeRuns
-          ? String(otherActiveRuns.length)
-          : 'unknown',
-      });
-
-      const summaryLines = [
-        `### Dependabot Auto-Merge 緊急停止プレビュー (\`${stopStatus}\` / 変更なし)`,
-        '',
-        '- 実行モード: `dry-run`（auto-merge 予約の解除と停止完了の確定は行っていません）',
-        `- 停止判定: \`${pauseStatus.reason}\` (${pauseStatus.detail})`,
-        `- ワークフローライブ状態 (\`${WORKFLOW_FILE}\` / \`actions: read\`): \`${workflowState.state}\`${
-          workflowStillActive
-            ? `（警告: \`active\` です。新規起動を抑止するため \`gh workflow disable ${WORKFLOW_FILE}\` を実行して再確認してください）`
-            : ''
-        }`,
-        `- \`${PAUSED_VAR_NAME}\`: 起動時 env スナップショット=\`${envPausedNormalized}\` / ライブ参照=${liveVarState.label}`,
-        `- 取得失敗: ${lookupFailures.join('、') || 'なし'}`,
-        `- 対象オープン Dependabot PR 件数: ${initialPrs ? openPrs.length : '不明'}`,
-        `- 解除予定の PR (dry-run): ${wouldDisablePrNumbers.length > 0 ? wouldDisablePrNumbers.map((n) => `#${n}`).join(', ') : 'なし'}`,
-        `- 他に実行中/待機中の ${WORKFLOW_FILE} run 件数: ${beforeRuns ? otherActiveRuns.length : '不明'}${otherActiveRuns.length > 0 ? ` (${otherActiveRuns.map((r) => `#${r.id}`).join(', ')})` : ''}`,
-      ];
-      appendStepSummary(summaryLines);
-      log(summaryLines.join('\n'));
-
-      if (lookupFailures.length > 0) {
-        throw new Error(
-          `Dependabot 自動マージ緊急停止の取得失敗 (stopStatus=${stopStatus}, failures=${lookupFailures.join(',')})`,
-        );
-      }
-      return {
-        action: 'emergency_stop',
-        stopStatus,
-        stopConfirmed,
-        pauseStatus,
-        workflowState,
-        finalWorkflowState: workflowState,
-        liveVarState,
-        disabledPrNumbers,
-        wouldDisablePrNumbers,
-        failedPrs,
-        remainingAutoMergePrs,
-        activeRunsBeforeSweep,
-        activeRunsAfterSweep: [],
-        otherActiveRuns,
-      };
-    }
-
-    // Step 4: 最終読み戻し（必ず 実行中/待機中 run -> 残存予約 -> ワークフローライブ状態 の順で検証する）
-    const afterRuns = readList('スイープ後の実行一覧', () =>
-      fetchOtherActiveWorkflowRuns(repo, selfRunId),
-    );
-    const activeRunsAfterSweep = afterRuns ?? [];
-    const observedRemainingPrs = new Map();
-    const verifiedPrs = readList('スイープ後の PR 一覧', () =>
-      listOpenDependabotPrs(repo, observedRemainingPrs),
-    );
-    const remainingAutoMergePrs = (
-      verifiedPrs ?? [...observedRemainingPrs.values()]
-    )
-      .filter((pr) => pr.autoMergeRequest !== null)
-      .map((pr) => pr.number);
-    const finalWorkflowState = fetchLiveWorkflowState({ repo, ghJson });
-    const finalWorkflowDisabledLive =
-      finalWorkflowState.ok && finalWorkflowState.state !== 'active';
-
-    if (!finalWorkflowState.ok) {
+    if (!dryRun && !finalWorkflowState.ok) {
       warn(
         `[warn][emergency-stop] スイープ後の ${WORKFLOW_FILE} ライブ状態再確認に失敗しました: ${finalWorkflowState.detail}`,
       );
-    } else if (finalWorkflowState.state === 'active' && workflowDisabledLive) {
+    } else if (
+      workflowState.ok &&
+      workflowState.state !== 'active' &&
+      finalWorkflowState.state === 'active'
+    ) {
       warn(
         `[warn][emergency-stop] スイープ中にワークフロー ${WORKFLOW_FILE} が active へ再有効化されました。\`gh workflow disable ${WORKFLOW_FILE}\` を実行して新規実行を抑止したうえで再確認してください`,
       );
     }
 
+    const activeRunsBeforeSweep = beforeRuns.items;
+    const activeRunsAfterSweep = afterRuns?.items ?? [];
     /** @type {Map<number, { id: number, status: string }>} */
     const seenOtherActiveRuns = new Map();
     for (const run of [...activeRunsBeforeSweep, ...activeRunsAfterSweep]) {
@@ -1116,32 +1024,56 @@ export function runDependabotAutoMerge(deps = {}) {
       }
     }
     const otherActiveRuns = [...seenOtherActiveRuns.values()];
+    const remainingAutoMergePrs = verifiedPrs.items
+      .filter((pr) => pr.autoMergeRequest !== null)
+      .map((pr) => pr.number);
 
-    const stopConfirmed =
-      lookupFailures.length === 0 &&
-      workflowDisabledLive &&
-      finalWorkflowDisabledLive &&
-      activeRunsBeforeSweep.length === 0 &&
-      activeRunsAfterSweep.length === 0 &&
-      failedPrs.length === 0 &&
-      remainingAutoMergePrs.length === 0;
-    const stopStatus = stopConfirmed
-      ? 'STOP_CONFIRMED'
-      : lookupFailures.length > 0 ||
-          !workflowState.ok ||
-          !finalWorkflowState.ok ||
-          pauseStatus.reason === 'PAUSE_STATUS_UNKNOWN'
+    const lookupFailures = [
+      ...(!workflowState.ok
+        ? [`初回のワークフロー状態: ${workflowState.detail}`]
+        : []),
+      ...(liveVarState.status === 'error'
+        ? [
+            `リポジトリ変数 ${PAUSED_VAR_NAME}: ${liveVarState.detail ?? '取得失敗'}`,
+          ]
+        : []),
+      ...beforeRuns.failures,
+      ...initialPrs.failures,
+      ...(afterRuns?.failures ?? []),
+      ...(dryRun ? [] : verifiedPrs.failures),
+      ...(!dryRun && !finalWorkflowState.ok
+        ? [`スイープ後のワークフロー状態: ${finalWorkflowState.detail}`]
+        : []),
+    ];
+    const workflowNotDisabled =
+      workflowState.state === 'active' || finalWorkflowState.state === 'active';
+    const stopStatus =
+      lookupFailures.length > 0
         ? 'STOP_INDETERMINATE'
-        : 'STOP_PENDING';
-
+        : dryRun
+          ? 'DRY_RUN'
+          : workflowNotDisabled ||
+              liveVarState.status === 'false' ||
+              liveVarState.status === 'unset' ||
+              otherActiveRuns.length > 0 ||
+              failedPrs.length > 0 ||
+              remainingAutoMergePrs.length > 0
+            ? 'STOP_PENDING'
+            : 'STOP_CONFIRMED';
+    const stopConfirmed = stopStatus === 'STOP_CONFIRMED';
     const effectiveWorkflowState = !workflowState.ok
       ? workflowState.state
       : !finalWorkflowState.ok || finalWorkflowState.state === 'active'
         ? finalWorkflowState.state
         : workflowState.state;
-    const workflowNotDisabled =
-      workflowStillActive ||
-      (finalWorkflowState.ok && finalWorkflowState.state === 'active');
+    const remainingCount = verifiedPrs.complete
+      ? String(remainingAutoMergePrs.length)
+      : 'unknown';
+    const activeRunsComplete =
+      beforeRuns.complete && (dryRun || afterRuns?.complete);
+    const activeRunCount = activeRunsComplete
+      ? String(otherActiveRuns.length)
+      : 'unknown';
 
     writeOutputs({
       stop_status: stopStatus,
@@ -1153,41 +1085,54 @@ export function runDependabotAutoMerge(deps = {}) {
       would_disable_pr_numbers: wouldDisablePrNumbers.join(','),
       failed_pr_numbers: failedPrs.map((f) => f.prNumber).join(','),
       failed_pr_count: String(failedPrs.length),
-      remaining_auto_merge_count: verifiedPrs
-        ? String(remainingAutoMergePrs.length)
-        : 'unknown',
-      other_active_runs_count:
-        beforeRuns && afterRuns ? String(otherActiveRuns.length) : 'unknown',
+      remaining_auto_merge_count: remainingCount,
+      other_active_runs_count: activeRunCount,
     });
 
     const summaryLines = [
-      `### Dependabot Auto-Merge 緊急停止スイープ (\`${stopStatus}\`)`,
+      dryRun
+        ? `### Dependabot Auto-Merge 緊急停止プレビュー (\`${stopStatus}\` / 変更なし)`
+        : `### Dependabot Auto-Merge 緊急停止スイープ (\`${stopStatus}\`)`,
       '',
+      ...(dryRun
+        ? [
+            '- 実行モード: `dry-run`（auto-merge 予約の解除と停止完了の確定は行っていません）',
+          ]
+        : []),
       `- 停止判定: \`${pauseStatus.reason}\` (${pauseStatus.detail})`,
-      `- ワークフローライブ状態 (\`${WORKFLOW_FILE}\` / \`actions: read\`): 初回=\`${workflowState.state}\` / 最終=\`${finalWorkflowState.state}\`${
+      `- ワークフローライブ状態 (\`${WORKFLOW_FILE}\` / \`actions: read\`): ${dryRun ? `\`${workflowState.state}\`` : `初回=\`${workflowState.state}\` / 最終=\`${finalWorkflowState.state}\``}${
         workflowNotDisabled
           ? `（警告: \`active\` です。新規起動を抑止するため \`gh workflow disable ${WORKFLOW_FILE}\` を実行して再確認してください）`
           : ''
       }`,
       `- \`${PAUSED_VAR_NAME}\`: 起動時 env スナップショット=\`${envPausedNormalized}\` / ライブ参照=${liveVarState.label}`,
-      `- スイープ前の他 run 件数: ${beforeRuns ? activeRunsBeforeSweep.length : '不明'}${activeRunsBeforeSweep.length > 0 ? ` (${activeRunsBeforeSweep.map((r) => `#${r.id}`).join(', ')})` : ''}`,
+      ...(liveVarState.status === 'false' || liveVarState.status === 'unset'
+        ? [`- 停止未完了: \`${PAUSED_VAR_NAME}\` を停止値に設定してください。`]
+        : []),
       `- 取得失敗: ${lookupFailures.join('、') || 'なし'}`,
-      `- 対象オープン Dependabot PR 件数: ${initialPrs ? openPrs.length : '不明'}`,
-      `- 予約解除した PR: ${disabledPrNumbers.length > 0 ? disabledPrNumbers.map((n) => `#${n}`).join(', ') : 'なし'}`,
-      `- 解除失敗した PR 件数: ${failedPrs.length}${failedPrs.length > 0 ? ` (${failedPrs.map((f) => `#${f.prNumber}: ${f.error}`).join('; ')})` : ''}`,
-      `- スイープ後の他 run 件数: ${afterRuns ? activeRunsAfterSweep.length : '不明'}${activeRunsAfterSweep.length > 0 ? ` (${activeRunsAfterSweep.map((r) => `#${r.id}`).join(', ')})` : ''}`,
-      `- read-back 後の残存 auto-merge 予約件数: ${verifiedPrs ? remainingAutoMergePrs.length : '不明'}${remainingAutoMergePrs.length > 0 ? ` (${remainingAutoMergePrs.map((n) => `#${n}`).join(', ')})` : ''}`,
-      `- 他に実行中/待機中の ${WORKFLOW_FILE} run 件数（前後合算・重複除外）: ${beforeRuns && afterRuns ? otherActiveRuns.length : '不明'}${otherActiveRuns.length > 0 ? ` (${otherActiveRuns.map((r) => `#${r.id}`).join(', ')})` : ''}`,
+      `- 対象オープン Dependabot PR 件数: ${initialPrs.complete ? initialPrs.items.length : '不明'}`,
+      ...(dryRun
+        ? [
+            `- 解除予定の PR (dry-run): ${wouldDisablePrNumbers.map((n) => `#${n}`).join(', ') || 'なし'}`,
+          ]
+        : [
+            `- スイープ前の他 run 件数: ${beforeRuns.complete ? activeRunsBeforeSweep.length : '不明'}${activeRunsBeforeSweep.length > 0 ? ` (${activeRunsBeforeSweep.map((r) => `#${r.id}`).join(', ')})` : ''}`,
+            `- 予約解除した PR: ${disabledPrNumbers.map((n) => `#${n}`).join(', ') || 'なし'}`,
+            `- 解除失敗した PR 件数: ${failedPrs.length}${failedPrs.length > 0 ? ` (${failedPrs.map((f) => `#${f.prNumber}: ${f.error}`).join('; ')})` : ''}`,
+            `- スイープ後の他 run 件数: ${afterRuns?.complete ? activeRunsAfterSweep.length : '不明'}${activeRunsAfterSweep.length > 0 ? ` (${activeRunsAfterSweep.map((r) => `#${r.id}`).join(', ')})` : ''}`,
+            `- read-back 後の残存 auto-merge 予約件数: ${verifiedPrs.complete ? remainingAutoMergePrs.length : '不明'}${remainingAutoMergePrs.length > 0 ? ` (${remainingAutoMergePrs.map((n) => `#${n}`).join(', ')})` : ''}`,
+          ]),
+      `- 他に実行中/待機中の ${WORKFLOW_FILE} run 件数${dryRun ? '' : '（前後合算・重複除外）'}: ${activeRunsComplete ? otherActiveRuns.length : '不明'}${otherActiveRuns.length > 0 ? ` (${otherActiveRuns.map((r) => `#${r.id}`).join(', ')})` : ''}`,
     ];
     appendStepSummary(summaryLines);
     log(summaryLines.join('\n'));
 
-    if (!stopConfirmed) {
+    if (stopStatus !== 'DRY_RUN' && !stopConfirmed) {
       const disableHint = workflowNotDisabled
         ? ` (\`gh workflow disable ${WORKFLOW_FILE}\` を実行してワークフローを無効化したうえで再確認してください)`
         : '';
       throw new Error(
-        `Dependabot 自動マージ緊急停止が未完了です (stopStatus=${stopStatus}, pauseReason=${pauseStatus.reason}, workflowState=${effectiveWorkflowState}, finalWorkflowState=${finalWorkflowState.state}, failedPrs=${failedPrs.length}, remainingAutoMerge=${verifiedPrs ? remainingAutoMergePrs.length : 'unknown'}, otherActiveRuns=${beforeRuns && afterRuns ? otherActiveRuns.length : 'unknown'}, activeRunsBeforeSweep=${beforeRuns ? activeRunsBeforeSweep.length : 'unknown'}, activeRunsAfterSweep=${afterRuns ? activeRunsAfterSweep.length : 'unknown'}, lookupFailures=${lookupFailures.join(',') || 'none'})${disableHint}`,
+        `Dependabot 自動マージ緊急停止が未完了です (stopStatus=${stopStatus}, pauseReason=${pauseStatus.reason}, workflowState=${effectiveWorkflowState}, finalWorkflowState=${finalWorkflowState.state}, failedPrs=${failedPrs.length}, remainingAutoMerge=${remainingCount}, otherActiveRuns=${activeRunCount}, activeRunsBeforeSweep=${beforeRuns.complete ? activeRunsBeforeSweep.length : 'unknown'}, activeRunsAfterSweep=${afterRuns?.complete ? activeRunsAfterSweep.length : 'unknown'}, lookupFailures=${lookupFailures.join(',') || 'none'})${disableHint}`,
       );
     }
 
@@ -1216,7 +1161,7 @@ export function runDependabotAutoMerge(deps = {}) {
     throw new Error(`PR_NUMBER が不正です: ${env.PR_NUMBER ?? ''}`);
   }
 
-  /** @param {'initial' | 'pre-enable' | 'post-enable' | 'pre-merge'} phase */
+  /** @param {'initial' | 'pre-enable' | 'post-approval' | 'post-enable' | 'pre-merge'} phase */
   function checkPrPause(phase) {
     const status = checkLivePausedStatus({ repo, envPaused, ghJson, warn });
     // 後続の PR 取得や予約解除も失敗し得るため、最初の原因を先に残す。
@@ -1228,72 +1173,51 @@ export function runDependabotAutoMerge(deps = {}) {
     return status;
   }
 
-  const pauseStatus = checkPrPause('initial');
-  if (pauseStatus.paused) {
-    const lightPr = fetchLightweightPrMetadata(repo, prNumber);
-    const policy = evaluateDependabotPolicy({
-      pr: null,
-      commits: null,
-      changedFiles: null,
-      repoFullName: repo,
-      paused: true,
-    });
-    const isDependabotAuthor = isDependabotGraphqlAuthor(lightPr.author);
-
-    log(
-      JSON.stringify(
-        {
-          prNumber: lightPr.number,
-          headSha: lightPr.headSha,
-          dryRun,
-          pauseStatus,
-          isDependabotAuthor,
-          policy,
-        },
-        null,
-        2,
-      ),
-    );
-
-    let disabledStaleAutoMerge = false;
+  /** @param {{ nodeId: string, isDependabotAuthor: boolean, isOpen: boolean, hasReservation: boolean }} target */
+  function disableReservation(target) {
     if (
-      !dryRun &&
-      isDependabotAuthor &&
-      lightPr.state === 'OPEN' &&
-      !lightPr.merged &&
-      lightPr.autoMergeRequest !== null
+      dryRun ||
+      !target.isDependabotAuthor ||
+      !target.isOpen ||
+      !target.hasReservation
     ) {
-      ensureAutoMergeDisabled({
-        repo,
-        prNumber,
-        nodeId: lightPr.nodeId,
-        ghJson,
-      });
-      disabledStaleAutoMerge = true;
+      return false;
+    }
+    ensureAutoMergeDisabled({ repo, prNumber, nodeId: target.nodeId, ghJson });
+    return true;
+  }
+
+  const pauseStatus = checkPrPause('initial');
+  function skipIneligible(target, policy) {
+    const disabledStaleAutoMerge = disableReservation(target);
+    const foreignReservation =
+      !target.isDependabotAuthor && target.hasReservation;
+    if (disabledStaleAutoMerge) {
       log(
-        `[auto-merge] PR #${prNumber} は一時停止中 (${pauseStatus.reason}) のため既存 auto-merge 予約を解除し read-back null を確認しました`,
+        `[auto-merge] PR #${prNumber} は対象外 (${policy.reasonCode}) のため既存 auto-merge 予約を解除し read-back null を確認しました`,
       );
-    } else if (!isDependabotAuthor && lightPr.autoMergeRequest !== null) {
+    } else if (foreignReservation) {
       log(
         `[skip] PR #${prNumber} の作成者は dependabot[bot] (Bot) ではないため既存 auto-merge 予約を操作しません`,
       );
     }
-
     log(
-      `[skip] PR #${prNumber} は自動マージ対象外です: code=${policy.reasonCode} message=${policy.message} (${pauseStatus.reason}: ${pauseStatus.detail})`,
+      `[skip] PR #${prNumber} は自動マージ対象外です: code=${policy.reasonCode} message=${policy.message}${pauseStatus.paused ? ` (${pauseStatus.reason}: ${pauseStatus.detail})` : ''}`,
     );
     appendStepSummary([
       `### Dependabot Auto-Merge: 対象外 (PR #${prNumber})`,
       '',
       `- 理由コード: \`${policy.reasonCode}\``,
       `- 詳細: ${policy.message}`,
-      `- 停止理由: \`${pauseStatus.reason}\` (${pauseStatus.detail})`,
+      ...(pauseStatus.paused
+        ? [`- 停止理由: \`${pauseStatus.reason}\` (${pauseStatus.detail})`]
+        : []),
       ...(disabledStaleAutoMerge
         ? [
             '- 既存自動マージ予約: 解除済み (`autoMergeRequest === null` 確認済み)',
           ]
         : []),
-      ...(!isDependabotAuthor && lightPr.autoMergeRequest !== null
+      ...(foreignReservation
         ? [
             '- 既存自動マージ予約: 作成者が `dependabot[bot]` (`Bot`) ではないため未操作',
           ]
@@ -1306,6 +1230,32 @@ export function runDependabotAutoMerge(deps = {}) {
       pauseStatus,
       policy,
     };
+  }
+
+  if (pauseStatus.paused) {
+    const lightPr = fetchLightweightPrMetadata(repo, prNumber);
+    const policy = evaluateDependabotPolicy({
+      pr: null,
+      commits: null,
+      changedFiles: null,
+      repoFullName: repo,
+      paused: true,
+    });
+    log(
+      JSON.stringify(
+        {
+          prNumber: lightPr.number,
+          headSha: lightPr.headSha,
+          dryRun,
+          pauseStatus,
+          isDependabotAuthor: lightPr.isDependabotAuthor,
+          policy,
+        },
+        null,
+        2,
+      ),
+    );
+    return skipIneligible(lightPr, policy);
   }
 
   let context;
@@ -1325,19 +1275,7 @@ export function runDependabotAutoMerge(deps = {}) {
   } catch (error) {
     if (!dryRun) {
       try {
-        const lightPr = fetchLightweightPrMetadata(repo, prNumber);
-        if (
-          isDependabotGraphqlAuthor(lightPr.author) &&
-          lightPr.state === 'OPEN' &&
-          !lightPr.merged &&
-          lightPr.autoMergeRequest !== null
-        ) {
-          ensureAutoMergeDisabled({
-            repo,
-            prNumber,
-            nodeId: lightPr.nodeId,
-            ghJson,
-          });
+        if (disableReservation(fetchLightweightPrMetadata(repo, prNumber))) {
           log(
             `[auto-merge] PR #${prNumber}: 評価失敗のため既存 auto-merge 予約を解除しました`,
           );
@@ -1366,55 +1304,35 @@ export function runDependabotAutoMerge(deps = {}) {
     ),
   );
 
-  if (!policy.eligible) {
-    const isDependabotAuthor = isDependabotRestAuthor(context.pr.user);
-    let disabledStaleAutoMerge = false;
-    if (
-      !dryRun &&
-      isDependabotAuthor &&
-      context.pr.state === 'open' &&
-      !context.pr.merged &&
-      context.pr.autoMerge !== null
-    ) {
-      ensureAutoMergeDisabled({
-        repo,
-        prNumber,
-        nodeId: context.pr.nodeId,
-        ghJson,
-      });
-      disabledStaleAutoMerge = true;
-      log(
-        `[auto-merge] PR #${prNumber} は対象外 (${policy.reasonCode}) のため既存 auto-merge 予約を解除し read-back null を確認しました`,
-      );
-    } else if (!isDependabotAuthor && context.pr.autoMerge !== null) {
-      log(
-        `[skip] PR #${prNumber} の作成者は dependabot[bot] (Bot) ではないため既存 auto-merge 予約を操作しません`,
-      );
-    }
+  const target = {
+    nodeId: context.pr.nodeId,
+    isDependabotAuthor: isDependabotRestAuthor(context.pr.user),
+    isOpen: context.pr.state === 'open' && !context.pr.merged,
+    hasReservation: context.pr.autoMerge !== null,
+  };
+  if (!policy.eligible) return skipIneligible(target, policy);
 
+  /** @param {'pre-enable' | 'post-approval' | 'post-enable' | 'pre-merge'} phase */
+  function abortPaused(phase, status, reservationTarget) {
+    const disabledAutoMerge = disableReservation(reservationTarget);
     log(
-      `[skip] PR #${prNumber} は自動マージ対象外です: code=${policy.reasonCode} message=${policy.message}`,
+      `[abort] PR #${prNumber}: ${phase} で停止 (${status.reason}) を検知したため中止しました`,
     );
     appendStepSummary([
-      `### Dependabot Auto-Merge: 対象外 (PR #${prNumber})`,
+      `### Dependabot Auto-Merge: 実行中の緊急停止検知で中止 (PR #${prNumber})`,
       '',
-      `- 理由コード: \`${policy.reasonCode}\``,
-      `- 詳細: ${policy.message}`,
-      ...(disabledStaleAutoMerge
-        ? [
-            '- 既存自動マージ予約: 解除済み (`autoMergeRequest === null` 確認済み)',
-          ]
-        : []),
-      ...(!isDependabotAuthor && context.pr.autoMerge !== null
-        ? [
-            '- 既存自動マージ予約: 作成者が `dependabot[bot]` (`Bot`) ではないため未操作',
-          ]
+      `- 検知箇所: \`${phase}\``,
+      `- 停止理由: \`${status.reason}\` (${status.detail})`,
+      ...(disabledAutoMerge
+        ? ['- 自動マージ予約: 解除済み (`autoMergeRequest === null` 確認済み)']
         : []),
     ]);
+    requireKnownPauseStatus(status);
     return {
-      action: 'skipped',
-      disabledStaleAutoMerge,
-      pauseStatus,
+      action: 'aborted_paused',
+      phase,
+      disabledAutoMerge,
+      pauseStatus: status,
       policy,
     };
   }
@@ -1431,48 +1349,22 @@ export function runDependabotAutoMerge(deps = {}) {
   // GITHUB_TOKEN では actions: read によるワークフロー無効化をライブ検知する（変数ライブ再取得は権限がある場合のみ）
   const preEnablePause = checkPrPause('pre-enable');
   if (preEnablePause.paused) {
-    let disabledAutoMerge = false;
-    if (
-      context.pr.autoMerge !== null &&
-      isDependabotRestAuthor(context.pr.user)
-    ) {
-      ensureAutoMergeDisabled({
-        repo,
-        prNumber,
-        nodeId: context.pr.nodeId,
-        ghJson,
-      });
-      disabledAutoMerge = true;
-    }
-    log(
-      `[abort] PR #${prNumber}: 承認・enablePullRequestAutoMerge 実行直前に停止切替 (${preEnablePause.reason}) を検知したため中止しました`,
-    );
-    appendStepSummary([
-      `### Dependabot Auto-Merge: 実行中の緊急停止検知で中止 (PR #${prNumber})`,
-      '',
-      `- 検知箇所: \`pre-enable\``,
-      `- 停止理由: \`${preEnablePause.reason}\` (${preEnablePause.detail})`,
-      ...(disabledAutoMerge
-        ? [
-            '- 既存自動マージ予約: 解除済み (`autoMergeRequest === null` 確認済み)',
-          ]
-        : []),
-    ]);
-    requireKnownPauseStatus(preEnablePause);
-    return {
-      action: 'aborted_paused',
-      phase: 'pre-enable',
-      disabledAutoMerge,
-      pauseStatus: preEnablePause,
-      policy,
-    };
+    return abortPaused('pre-enable', preEnablePause, target);
   }
 
   ensureApprovalOnHead(repo, prNumber, headSha);
 
-  if (context.pr.autoMerge !== null) {
+  if (target.hasReservation) {
+    const postApprovalPause = checkPrPause('post-approval');
+    if (postApprovalPause.paused) {
+      return abortPaused('post-approval', postApprovalPause, target);
+    }
     log(`[auto-merge] PR #${prNumber} はすでに自動マージが有効化されています`);
-    return { action: 'already_enabled', pauseStatus: preEnablePause, policy };
+    return {
+      action: 'already_enabled',
+      pauseStatus: postApprovalPause,
+      policy,
+    };
   }
 
   let cleanStatusFallback = false;
@@ -1513,38 +1405,10 @@ export function runDependabotAutoMerge(deps = {}) {
     // 並行停止との競合を閉じる post-enable フェンス（GITHUB_TOKEN 下では actions: read のワークフロー無効化をライブ検知）
     const postEnablePause = checkPrPause('post-enable');
     if (postEnablePause.paused) {
-      let disabledAutoMerge = false;
-      if (isDependabotRestAuthor(context.pr.user)) {
-        ensureAutoMergeDisabled({
-          repo,
-          prNumber,
-          nodeId: context.pr.nodeId,
-          ghJson,
-        });
-        disabledAutoMerge = true;
-      }
-      log(
-        `[abort] PR #${prNumber}: enablePullRequestAutoMerge 直後の再確認で停止 (${postEnablePause.reason}) を検知したため自動マージ予約を即時解除しました`,
-      );
-      appendStepSummary([
-        `### Dependabot Auto-Merge: 有効化直後の緊急停止検知で即時解除 (PR #${prNumber})`,
-        '',
-        `- 検知箇所: \`post-enable\``,
-        `- 停止理由: \`${postEnablePause.reason}\` (${postEnablePause.detail})`,
-        ...(disabledAutoMerge
-          ? [
-              '- 自動マージ予約: 即時解除済み (`autoMergeRequest === null` 確認済み)',
-            ]
-          : []),
-      ]);
-      requireKnownPauseStatus(postEnablePause);
-      return {
-        action: 'aborted_paused',
-        phase: 'post-enable',
-        disabledAutoMerge,
-        pauseStatus: postEnablePause,
-        policy,
-      };
+      return abortPaused('post-enable', postEnablePause, {
+        ...target,
+        hasReservation: true,
+      });
     }
 
     log(
@@ -1601,42 +1465,10 @@ export function runDependabotAutoMerge(deps = {}) {
   // 直接 squash マージ直前の停止フェンス（GITHUB_TOKEN 下では actions: read のワークフロー無効化をライブ検知）
   const preMergePause = checkPrPause('pre-merge');
   if (preMergePause.paused) {
-    let disabledAutoMerge = false;
-    if (
-      (livePr?.auto_merge != null || context.pr.autoMerge !== null) &&
-      isDependabotRestAuthor(context.pr.user) &&
-      isDependabotRestAuthor(livePr?.user)
-    ) {
-      ensureAutoMergeDisabled({
-        repo,
-        prNumber,
-        nodeId: context.pr.nodeId,
-        ghJson,
-      });
-      disabledAutoMerge = true;
-    }
-    log(
-      `[abort] PR #${prNumber}: 直接 squash マージ直前に停止切替 (${preMergePause.reason}) を検知したため中止しました`,
-    );
-    appendStepSummary([
-      `### Dependabot Auto-Merge: 直接マージ直前の緊急停止検知で中止 (PR #${prNumber})`,
-      '',
-      `- 検知箇所: \`pre-merge\``,
-      `- 停止理由: \`${preMergePause.reason}\` (${preMergePause.detail})`,
-      ...(disabledAutoMerge
-        ? [
-            '- 既存自動マージ予約: 解除済み (`autoMergeRequest === null` 確認済み)',
-          ]
-        : []),
-    ]);
-    requireKnownPauseStatus(preMergePause);
-    return {
-      action: 'aborted_paused',
-      phase: 'pre-merge',
-      disabledAutoMerge,
-      pauseStatus: preMergePause,
-      policy,
-    };
+    return abortPaused('pre-merge', preMergePause, {
+      ...target,
+      hasReservation: livePr.auto_merge != null || target.hasReservation,
+    });
   }
 
   ghSend('PUT', `repos/${repo}/pulls/${prNumber}/merge`, {

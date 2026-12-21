@@ -1662,6 +1662,30 @@ v3 の更新です。${extraBody ? `\n\n${extraBody}` : ''}
 }
 
 describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard, and standalone owner hold comments', () => {
+  it('never announces a release from a contradictory ClosedEvent connection', () => {
+    const issue = {
+      number: 80,
+      state: 'CLOSED',
+      stateReason: 'COMPLETED',
+      author: { login: 'rymetry' },
+      timelineItems: {
+        totalCount: 0,
+        nodes: [
+          {
+            id: HOLD_EVENT_1,
+            createdAt: '2026-12-19T00:00:00Z',
+            actor: { login: 'rymetry' },
+            closer: null,
+          },
+        ],
+      },
+    };
+    expect(evaluateHoldIssueState(issue, ['rymetry'])).toMatchObject({
+      holdState: '未取得',
+      holdEventId: null,
+    });
+  });
+
   it('evaluates GraphQL Hold Issue state strictly and fails closed on invalid close events', () => {
     expect(
       evaluateHoldIssueState(
@@ -1670,13 +1694,14 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           state: 'OPEN',
           stateReason: null,
           author: { login: 'rymetry' },
-          timelineItems: { nodes: [] },
+          timelineItems: { totalCount: 0, nodes: [] },
         },
         ['rymetry'],
       ),
     ).toEqual({
       holdState: '公開保留中',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber: 80,
       holdFetchError: null,
     });
@@ -1689,6 +1714,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'Rymetry' },
           timelineItems: {
+            totalCount: 2,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -1710,6 +1736,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toEqual({
       holdState: '公開可能',
       holdEventId: HOLD_EVENT_2,
+      holdReleasedAt: '2026-12-19T00:00:00Z',
       holdIssueNumber: 80,
       holdFetchError: null,
     });
@@ -1724,6 +1751,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -1743,6 +1771,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'NOT_PLANNED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -1762,6 +1791,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -1781,6 +1811,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'stranger' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -1799,7 +1830,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           state: 'CLOSED',
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
-          timelineItems: { nodes: [] },
+          timelineItems: { totalCount: 0, nodes: [] },
         },
       },
     ];
@@ -1813,6 +1844,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     expect(evaluateHoldIssueState(null, ['rymetry'])).toEqual({
       holdState: '未取得',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber: null,
       holdFetchError: '公開保留管理 Issue を取得できませんでした',
     });
@@ -1821,6 +1853,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toEqual({
       holdState: '未取得',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber: 80,
       holdFetchError: 'RELEASE_OWNERS が未設定のため検証できませんでした',
     });
@@ -1838,6 +1871,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toMatchObject({
       holdState: '公開保留中',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber: 80,
     });
     expect(
@@ -1852,6 +1886,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toMatchObject({
       holdState: '公開保留中',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber: null,
     });
 
@@ -1878,6 +1913,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toMatchObject({
       holdState: '公開保留中',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber: 1,
     });
     expect(
@@ -1888,6 +1924,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -1914,6 +1951,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: '  completed  ',
           author: { login: '  Rymetry  ' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: `  ${HOLD_EVENT_1}  `,
@@ -1929,6 +1967,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toEqual({
       holdState: '公開可能',
       holdEventId: HOLD_EVENT_1,
+      holdReleasedAt: '2026-12-19T00:00:00Z',
       holdIssueNumber: 1,
       holdFetchError: null,
     });
@@ -1943,6 +1982,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
         stateReason: string | null;
         author: { login: string };
         timelineItems: {
+          totalCount: number;
           nodes: Array<{
             id?: string | null;
             createdAt?: string | null;
@@ -1964,6 +2004,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: null,
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -1983,6 +2024,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2001,6 +2043,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2020,6 +2063,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2039,6 +2083,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 2,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2065,6 +2110,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 2,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2090,6 +2136,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 2,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2110,6 +2157,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2134,6 +2182,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2158,6 +2207,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2219,6 +2269,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
           stateReason: 'COMPLETED',
           author: { login: 'rymetry' },
           timelineItems: {
+            totalCount: 1,
             nodes: [
               {
                 id: HOLD_EVENT_1,
@@ -2235,6 +2286,7 @@ describe('v3 Hold Issue evaluation, deployment selection, closing keyword guard,
     ).toEqual({
       holdState: '公開可能',
       holdEventId: HOLD_EVENT_1,
+      holdReleasedAt: '2026-12-19T00:00:00Z',
       holdIssueNumber: 80,
       holdFetchError: null,
     });
@@ -4147,6 +4199,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
         stateReason: 'COMPLETED',
         author: { login: 'rymetry' },
         timelineItems: {
+          totalCount: 1,
           nodes: [
             {
               id: HOLD_EVENT_1,
@@ -5110,6 +5163,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
             stateReason: 'COMPLETED',
             author: { login: 'rymetry' },
             timelineItems: {
+              totalCount: 2,
               nodes: [
                 {
                   id: HOLD_EVENT_1,
@@ -5139,6 +5193,9 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     expect(capturedQueries[0]).toMatch(
       /repository\(owner:\s*\$owner,\s*name:\s*\$name\)\s*\{[\s\S]*\bnameWithOwner\b[\s\S]*issue\(number:\s*\$number\)/,
     );
+    expect(capturedQueries[0]).toMatch(
+      /timelineItems\(last: 1, itemTypes: \[CLOSED_EVENT\]\)\s*\{\s*totalCount/,
+    );
     expect(matchingIssue?.repo).toBe('rymetry/e2e-zero-to-hero');
     expect(
       evaluateHoldIssueState(matchingIssue, ['rymetry'], {
@@ -5148,6 +5205,7 @@ describe('v3 releaseContext guide rendering, cumulative impact, and auto-deploy 
     ).toEqual({
       holdState: '公開可能',
       holdEventId: HOLD_EVENT_1,
+      holdReleasedAt: '2026-12-19T01:00:00Z',
       holdIssueNumber: 80,
       holdFetchError: null,
     });

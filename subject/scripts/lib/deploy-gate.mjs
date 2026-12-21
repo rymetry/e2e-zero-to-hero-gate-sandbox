@@ -57,6 +57,136 @@ export const DEPLOY_WORKFLOW_PATHS = Object.freeze([
 
 export const DEPLOY_MUTATING_JOB_NAMES = Object.freeze(['deploy', 'rollback']);
 
+export const HOLD_ISSUE_QUERY = `
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issue(number: $number) {
+      number
+      state
+      stateReason
+      author { login }
+      timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
+        totalCount
+        nodes {
+          ... on ClosedEvent {
+            id
+            createdAt
+            actor { login }
+            closer { __typename }
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+/**
+ * @typedef {{
+ *   repo?: string | null,
+ *   isPullRequest?: boolean,
+ *   number?: number | null,
+ *   state?: string | null,
+ *   stateReason?: string | null,
+ *   author?: { login?: string | null } | null,
+ *   timelineItems?: {
+ *     totalCount?: number | null,
+ *     nodes?: ReadonlyArray<{
+ *       id?: string | null,
+ *       createdAt?: string | null,
+ *       actor?: { login?: string | null } | null,
+ *       closer?: { __typename?: string | null } | null,
+ *     } | null> | null,
+ *   } | null,
+ * }} GraphqlHoldIssue
+ */
+
+/**
+ * @param {any} response
+ * @returns {GraphqlHoldIssue | null}
+ */
+export function parseHoldIssueGraphqlResponse(response) {
+  if (response?.errors !== undefined) {
+    if (!Array.isArray(response.errors)) {
+      throw new Error('公開保留管理 Issue の GraphQL errors が不正です');
+    }
+    if (response.errors.length > 0) {
+      throw new Error(
+        response.errors.map((err) => err?.message ?? String(err)).join('; '),
+      );
+    }
+  }
+  const repository = response?.data?.repository;
+  if (!repository?.issue) return null;
+  const nodes = repository.issue.timelineItems?.nodes;
+  if (Array.isArray(nodes) && nodes.length > 1) {
+    throw new Error(
+      '公開保留管理 Issue の最新 ClosedEvent が 1 件に絞られていません',
+    );
+  }
+  return {
+    ...repository.issue,
+    repo:
+      typeof repository.nameWithOwner === 'string'
+        ? repository.nameWithOwner
+        : '',
+  };
+}
+
+/**
+ * GraphQL の最新 ClosedEvent と取得件数から公開可能な期間または保留期間を特定する。
+ * @param {GraphqlHoldIssue | null | undefined} issue
+ * @param {Parameters<typeof evaluateHoldIssue>[1]} options
+ */
+export function evaluateGraphqlHoldIssue(issue, options) {
+  const { nodes, totalCount } = issue?.timelineItems ?? {};
+  const latest = Array.isArray(nodes) ? nodes.at(-1) : null;
+  const state = evaluateHoldIssue(
+    issue
+      ? {
+          isPullRequest: issue.isPullRequest === true,
+          repo: issue.repo,
+          number: issue.number,
+          author: issue.author?.login,
+          state: issue.state,
+          stateReason: issue.stateReason,
+          latestClosedEvent: latest
+            ? { ...latest, actor: latest.actor?.login }
+            : null,
+        }
+      : null,
+    options,
+  );
+  if (state.kind !== 'OPEN' && state.kind !== 'RELEASED') return state;
+
+  if (
+    typeof totalCount !== 'number' ||
+    !Number.isSafeInteger(totalCount) ||
+    totalCount < 0 ||
+    !Array.isArray(nodes) ||
+    nodes.length > totalCount ||
+    (totalCount > 0 && nodes.length === 0) ||
+    (state.kind === 'OPEN' &&
+      totalCount > 0 &&
+      (typeof latest?.id !== 'string' ||
+        !/^\S+$/.test(latest.id) ||
+        parseStrictIsoMs(latest.createdAt) === null))
+  ) {
+    return evaluateHoldIssue({ fetchError: true }, options);
+  }
+  if (state.kind === 'RELEASED') return state;
+  // クローズの理由にかかわらず再オープンは別の保留期間。
+  return {
+    ...state,
+    holdEventId:
+      totalCount === 0
+        ? `open:${options.expectedIssueNumber}:initial`
+        : `open:${options.expectedIssueNumber}:after:${latest?.id}`,
+    lastClosedAt: latest?.createdAt ?? null,
+  };
+}
+
 const STATUS_DESCRIPTION_MAX_LENGTH = 140;
 
 /**
@@ -65,6 +195,7 @@ const STATUS_DESCRIPTION_MAX_LENGTH = 140;
  * 同じ run 内の別ジョブは除外しない。
  * @param {{
  *   holdState: ReturnType<typeof evaluateHoldIssue>,
+ *   expectedHoldEventId?: string | null,
  *   deployments: readonly {
  *     databaseId: number,
  *     environment: string,
@@ -85,6 +216,7 @@ const STATUS_DESCRIPTION_MAX_LENGTH = 140;
  */
 export function evaluateStopConfirmation({
   holdState,
+  expectedHoldEventId,
   deployments,
   deploymentsFetchError = false,
   activeDeployJobs,
@@ -111,6 +243,20 @@ export function evaluateStopConfirmation({
     return {
       status: 'NOT_ON_HOLD',
       reason: 'HOLD_RELEASED',
+      unresolvedDeploymentIds: [],
+      otherActiveJobs: [],
+    };
+  }
+
+  const holdGate = evaluateDeployHoldGate({
+    mode: 'rollback',
+    holdState,
+    expectedHoldEventId,
+  });
+  if (!holdGate.ok) {
+    return {
+      status: 'STOP_INDETERMINATE',
+      reason: holdGate.reason,
       unresolvedDeploymentIds: [],
       otherActiveJobs: [],
     };
@@ -266,6 +412,62 @@ export function selectPendingBaseline(records) {
     pending = record;
   }
   return pending;
+}
+
+/** @param {{ state?: unknown } | null | undefined} latestStatus */
+export function parseDeploymentState(latestStatus) {
+  if (latestStatus === null) return null;
+  if (typeof latestStatus?.state !== 'string') {
+    throw new Error('GitHub Deployment の最新ステータスが不明です');
+  }
+  return latestStatus.state;
+}
+
+/**
+ * 復旧時だけは別の確定済み記録の破損を理由に、有効な未確定記録の照合を止めない。
+ * @param {Parameters<typeof deriveLiveDeploymentState>[0]} records
+ * @param {{ pendingOnly?: boolean }} options
+ */
+export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
+  const ids = new Set();
+  for (const record of records) {
+    const { databaseId, environment, payload, latestState, sha } = record;
+    if (
+      !Number.isSafeInteger(databaseId) ||
+      databaseId < 1 ||
+      ids.has(databaseId)
+    ) {
+      throw new Error(
+        'production-release の配信記録が不正です（ID の重複または欠損）',
+      );
+    }
+    ids.add(databaseId);
+    if (
+      pendingOnly &&
+      ['SUCCESS', 'FAILURE', 'ERROR', 'INACTIVE'].includes(latestState)
+    )
+      continue;
+    if (
+      environment !== DEPLOY_RECORD_ENVIRONMENT ||
+      payload?.schema !== DEPLOY_RECORD_SCHEMA ||
+      !isSha40(sha) ||
+      payload.targetSha !== sha ||
+      (latestState !== null &&
+        ![
+          'QUEUED',
+          'PENDING',
+          'IN_PROGRESS',
+          'SUCCESS',
+          'FAILURE',
+          'ERROR',
+          'INACTIVE',
+        ].includes(latestState))
+    ) {
+      throw new Error(
+        '配信と停止確認に必要な production-release の配信記録が不正です',
+      );
+    }
+  }
 }
 
 /**
@@ -897,7 +1099,7 @@ export function evaluateNormalPrRelease({
     };
   }
 
-  const parsedMemo = parseCanonicalPrMemo(pr.body, repoFullName);
+  const parsedMemo = parseCanonicalPrMemo(pr.body, repoFullName, pr.number);
   if (!parsedMemo.ok) {
     return { ok: false, reason: parsedMemo.reason, intentionalSkip: false };
   }
@@ -1907,29 +2109,39 @@ export function decideNextCloudflarePage({
 }
 
 /**
- * 手動配信（early-deploy / catch-up）における保留管理 Issue の前提条件を検証する。
- * early-deploy は管理 Issue が正当に OPEN である場合のみ許可し、取得不能・不正クローズ・非保留時は拒否する。
+ * 操作に対応する公開状態を判定し、選定済みの場合は現在の期間 ID も照合する。
  * @param {{
- *   mode: 'early-deploy' | 'catch-up',
+ *   mode: string,
  *   holdState: ReturnType<typeof evaluateHoldIssue>,
+ *   expectedHoldEventId?: string | null,
  * }} input
  */
 // mutator-critical
-export function evaluateManualDeployHoldGate({ mode, holdState }) {
-  if (mode === 'early-deploy') {
+export function evaluateDeployHoldGate({
+  mode,
+  holdState,
+  expectedHoldEventId,
+}) {
+  if (mode === 'early-deploy' || mode === 'rollback') {
     if (holdState.kind !== 'OPEN') {
       return {
         ok: false,
         reason:
-          holdState.kind === 'RELEASED'
+          mode === 'early-deploy' && holdState.kind === 'RELEASED'
             ? 'EARLY_DEPLOY_NOT_ON_HOLD'
             : holdState.reason,
       };
     }
-    return { ok: true, reason: 'OK' };
+  } else if (mode === 'forward' || mode === 'catch-up') {
+    if (holdState.blocksDeploy) return { ok: false, reason: holdState.reason };
+  } else {
+    return { ok: false, reason: 'INVALID_DEPLOY_MODE' };
   }
-  if (holdState.blocksDeploy) {
-    return { ok: false, reason: holdState.reason };
+  if (
+    expectedHoldEventId !== undefined &&
+    (!expectedHoldEventId || holdState.holdEventId !== expectedHoldEventId)
+  ) {
+    return { ok: false, reason: 'HOLD_EVENT_ID_MISMATCH' };
   }
   return { ok: true, reason: 'OK' };
 }

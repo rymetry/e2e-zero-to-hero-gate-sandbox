@@ -1,14 +1,13 @@
 import {
   deriveLiveDeploymentState,
+  evaluateGraphqlHoldIssue,
   matchesRecordedDeployment,
 } from './deploy-gate.mjs';
 import {
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
-  evaluateHoldIssue,
   evaluateMemoForRelease,
   extractRealCfDeploymentMeta,
-  findMemoSection,
   isSha40,
   isTrustedOwner,
   parseCanonicalPrMemo,
@@ -172,22 +171,7 @@ export {
  *   authorLogin: string,
  * }} StandaloneOwnerHoldComment
  *
- * @typedef {{
- *   repo?: string | null,
- *   isPullRequest?: boolean,
- *   number?: number | null,
- *   state?: string | null,
- *   stateReason?: string | null,
- *   author?: { login?: string | null } | null,
- *   timelineItems?: {
- *     nodes?: ReadonlyArray<{
- *       id?: string | null,
- *       createdAt?: string | null,
- *       actor?: { login?: string | null } | null,
- *       closer?: { __typename?: string | null } | null,
- *     } | null> | null,
- *   } | null,
- * }} GraphqlHoldIssue
+ * @typedef {import('./deploy-gate.mjs').GraphqlHoldIssue} GraphqlHoldIssue
  *
  * @typedef {{
  *   id: number,
@@ -518,7 +502,11 @@ export function validateReferencedEvidenceComment({
  * @returns {RecordEvaluation}
  */
 export function evaluateVerificationRecords({ pr, comments }) {
-  const parsedMemo = parseCanonicalPrMemo(pr.body ?? '', pr.repoFullName ?? '');
+  const parsedMemo = parseCanonicalPrMemo(
+    pr.body ?? '',
+    pr.repoFullName ?? '',
+    pr.number,
+  );
   const memo = parsedMemo.ok ? parsedMemo.memo : null;
   const result = {
     parsedMemo,
@@ -557,28 +545,15 @@ export function evaluateVerificationRecords({ pr, comments }) {
   return { ...result, status: isSha40(recorded) ? 'current' : 'missing' };
 }
 
-/** @param {string} body */
-function findReviewLines(body) {
-  // 案内の行番号は Markdown ソースを基準にする。
-  const visible = stripVisibleMarkdownIgnoredRegions(normalizeNewlines(body));
-  const section = findMemoSection(visible);
-  if (!section.ok) return [];
-  const warnings = [];
-  for (const [index, line] of section.lines.entries()) {
-    const row =
-      /^\s*\|\s*(確認結果・証跡リンク|影響範囲と選定理由|未検証の必須項目と理由)\s*\|(.+)/.exec(
-        line,
-      );
-    if (
-      row &&
+/** @param {import('./release-shared.mjs').ReviewRow[]} notes */
+function findReviewLines(notes) {
+  return notes
+    .filter(({ value }) =>
       /例[:：]|未記入|\bTBD\b|<(?!https?:\/\/)[^<>]+>|赤のまま|失敗|未実施|失効|不合格|未検証|未確認|\bfail(?:ed|ure|ures)?\b|exit\s+[1-9]/i.test(
-        row[2],
-      )
-    ) {
-      warnings.push(`PR 本文 ${section.firstLine + index} 行目（${row[1]}）`);
-    }
-  }
-  return warnings;
+        value,
+      ),
+    )
+    .map(({ line, label }) => `PR 本文 ${line} 行目（${label}）`);
 }
 
 /** @param {string} frontmatter */
@@ -1101,28 +1076,30 @@ export function parseDeployStatusDescription(description) {
   };
 }
 
+/** @param {ProductionReleaseDeploymentNode} dep */
+export function toGuideDeploymentRecord(dep) {
+  return {
+    ...dep,
+    databaseId: dep.id,
+    payload: parseDeploymentPayload(dep.payload),
+  };
+}
+
 /**
  * @param {readonly ProductionReleaseDeploymentNode[]} deployments
  */
 export function deriveGuideDeploymentState(deployments) {
-  return deriveLiveDeploymentState(
-    deployments.map((dep) => ({
-      ...dep,
-      databaseId: dep.id,
-      payload: parseDeploymentPayload(dep.payload),
-    })),
-  );
+  return deriveLiveDeploymentState(deployments.map(toGuideDeploymentRecord));
 }
 
 /**
- * GraphQL から取得した固定の公開保留管理 Issue を `release-shared.mjs` の
- * `evaluateHoldIssue` で評価し、公開保留状態と最新の有効な ClosedEvent.id を返す。
+ * 固定の公開保留管理 Issue を共通判定で評価し、公開状態と最新の有効な ClosedEvent.id・解除時刻を返す。
  * 無効な close（非オーナー・自動 close・NOT_PLANNED・stateReason 欠損・不正な createdAt・
  * 末尾の破損 ClosedEvent 等）はすべて安全側で `公開保留中` とみなす。
  * @param {GraphqlHoldIssue | null | undefined} issue
  * @param {readonly string[]} releaseOwners
  * @param {{ expectedRepo?: string, expectedIssueNumber?: number }} [options]
- * @returns {{ holdState: ReleaseHoldState, holdEventId: string | null, holdIssueNumber: number | null, holdFetchError: string | null }}
+ * @returns {{ holdState: ReleaseHoldState, holdEventId: string | null, holdReleasedAt: string | null, holdIssueNumber: number | null, holdFetchError: string | null }}
  */
 export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
   const holdIssueNumber =
@@ -1141,31 +1118,8 @@ export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
     .map((owner) => owner.trim().toLowerCase())
     .filter(Boolean);
 
-  const rawNodes = Array.isArray(issue?.timelineItems?.nodes)
-    ? issue.timelineItems.nodes
-    : [];
-  const latest = rawNodes.length > 0 ? rawNodes.at(-1) : null;
-  const latestClosedEvent = latest
-    ? {
-        id: latest.id ?? null,
-        createdAt: latest.createdAt ?? null,
-        actor: latest.actor?.login ?? null,
-        closer: latest.closer,
-      }
-    : null;
-
-  const evaluated = evaluateHoldIssue(
-    issue
-      ? {
-          isPullRequest: issue.isPullRequest === true,
-          repo: issue.repo ?? expectedRepo,
-          number: issue.number ?? null,
-          author: issue.author?.login ?? null,
-          state: issue.state ?? null,
-          stateReason: issue.stateReason ?? null,
-          latestClosedEvent,
-        }
-      : null,
+  const evaluated = evaluateGraphqlHoldIssue(
+    issue ? { ...issue, repo: issue.repo ?? expectedRepo } : null,
     {
       expectedRepo,
       expectedIssueNumber: /** @type {number} */ (expectedIssueNumber),
@@ -1177,6 +1131,7 @@ export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
     return {
       holdState: '公開可能',
       holdEventId: evaluated.holdEventId,
+      holdReleasedAt: evaluated.holdReleasedAt,
       holdIssueNumber,
       holdFetchError: null,
     };
@@ -1186,6 +1141,7 @@ export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
     return {
       holdState: '公開保留中',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber,
       holdFetchError: null,
     };
@@ -1196,6 +1152,7 @@ export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
       return {
         holdState: '未取得',
         holdEventId: null,
+        holdReleasedAt: null,
         holdIssueNumber: null,
         holdFetchError: '公開保留管理 Issue を取得できませんでした',
       };
@@ -1204,6 +1161,7 @@ export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
       return {
         holdState: '未取得',
         holdEventId: null,
+        holdReleasedAt: null,
         holdIssueNumber,
         holdFetchError: 'RELEASE_OWNERS が未設定のため検証できませんでした',
       };
@@ -1211,6 +1169,7 @@ export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
     return {
       holdState: '公開保留中',
       holdEventId: null,
+      holdReleasedAt: null,
       holdIssueNumber,
       holdFetchError:
         '公開保留管理 Issue の作成者・番号・リポジトリが検証条件を満たさないため公開保留扱いです',
@@ -1220,6 +1179,7 @@ export function evaluateHoldIssueState(issue, releaseOwners, options = {}) {
   return {
     holdState: '公開保留中',
     holdEventId: null,
+    holdReleasedAt: null,
     holdIssueNumber,
     holdFetchError:
       '公開保留管理 Issue のクローズ状態または最新の ClosedEvent が信頼条件を満たさないため公開保留扱いです',
@@ -1782,8 +1742,8 @@ export function renderVerificationGuide({
     statusRows.join('\n'),
   ];
 
-  if (memo) {
-    const warnings = findReviewLines(pr.body ?? '');
+  if (evaluation.parsedMemo.ok) {
+    const warnings = findReviewLines(evaluation.parsedMemo.notes);
     if (warnings.length > 0) {
       blocks.push(
         `> **記録の確認**　${warnings.join('、')} の説明と集計を照合してください。必須項目の不合格・未検証は \`公開前必須結果\` に反映し、公開を取り消すときは \`公開前判定\` を \`公開保留\` に変更してください。自由文は自動配信の判定に使いません。`,

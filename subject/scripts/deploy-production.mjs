@@ -17,6 +17,7 @@ import { fetchCompleteActionsList } from './actions-list.mjs';
 import { fetchLiveDependabotPrContext as defaultFetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
 import { evaluateDependabotPolicy } from './lib/dependabot-policy.mjs';
 import {
+  assertDeploymentRecords,
   DEPLOY_MUTATING_JOB_NAMES,
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
@@ -25,19 +26,23 @@ import {
   deriveLiveDeploymentState,
   EXPECTED_WORKER_NAME,
   evaluateCloudflareRecovery,
-  evaluateHoldIssue,
-  evaluateManualDeployHoldGate,
+  evaluateDeployHoldGate,
+  evaluateGraphqlHoldIssue,
   evaluateManualReconcileOverride,
   evaluateNormalPrRelease,
   evaluateStopConfirmation,
+  extractRealCfDeploymentMeta,
   formatSuccessStatusDescription,
   GITHUB_ACTIONS_APP_ID,
+  HOLD_ISSUE_QUERY,
   isSha40,
   PHASE_CF_DISPATCH_STARTED,
   PHASE_PRE_FENCE,
   parseCanonicalPrMemo,
   parseCloudflareApiPage,
   parseDeploymentPayload,
+  parseDeploymentState,
+  parseHoldIssueGraphqlResponse,
   parseStrictIsoMs,
   parseStructuredKeyValues,
   REQUIRED_CHECK_NAME,
@@ -499,19 +504,21 @@ export function createDeployProductionCli(overrides = {}) {
   }
 
   /** @param {string} repo */
-  function fetchHoldState(repo, bindOpenPeriod = false) {
+  function fetchHoldState(repo) {
     const owners = resolveOwners(repo);
     const rawNum = (env.RELEASE_HOLD_ISSUE_NUMBER ?? '').trim();
     const issueNum = /^\d+$/.test(rawNum) ? Number(rawNum) : NaN;
+    const options = {
+      expectedRepo: repo,
+      expectedIssueNumber: issueNum,
+      owners,
+    };
     if (!Number.isSafeInteger(issueNum) || issueNum < 1) {
-      return evaluateHoldIssue(
-        { fetchError: true },
-        { expectedRepo: repo, expectedIssueNumber: 0, owners },
-      );
+      return evaluateGraphqlHoldIssue(null, options);
     }
     const [owner, name] = repo.split('/');
     try {
-      const res = ghJson([
+      const response = ghJson([
         'api',
         'graphql',
         '-f',
@@ -519,93 +526,16 @@ export function createDeployProductionCli(overrides = {}) {
         '-f',
         `name=${name}`,
         '-F',
-        `num=${issueNum}`,
+        `number=${issueNum}`,
         '-f',
-        `query=
-          query($owner: String!, $name: String!, $num: Int!) {
-            repository(owner: $owner, name: $name) {
-              nameWithOwner
-              issue(number: $num) {
-                number
-                state
-                stateReason
-                author { login }
-                timelineItems(itemTypes: [CLOSED_EVENT], last: 1) {
-                  totalCount
-                  nodes {
-                    ... on ClosedEvent {
-                      id
-                      createdAt
-                      actor { login }
-                      closer { __typename }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        `,
+        `query=${HOLD_ISSUE_QUERY}`,
       ]);
-      const repoNode = res?.data?.repository;
-      const issue = repoNode?.issue;
-      if (!issue) {
-        return evaluateHoldIssue(
-          { fetchError: true },
-          { expectedRepo: repo, expectedIssueNumber: issueNum, owners },
-        );
-      }
-      const closedEv = issue.timelineItems?.nodes?.[0] ?? null;
-      const state = evaluateHoldIssue(
-        {
-          fetchError: false,
-          isPullRequest: false,
-          repo: repoNode.nameWithOwner,
-          number: issue.number,
-          author: issue.author?.login ?? null,
-          state: issue.state,
-          stateReason: issue.stateReason,
-          latestClosedEvent: closedEv
-            ? {
-                id: closedEv.id ?? null,
-                createdAt: closedEv.createdAt ?? null,
-                actor: closedEv.actor?.login ?? null,
-                closer: closedEv.closer,
-              }
-            : null,
-        },
-        { expectedRepo: repo, expectedIssueNumber: issueNum, owners },
+      return evaluateGraphqlHoldIssue(
+        parseHoldIssueGraphqlResponse(response),
+        options,
       );
-      if (!bindOpenPeriod || state.kind !== 'OPEN') return state;
-      // 初回の保留と履歴を取得できない場合を区別する。クローズの理由を問わず再オープンは別の保留として扱う。
-      const { nodes, totalCount } = issue.timelineItems ?? {};
-      if (
-        !Number.isSafeInteger(totalCount) ||
-        totalCount < 0 ||
-        !Array.isArray(nodes) ||
-        nodes.length !== Math.min(totalCount, 1) ||
-        (totalCount > 0 &&
-          (typeof closedEv?.id !== 'string' ||
-            !/^\S+$/.test(closedEv.id) ||
-            parseStrictIsoMs(closedEv.createdAt) === null))
-      ) {
-        return evaluateHoldIssue(
-          { fetchError: true },
-          { expectedRepo: repo, expectedIssueNumber: issueNum, owners },
-        );
-      }
-      return {
-        ...state,
-        holdEventId:
-          totalCount === 0
-            ? `open:${issueNum}:initial`
-            : `open:${issueNum}:after:${closedEv.id}`,
-        lastClosedAt: closedEv?.createdAt ?? null,
-      };
     } catch {
-      return evaluateHoldIssue(
-        { fetchError: true },
-        { expectedRepo: repo, expectedIssueNumber: issueNum, owners },
-      );
+      return evaluateGraphqlHoldIssue(null, options);
     }
   }
 
@@ -660,12 +590,6 @@ export function createDeployProductionCli(overrides = {}) {
         throw new Error('GitHub Deployments の GraphQL 取得に失敗しました');
       }
       for (const node of conn.nodes) {
-        if (
-          node.latestStatus !== null &&
-          typeof node.latestStatus?.state !== 'string'
-        ) {
-          throw new Error('GitHub Deployment の最新ステータスが不明です');
-        }
         const payload = parseDeploymentPayload(node.payload);
         all.push({
           databaseId: node.databaseId,
@@ -673,7 +597,7 @@ export function createDeployProductionCli(overrides = {}) {
           sha: node.commit?.oid ?? '',
           createdAt: node.createdAt ?? null,
           payload,
-          latestState: node.latestStatus?.state ?? null,
+          latestState: parseDeploymentState(node.latestStatus),
           latestDescription: node.latestStatus?.description ?? null,
         });
       }
@@ -693,53 +617,6 @@ export function createDeployProductionCli(overrides = {}) {
     const records = fetchReleaseDeployments(repo);
     assertDeploymentRecords(records);
     return records;
-  }
-
-  /**
-   * 復旧時だけは別の確定済み記録の破損を理由に、有効な未確定記録の照合を止めない。
-   * @param {ReturnType<typeof fetchReleaseDeployments>} records
-   * @param {{ pendingOnly?: boolean }} options
-   */
-  function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
-    const ids = new Set();
-    for (const record of records) {
-      const { databaseId, environment, payload, latestState, sha } = record;
-      if (
-        !Number.isSafeInteger(databaseId) ||
-        databaseId < 1 ||
-        ids.has(databaseId)
-      ) {
-        throw new Error(
-          'production-release の配信記録が不正です（ID の重複または欠損）',
-        );
-      }
-      ids.add(databaseId);
-      if (
-        pendingOnly &&
-        ['SUCCESS', 'FAILURE', 'ERROR', 'INACTIVE'].includes(latestState)
-      )
-        continue;
-      if (
-        environment !== DEPLOY_RECORD_ENVIRONMENT ||
-        payload?.schema !== DEPLOY_RECORD_SCHEMA ||
-        !isSha40(sha) ||
-        payload.targetSha !== sha ||
-        (latestState !== null &&
-          ![
-            'QUEUED',
-            'PENDING',
-            'IN_PROGRESS',
-            'SUCCESS',
-            'FAILURE',
-            'ERROR',
-            'INACTIVE',
-          ].includes(latestState))
-      ) {
-        throw new Error(
-          '配信と停止確認に必要な production-release の配信記録が不正です',
-        );
-      }
-    }
   }
 
   /**
@@ -1041,7 +918,11 @@ export function createDeployProductionCli(overrides = {}) {
 
     const headTreeSha = fetchGitCommitTreeSha(repo, prNode.headRefOid);
     const requiredCheckPassed = checkRequiredCiPassed(repo, prNode.headRefOid);
-    const parsedMemo = parseCanonicalPrMemo(prNode.body ?? '', repo);
+    const parsedMemo = parseCanonicalPrMemo(
+      prNode.body ?? '',
+      repo,
+      prNode.number,
+    );
     const evidenceContext = fetchEvidenceContext(repo, parsedMemo);
 
     return {
@@ -1649,21 +1530,22 @@ export function createDeployProductionCli(overrides = {}) {
     const gitCwd = env.GIT_CWD || '.';
     const owners = resolveOwners(repo);
 
-    const holdState = fetchHoldState(repo, mode === 'early-deploy');
+    const holdState = fetchHoldState(repo);
     const rawDeps = fetchGateDeployments(repo);
     const liveState = deriveLiveDeploymentState(rawDeps);
     const mainHead = git(['rev-parse', 'HEAD'], gitCwd);
 
     if (mode === 'auto') {
+      const holdGate = evaluateDeployHoldGate({ mode: 'forward', holdState });
       if (
-        holdState.blocksDeploy ||
+        !holdGate.ok ||
         !liveState.ok ||
         liveState.lastDeployed === null ||
         liveState.unresolved.length > 0 ||
         liveState.lastDeployed.sha === mainHead
       ) {
-        const reason = holdState.blocksDeploy
-          ? holdState.reason
+        const reason = !holdGate.ok
+          ? holdGate.reason
           : !liveState.ok
             ? liveState.reason
             : liveState.lastDeployed === null
@@ -1771,7 +1653,7 @@ export function createDeployProductionCli(overrides = {}) {
         'MANUAL_TARGET_NOT_FORWARD: 現行稼働版を含む配信先を指定してください。旧版への復帰には rollback を使います',
       );
     }
-    const manualHoldGate = evaluateManualDeployHoldGate({ mode, holdState });
+    const manualHoldGate = evaluateDeployHoldGate({ mode, holdState });
     if (!manualHoldGate.ok) {
       throw new Error(
         `${mode} は現在の保留状態 (${holdState.kind}) では実行できません (${manualHoldGate.reason})`,
@@ -1859,22 +1741,6 @@ export function createDeployProductionCli(overrides = {}) {
     log(`deploy-manifest: ${files.length} files, sha256=${manifestSha256}`);
   }
 
-  /**
-   * @param {ReturnType<typeof fetchHoldState>} holdState
-   * @param {string | null} expectedHoldEventId
-   */
-  function recheckEarlyDeployHold(holdState, expectedHoldEventId) {
-    const gate = evaluateManualDeployHoldGate({
-      mode: 'early-deploy',
-      holdState,
-    });
-    if (!gate.ok) return gate;
-    if (!expectedHoldEventId || holdState.holdEventId !== expectedHoldEventId) {
-      return { ok: false, reason: 'HOLD_EVENT_ID_MISMATCH' };
-    }
-    return gate;
-  }
-
   async function cmdDeploy() {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const owners = resolveOwners(repo);
@@ -1898,6 +1764,9 @@ export function createDeployProductionCli(overrides = {}) {
     const bundleDistDir = join(bundleDir, 'dist');
     const gateDir = (env.GATE_DIR ?? '').trim() || '.gate';
 
+    if (!['forward', 'early-deploy', 'catch-up'].includes(deployMode)) {
+      throw new Error(`未対応の DEPLOY_MODE です: ${deployMode}`);
+    }
     if (!accountId || !apiToken) {
       throw new Error(
         'CLOUDFLARE_ACCOUNT_ID と CLOUDFLARE_API_TOKEN が必要です',
@@ -1989,35 +1858,19 @@ export function createDeployProductionCli(overrides = {}) {
       return;
     }
 
-    const preHoldState = fetchHoldState(repo, deployMode === 'early-deploy');
-    if (deployMode === 'early-deploy') {
-      const preManualGate = recheckEarlyDeployHold(
-        preHoldState,
-        expectedHoldEventId,
-      );
-      if (!preManualGate.ok) {
-        writeGithubOutputs({ outcome: 'aborted' });
-        appendSummary([
-          `### Production Deploy: early-deploy 保留前提不成立のため開始前中止 (\`${preManualGate.reason}\`)`,
-          `- 公開状態: \`${preHoldState.kind}\` (${preHoldState.reason})`,
-        ]);
-        return;
-      }
-    } else {
-      if (preHoldState.blocksDeploy) {
-        writeGithubOutputs({ outcome: 'aborted' });
-        appendSummary([
-          `### Production Deploy: 保留検知のため開始前中止 (\`${preHoldState.reason}\`)`,
-        ]);
-        return;
-      }
-      if (preHoldState.holdEventId !== expectedHoldEventId) {
-        writeGithubOutputs({ outcome: 'aborted' });
-        appendSummary([
-          '### Production Deploy: 保留解除 ID が一致しないため開始前中止 (`HOLD_EVENT_ID_MISMATCH`)',
-        ]);
-        return;
-      }
+    const preHoldState = fetchHoldState(repo);
+    const preHoldGate = evaluateDeployHoldGate({
+      mode: deployMode,
+      holdState: preHoldState,
+      expectedHoldEventId,
+    });
+    if (!preHoldGate.ok) {
+      writeGithubOutputs({ outcome: 'aborted' });
+      appendSummary([
+        `### Production Deploy: 保留前提不成立のため開始前中止 (\`${preHoldGate.reason}\`)`,
+        `- 公開状態: \`${preHoldState.kind}\` (${preHoldState.reason})`,
+      ]);
+      return;
     }
 
     if (deployMode === 'forward' && candidateKind === 'dependabot-pr') {
@@ -2134,44 +1987,27 @@ export function createDeployProductionCli(overrides = {}) {
     });
 
     // Dekker フェンス: queued 永続化後に保留管理 Issue をライブ再読込する
-    const fenceHold = fetchHoldState(repo, deployMode === 'early-deploy');
-    if (deployMode === 'early-deploy') {
-      const fenceManualGate = recheckEarlyDeployHold(
-        fenceHold,
-        expectedHoldEventId,
-      );
-      if (!fenceManualGate.ok) {
-        ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-          state: 'failure',
-          auto_inactive: false,
-          description: 'ABORTED_BY_HOLD_STATE_CHANGE',
-        });
-        writeGithubOutputs({ outcome: 'aborted' });
-        appendSummary([
-          `### Production Deploy: Dekker フェンスで early-deploy 中止 (Deployment #${depId})`,
-          `- 公開状態: \`${fenceHold.kind}\` (${fenceManualGate.reason})`,
-        ]);
-        return;
-      }
-    } else {
-      const conflict = fenceHold.blocksDeploy
-        ? fenceHold.reason
-        : fenceHold.holdEventId !== expectedHoldEventId
-          ? 'HOLD_EVENT_ID_MISMATCH'
-          : null;
-      if (conflict) {
-        ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
-          state: 'failure',
-          auto_inactive: false,
-          description: 'ABORTED_BY_CONCURRENT_HOLD',
-        });
-        writeGithubOutputs({ outcome: 'aborted' });
-        appendSummary([
-          `### Production Deploy: Dekker フェンスで中止 (Deployment #${depId})`,
-          `- 公開状態: \`${fenceHold.kind}\` (${conflict})`,
-        ]);
-        return;
-      }
+    const fenceHold = fetchHoldState(repo);
+    const fenceGate = evaluateDeployHoldGate({
+      mode: deployMode,
+      holdState: fenceHold,
+      expectedHoldEventId,
+    });
+    if (!fenceGate.ok) {
+      ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
+        state: 'failure',
+        auto_inactive: false,
+        description:
+          deployMode === 'early-deploy'
+            ? 'ABORTED_BY_HOLD_STATE_CHANGE'
+            : 'ABORTED_BY_CONCURRENT_HOLD',
+      });
+      writeGithubOutputs({ outcome: 'aborted' });
+      appendSummary([
+        `### Production Deploy: Dekker フェンスで中止 (Deployment #${depId})`,
+        `- 公開状態: \`${fenceHold.kind}\` (${fenceGate.reason})`,
+      ]);
+      return;
     }
 
     // 5. Phase 2: Cloudflare 呼出直前に in_progress (phase=cf-dispatch-started) へ遷移
@@ -2245,6 +2081,42 @@ export function createDeployProductionCli(overrides = {}) {
     });
   }
 
+  /**
+   * 配信ジョブから未確定記録への移行を見落とさない順序で読み取り、保留期間も再確認する。
+   * @param {string} repo
+   * @param {ReturnType<typeof fetchHoldState>} initialHold
+   * @param {{ runId: number, jobId: number } | null} excludeSelf
+   */
+  function observeStop(repo, initialHold, excludeSelf = null) {
+    let activeDeployJobs = [];
+    let jobsError = null;
+    try {
+      activeDeployJobs = fetchActiveDeployJobs(repo);
+    } catch (error) {
+      jobsError = error instanceof Error ? error : new Error(String(error));
+    }
+    let deployments = [];
+    let deploymentsError = null;
+    try {
+      deployments = fetchGateDeployments(repo);
+    } catch (error) {
+      deploymentsError =
+        error instanceof Error ? error : new Error(String(error));
+    }
+
+    const holdState = fetchHoldState(repo);
+    const stop = evaluateStopConfirmation({
+      holdState,
+      expectedHoldEventId: initialHold.holdEventId,
+      deployments,
+      deploymentsFetchError: deploymentsError !== null,
+      activeDeployJobs,
+      jobsFetchError: jobsError !== null,
+      excludeSelf,
+    });
+    return { holdState, stop, deployments, jobsError, deploymentsError };
+  }
+
   async function cmdRollback() {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const targetSha = (env.TARGET_SHA ?? '').trim();
@@ -2269,15 +2141,18 @@ export function createDeployProductionCli(overrides = {}) {
     }
 
     const selfJobId = resolveSelfJobId(repo, selfRunId, selfJobName);
-    const holdState = fetchHoldState(repo, true);
-    const activeJobs = fetchActiveDeployJobs(repo);
-    const rawDeps = fetchGateDeployments(repo);
-    const stopCheck = evaluateStopConfirmation({
+    const {
       holdState,
+      stop: stopCheck,
       deployments: rawDeps,
-      activeDeployJobs: activeJobs,
-      excludeSelf: { runId: selfRunId, jobId: selfJobId },
+      jobsError,
+      deploymentsError,
+    } = observeStop(repo, fetchHoldState(repo), {
+      runId: selfRunId,
+      jobId: selfJobId,
     });
+    if (jobsError) throw jobsError;
+    if (deploymentsError) throw deploymentsError;
     if (stopCheck.status !== 'STOP_CONFIRMED') {
       throw new Error(
         `切り戻しには STOP_CONFIRMED が必須です (status=${stopCheck.status}, reason=${stopCheck.reason})`,
@@ -2347,21 +2222,23 @@ export function createDeployProductionCli(overrides = {}) {
       description: `v1 phase=${PHASE_PRE_FENCE}`,
     });
 
-    const recheckHold = fetchHoldState(repo, true);
-    if (
-      recheckHold.kind !== 'OPEN' ||
-      recheckHold.holdEventId !== holdState.holdEventId
-    ) {
+    const recheckHold = fetchHoldState(repo);
+    const holdGate = evaluateDeployHoldGate({
+      mode: 'rollback',
+      holdState: recheckHold,
+      expectedHoldEventId: holdState.holdEventId,
+    });
+    if (!holdGate.ok) {
       ghSend('POST', `repos/${repo}/deployments/${depId}/statuses`, {
         state: 'failure',
         auto_inactive: false,
         description:
-          recheckHold.kind === 'OPEN'
+          holdGate.reason === 'HOLD_EVENT_ID_MISMATCH'
             ? 'HOLD_EVENT_ID_MISMATCH'
             : 'ABORTED_HOLD_NOT_OPEN',
       });
       throw new Error(
-        recheckHold.kind === 'OPEN'
+        holdGate.reason === 'HOLD_EVENT_ID_MISMATCH'
           ? 'HOLD_EVENT_ID_MISMATCH: 切り戻し直前に保留期間が変わりました'
           : '切り戻し直前に保留管理 Issue が OPEN でなくなったため中止しました',
       );
@@ -2675,6 +2552,29 @@ export function createDeployProductionCli(overrides = {}) {
     ]);
   }
 
+  /** @param {ReturnType<typeof fetchReleaseDeployments>} records */
+  function inspectRecoveryHistory(records) {
+    const liveState = deriveLiveDeploymentState(records);
+    let pendingError = null;
+    try {
+      assertDeploymentRecords(records, { pendingOnly: true });
+    } catch (error) {
+      pendingError = error instanceof Error ? error : new Error(String(error));
+    }
+
+    let historyError = !liveState.ok
+      ? `本番配信履歴に不正な SUCCESS レコード (${liveState.reason})`
+      : null;
+    if (pendingError === null && historyError === null) {
+      try {
+        assertDeploymentRecords(records);
+      } catch (error) {
+        historyError = `本番配信履歴に不正な確定済みレコード (${error instanceof Error ? error.message : String(error)})`;
+      }
+    }
+    return { liveState, pendingError, historyError };
+  }
+
   async function cmdReconcile() {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const accountId = (env.CLOUDFLARE_ACCOUNT_ID ?? '').trim();
@@ -2745,39 +2645,61 @@ export function createDeployProductionCli(overrides = {}) {
       writeGithubOutputs({ outcome: 'cleared' });
       return;
     }
-    const liveState = deriveLiveDeploymentState(rawDeps);
-    try {
-      assertDeploymentRecords(rawDeps, { pendingOnly: true });
-    } catch (error) {
+    const { liveState, pendingError, historyError } =
+      inspectRecoveryHistory(rawDeps);
+    if (pendingError !== null) {
       writeGithubOutputs({ outcome: 'indeterminate' });
       appendSummary([
         '### Reconcile: 未確定の配信記録を識別できないため停止を維持します',
       ]);
-      throw error;
+      throw pendingError;
     }
-    const corruptSuccessSummaryLines = !liveState.ok
-      ? [
-          `### Reconcile: 本番配信履歴に不正な SUCCESS レコードがあります (\`${liveState.reason}\`)`,
-          '- `production-release` Deployment の履歴に不正な `SUCCESS` レコードが存在するため、通常配信はフェイルクローズで停止中です。該当 Deployment の記録内容を確認してください。',
-        ]
-      : null;
+    const corruptHistorySummaryLines =
+      historyError !== null
+        ? [
+            `### Reconcile: ${historyError}`,
+            '- `production-release` Deployment の履歴に不正な記録が存在するため、通常配信はフェイルクローズで停止中です。該当 Deployment の記録内容を確認してください。',
+          ]
+        : null;
     if (liveState.unresolved.length === 0) {
-      if (corruptSuccessSummaryLines !== null) {
-        appendSummary(corruptSuccessSummaryLines);
+      if (corruptHistorySummaryLines !== null) {
+        appendSummary(corruptHistorySummaryLines);
         writeGithubOutputs({ outcome: 'indeterminate' });
-        throw new Error(
-          `本番配信履歴に不正な SUCCESS レコード (${liveState.reason}) があるため停止を維持します`,
-        );
+        throw new Error(`${historyError} があるため停止を維持します`);
       }
       appendSummary(['### Reconcile: 未確定の配信はありません']);
       writeGithubOutputs({ outcome: 'noop' });
       return;
     }
 
+    // 実配信を複数の GitHub 記録に割り当てないよう、書き込み前に全履歴で対応を調べる。
+    const claimedRequests = new Set();
+    const ambiguousRequests = new Set();
+    const recordedDeployments = new Set();
+    for (const record of rawDeps) {
+      if (record.latestState !== 'SUCCESS') continue;
+      claimedRequests.add(record.payload?.deployRequestId);
+      const { cfDeploymentId } = extractRealCfDeploymentMeta({
+        deployMode: record.payload?.deployMode,
+        latestDescription: record.latestDescription,
+        payload: record.payload,
+      });
+      if (cfDeploymentId) recordedDeployments.add(cfDeploymentId);
+    }
+    for (const { payload } of liveState.unresolved) {
+      const request = payload?.deployRequestId;
+      if (claimedRequests.has(request)) ambiguousRequests.add(request);
+      claimedRequests.add(request);
+    }
+
     const targetDeployRequestIds = [
       ...new Set(
         liveState.unresolved
-          .filter((dep) => dep.payload?.deployMode !== 'rollback')
+          .filter(
+            (dep) =>
+              dep.payload?.deployMode !== 'rollback' &&
+              !ambiguousRequests.has(dep.payload?.deployRequestId),
+          )
           .map((dep) =>
             typeof dep.payload?.deployRequestId === 'string'
               ? dep.payload.deployRequestId.trim()
@@ -2809,6 +2731,13 @@ export function createDeployProductionCli(overrides = {}) {
 
     for (const dep of liveState.unresolved) {
       const payload = dep.payload ?? {};
+      if (ambiguousRequests.has(payload.deployRequestId)) {
+        unresolvedRemaining += 1;
+        appendSummary([
+          `- Deployment #${dep.databaseId}: 要求 ID が他の記録と重複するため停止を維持します (AMBIGUOUS_DEPLOYMENT_IDENTITY)`,
+        ]);
+        continue;
+      }
       /** @type {Array<{ state: string, description: string | null }>} */
       let statusHistory = [];
       // REST の履歴にまだ反映されていない配信開始も判定に含める。
@@ -2845,16 +2774,33 @@ export function createDeployProductionCli(overrides = {}) {
       }
 
       let sourceRunStatus = null;
-      if (Number.isInteger(payload.sourceRunId) && payload.sourceRunId > 0) {
+      let sourceRunError = null;
+      if (
+        Number.isSafeInteger(payload.sourceRunId) &&
+        payload.sourceRunId > 0
+      ) {
         try {
           const run = ghJson([
             'api',
             `repos/${repo}/actions/runs/${payload.sourceRunId}`,
           ]);
-          sourceRunStatus = run?.status ?? null;
-        } catch {
-          sourceRunStatus = null;
+          if (run?.id !== payload.sourceRunId) {
+            sourceRunError = 'SOURCE_RUN_ID_MISMATCH';
+          } else if (run.status !== 'completed') {
+            sourceRunError = 'SOURCE_RUN_NOT_COMPLETED_OR_UNPROVEN';
+          } else {
+            sourceRunStatus = run.status;
+          }
+        } catch (error) {
+          sourceRunError = `SOURCE_RUN_UNAVAILABLE: ${apiFailure(error)}`;
         }
+      } else {
+        sourceRunError = 'SOURCE_RUN_ID_INVALID';
+      }
+      if (sourceRunError) {
+        appendSummary([
+          `- Deployment #${dep.databaseId}: 実行元 run を確認できません (${sourceRunError})`,
+        ]);
       }
 
       const res = evaluateCloudflareRecovery({
@@ -2875,6 +2821,13 @@ export function createDeployProductionCli(overrides = {}) {
       });
 
       if (res.action === 'BACKFILL_SUCCESS') {
+        if (recordedDeployments.has(res.cfDeploymentId)) {
+          unresolvedRemaining += 1;
+          appendSummary([
+            `- Deployment #${dep.databaseId}: Cloudflare の配信 ID が登録済みのため停止を維持します (AMBIGUOUS_DEPLOYMENT_IDENTITY)`,
+          ]);
+          continue;
+        }
         ghSend('POST', `repos/${repo}/deployments/${dep.databaseId}/statuses`, {
           state: 'success',
           auto_inactive: false,
@@ -2899,6 +2852,14 @@ export function createDeployProductionCli(overrides = {}) {
         });
         appendSummary([
           `- Deployment #${dep.databaseId} (\`${payload.deployRequestId}\`): 実行元終了＋\`phase=pre-fence\` のみ＋Cloudflare 一致 0 件を証明できたため、未配信として解消しました`,
+        ]);
+        continue;
+      }
+
+      if (sourceRunError && res.action === 'INDETERMINATE') {
+        unresolvedRemaining += 1;
+        appendSummary([
+          `- Deployment #${dep.databaseId}: 実行元を確認できるまで未配信の確定を止めます (${res.reason})`,
         ]);
         continue;
       }
@@ -2940,27 +2901,24 @@ export function createDeployProductionCli(overrides = {}) {
       }
     }
 
-    if (corruptSuccessSummaryLines !== null) {
-      appendSummary(corruptSuccessSummaryLines);
+    if (corruptHistorySummaryLines !== null) {
+      appendSummary(corruptHistorySummaryLines);
     }
     writeGithubOutputs({
-      outcome: !liveState.ok
-        ? 'indeterminate'
-        : backfilledAny
-          ? 'success'
-          : unresolvedRemaining > 0
-            ? 'indeterminate'
+      outcome:
+        historyError !== null || unresolvedRemaining > 0
+          ? 'indeterminate'
+          : backfilledAny
+            ? 'success'
             : 'cleared',
     });
-    if (!liveState.ok && unresolvedRemaining > 0) {
+    if (historyError !== null && unresolvedRemaining > 0) {
       throw new Error(
-        `未確定の配信が ${unresolvedRemaining} 件残っており、さらに本番配信履歴に不正な SUCCESS レコード (${liveState.reason}) があるため停止を維持します`,
+        `未確定の配信が ${unresolvedRemaining} 件残っており、さらに${historyError} があるため停止を維持します`,
       );
     }
-    if (!liveState.ok) {
-      throw new Error(
-        `本番配信履歴に不正な SUCCESS レコード (${liveState.reason}) があるため停止を維持します`,
-      );
+    if (historyError !== null) {
+      throw new Error(`${historyError} があるため停止を維持します`);
     }
     if (unresolvedRemaining > 0) {
       throw new Error(
@@ -2973,12 +2931,14 @@ export function createDeployProductionCli(overrides = {}) {
     const repo = env.GH_REPO || env.GITHUB_REPOSITORY || '';
     const siteUrl = (env.SITE_URL ?? '').trim();
     const holdState = fetchHoldState(repo);
-    let records = fetchReleaseDeployments(repo);
-    let liveState = deriveLiveDeploymentState(records);
+    let { liveState, pendingError, historyError } = inspectRecoveryHistory(
+      fetchReleaseDeployments(repo),
+    );
     let publicSha = await probePublicBuildSha(siteUrl);
     let inFlight = false;
     let changedDuringCheck = false;
     if (
+      historyError === null &&
       publicSha &&
       liveState.lastDeployed &&
       publicSha !== liveState.lastDeployed.sha
@@ -2986,8 +2946,9 @@ export function createDeployProductionCli(overrides = {}) {
       const observedDeployment = liveState.lastDeployed.databaseId;
       publicSha = await probePublicBuildSha(siteUrl);
       const jobs = fetchActiveDeployJobs(repo);
-      records = fetchReleaseDeployments(repo);
-      liveState = deriveLiveDeploymentState(records);
+      ({ liveState, pendingError, historyError } = inspectRecoveryHistory(
+        fetchReleaseDeployments(repo),
+      ));
       changedDuringCheck =
         observedDeployment !== liveState.lastDeployed?.databaseId;
       inFlight =
@@ -3002,15 +2963,10 @@ export function createDeployProductionCli(overrides = {}) {
         );
     }
 
-    let pendingError = null;
-    try {
-      assertDeploymentRecords(records, { pendingOnly: true });
-    } catch (error) {
-      pendingError = error;
-    }
-    const liveShaLabel = !liveState.ok
-      ? `取得不可 (${liveState.reason})`
-      : (liveState.lastDeployed?.sha ?? '未登録');
+    const liveShaLabel =
+      historyError !== null
+        ? `取得不可 (${historyError})`
+        : (liveState.lastDeployed?.sha ?? '未登録');
     const lines = [
       '### Read-Only Periodic Reconciliation',
       `- 公開状態: \`${holdState.kind}\` (${holdState.reason})`,
@@ -3018,13 +2974,14 @@ export function createDeployProductionCli(overrides = {}) {
       `- 公開 URL \`/build-info.json\` SHA: \`${publicSha ?? '未取得'}\``,
       `- 未確定 Deployment 件数: ${pendingError ? '取得不可' : liveState.unresolved.length}`,
     ];
-    if (!liveState.ok) {
+    if (historyError !== null) {
       lines.push(
-        `> 警告: 本番配信履歴に不正な SUCCESS レコードがあります (\`${liveState.reason}\`)。通常配信は自動停止中です。\`production-release\` Deployment の記録内容を確認してください。`,
+        `> 警告: ${historyError} があるため通常配信は自動停止中です。\`production-release\` Deployment の記録内容を確認してください。`,
       );
     }
     const liveShaDrift = Boolean(
-      publicSha &&
+      historyError === null &&
+        publicSha &&
         liveState.lastDeployed?.sha &&
         publicSha !== liveState.lastDeployed.sha,
     );
@@ -3063,6 +3020,7 @@ export function createDeployProductionCli(overrides = {}) {
       );
     }
     if (pendingError) throw pendingError;
+    if (historyError !== null) throw new Error(historyError);
   }
 
   function cmdHoldStatus() {
@@ -3082,10 +3040,10 @@ export function createDeployProductionCli(overrides = {}) {
       return;
     }
 
-    let holdState = fetchHoldState(repo, true);
-    const requested = eventAction === 'reopened' && holdState.kind === 'OPEN';
+    const initialHold = fetchHoldState(repo);
+    const requested = eventAction === 'reopened' && initialHold.kind === 'OPEN';
     if (requested) log('[hold-status] HOLD_REQUESTED');
-    if (trigger === 'workflow_run' && holdState.kind === 'RELEASED') {
+    if (trigger === 'workflow_run' && initialHold.kind === 'RELEASED') {
       log(
         `[hold-status] workflow_run: 保留管理 Issue #${issueNum} は RELEASED のためコメントせず終了します`,
       );
@@ -3116,37 +3074,13 @@ export function createDeployProductionCli(overrides = {}) {
       }
     }
 
-    // 配信ジョブが記録を残して終了するため、この順で照会して終了直前の未確定記録も拾う。
-    let activeDeployJobs = [];
-    let jobsFetchError = false;
-    try {
-      activeDeployJobs = fetchActiveDeployJobs(repo);
-    } catch (error) {
-      jobsFetchError = true;
-      errorLog(error instanceof Error ? error.message : String(error));
+    const { holdState, stop, deployments, jobsError, deploymentsError } =
+      observeStop(repo, initialHold);
+    for (const error of [jobsError, deploymentsError]) {
+      if (error !== null)
+        errorLog(error instanceof Error ? error.message : String(error));
     }
-    let deployments = [];
-    let deploymentsFetchError = false;
-    try {
-      deployments = fetchGateDeployments(repo);
-    } catch (error) {
-      deploymentsFetchError = true;
-      errorLog(error instanceof Error ? error.message : String(error));
-    }
-
-    // 一覧取得中に解除・再保留された場合、前の保留期間の観測で停止を確定しない。
-    const initialPeriod = holdState.holdEventId;
-    if (holdState.kind === 'OPEN') holdState = fetchHoldState(repo, true);
-    const stop =
-      holdState.kind === 'OPEN' && initialPeriod !== holdState.holdEventId
-        ? { status: 'STOP_INDETERMINATE', reason: 'HOLD_EVENT_ID_MISMATCH' }
-        : evaluateStopConfirmation({
-            holdState,
-            deployments,
-            deploymentsFetchError,
-            activeDeployJobs,
-            jobsFetchError,
-          });
+    const deploymentsFetchError = deploymentsError !== null;
     const nowIso = now();
 
     /** @type {string[]} */

@@ -6,6 +6,7 @@ import {
   parseDeploymentPayload,
   parseStrictIsoMs,
   parseStructuredKeyValues,
+  topLevelMarkdownLines,
 } from './release-shared.mjs';
 
 export { DEPLOY_RECORD_ENVIRONMENT, DEPLOY_RECORD_SCHEMA };
@@ -270,7 +271,7 @@ export function formatReminderMarker(deployEventId, sha) {
  * @returns {{ deployEventId: string, sha: string } | null}
  */
 export function parseReminderMarker(text) {
-  const lines = text?.split(/\r?\n/) ?? [];
+  const lines = topLevelMarkdownLines(text?.split(/\r?\n/) ?? []);
   const markers = lines.flatMap((line) => {
     const match = REMINDER_MARKER_V2_LINE.exec(line);
     return match ? [match] : [];
@@ -503,11 +504,12 @@ export function findTrackingIssueCandidates(
     )
       return false;
 
-    const lines = (issue.body ?? '')
+    const source = (issue.body ?? '')
       .split(/\r?\n/)
       .map((line) => line.trimEnd());
+    const lines = topLevelMarkdownLines(source);
     const marker = lines.indexOf(TRACKING_ISSUE_MARKER);
-    const first = lines.findIndex((line) => line !== '');
+    const first = source.findIndex((line) => line !== '');
     const heading = `# ${TRACKING_ISSUE_TITLE}`;
     const originalTitle = issue.title === TRACKING_ISSUE_TITLE;
     const atStart = marker >= 0 && marker === first;

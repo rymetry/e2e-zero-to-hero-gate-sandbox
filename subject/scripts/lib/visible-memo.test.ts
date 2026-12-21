@@ -41,6 +41,90 @@ const ok = { ok: true, reason: 'OK' };
 
 describe('visible release records', () => {
   it.each([
+    ['<![CDATA[', ']]>'],
+    ['<?example', '?>'],
+    ['<!DOCTYPE', '>'],
+    ['<div></div>', ''],
+    ['<hr>', ''],
+  ])('does not authorize a raw HTML block starting with %s', (start, end) => {
+    const wrap = (text: string) => [start, text, end].join('\n');
+    expect(check(wrap(memo()))).toMatchObject({ ok: false });
+    expect(verifyEvidenceCommentBody(wrap(proof))).toEqual(invalidProof);
+    expect(check([start, end, '', memo()].join('\n'))).toEqual(ok);
+  });
+
+  it.each([
+    '| <!-- 公開前判定 | 公開保留 --> |',
+    '| <!--公開前判定 | 公開保留 | -->',
+    '| <!-- | 公開前判定 | 公開保留 | --> |',
+  ])('checks labels in source cells before removing comments (%s)', (row) => {
+    const extra = `\n\n## 参考\n\n| 項目 | 内容 |\n| --- | --- |\n${row}`;
+    expect(check(memo() + extra)).toMatchObject({ ok: false });
+    expect(verifyEvidenceCommentBody(proof + extra)).toEqual(invalidProof);
+  });
+
+  it.each(['pull', 'issues'])(
+    'matches the PR path in a %s comment URL',
+    (kind) => {
+      const checkPath = (id: number) =>
+        evaluateMemoForRelease(
+          parseCanonicalPrMemo(
+            memo(`https://github.com/${repo}/${kind}/${id}#issuecomment-123`),
+            repo,
+            7,
+          ),
+          expected,
+        );
+      expect(checkPath(99)).toEqual({
+        ok: false,
+        reason: 'EVIDENCE_REFERENCE_INVALID',
+      });
+      expect(checkPath(7)).toEqual(ok);
+    },
+  );
+
+  const run = 'https://github.com/owner/site/actions/runs/123';
+  it.each([
+    `[CI](${run}/../456)`,
+    `[CI](${run}/%2e%2e/456)`,
+    `[CI](${run}。)`,
+    `[CI](${run}.)`,
+    `<a href="${run}。">CI</a>`,
+    `![CI](${run})`,
+    `[CI](${run}/broken)`,
+    '~~pnpm test~~ + ~~pnpm check~~',
+  ])(
+    'does not authorize a different destination or a missing result (%s)',
+    (value) => {
+      expect(check(memo(value))).toMatchObject({ ok: false });
+    },
+  );
+
+  it.each([
+    `[CI]( ${run} )`,
+    `[CI]( <${run}> )`,
+    `[CI](${run}/job/456#step:1:2)`,
+    `[CI](${run}/attempts/1)`,
+    `${run}。再確認済み`,
+  ])('checks the full run destination in %s', (value) => {
+    expect(check(memo(value))).toEqual(ok);
+    expect(parseCanonicalPrMemo(memo(value), repo)).toMatchObject({
+      memo: { evidenceRefs: [{ kind: 'run', runId: 123, repo }] },
+    });
+  });
+
+  it.each([
+    `（記録参照） | ${run}`,
+    '結果 | #issuecomment-123',
+    `[](${run})`,
+    `[&nbsp;](${run})`,
+    `![](${run})`,
+  ])('does not use a reference with no visible link (%s)', (value) => {
+    expect(check(memo(value))).toMatchObject({ ok: false });
+    expect(check(memo(`結果 \\| [CI](${run})`))).toEqual(ok);
+  });
+
+  it.each([
     ['<pre><code>', '</code></pre>'],
     ['<del>\n', '\n</del>'],
     ['<S class="old">\n', '\n</S>'],
@@ -197,6 +281,56 @@ describe('visible release records', () => {
       });
     },
   );
+
+  it.each([
+    ['公開前判定', '公開可能', '公開<!--旧版-->可能'],
+    ['公開前必須結果', '合格', '合<!--旧版-->格'],
+    [
+      'head SHA',
+      expected.headSha,
+      expected.headSha.replace(/^b/, 'b<!--旧版-->'),
+    ],
+    ['保留解除基準', expected.holdEventId, 'CE_<!--旧版-->2'],
+  ])(
+    'requires one literal machine value for %s',
+    (label, value, fragmented) => {
+      const replace = (body: string, next: string) =>
+        body.replace(`| ${label} | ${value} |`, `| ${label} | ${next} |`);
+      expect(check(replace(memo(), fragmented))).toEqual({
+        ok: false,
+        reason: 'INVALID_MEMO_TABLE',
+      });
+      for (const intact of [value, `\`${value}\``]) {
+        expect(
+          check(replace(memo(), `<!-- 記入例 --> ${intact} <!-- 説明 -->`)),
+        ).toEqual(ok);
+      }
+      if (proof.includes(`| ${label} |`)) {
+        expect(verifyEvidenceCommentBody(replace(proof, fragmented))).toEqual(
+          invalidProof,
+        );
+      }
+    },
+  );
+
+  it('keeps unrelated table comments separate from the release record', () => {
+    const other =
+      '\n\n## 参考\n\n| 状態 | 備考 |\n| --- | --- |\n| 例 | <!-- 手順 | 結果 --> 完了 |';
+    expect(check(memo() + other)).toEqual(ok);
+    expect(verifyEvidenceCommentBody(proof + other)).toEqual(ok);
+  });
+
+  it('does not synthesize a required label or heading by erasing comments', () => {
+    for (const body of [
+      memo().replace('差分検証メモ', '差分<!--旧-->検証メモ'),
+      memo().replace('公開前判定', '公開<!--旧-->前判定'),
+    ]) {
+      expect(check(body)).toEqual({ ok: false, reason: 'INVALID_MEMO_TABLE' });
+    }
+    expect(
+      verifyEvidenceCommentBody(proof.replace('head SHA', 'head <!--旧-->SHA')),
+    ).toEqual(invalidProof);
+  });
 
   it('requires the visible value and the source to belong to the same table cell', () => {
     const hidden = (text: string) =>

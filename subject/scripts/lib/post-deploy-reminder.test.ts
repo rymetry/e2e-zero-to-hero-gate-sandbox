@@ -162,6 +162,39 @@ describe('formatReminderMarker & parseReminderMarker', () => {
   });
 });
 
+describe('reminder markers in examples', () => {
+  it.each([
+    ['preformatted HTML', (text: string) => `<pre>\n${text}\n</pre>`],
+    [
+      'HTML blockquote',
+      (text: string) => `<blockquote>\n\n${text}\n\n</blockquote>`,
+    ],
+    ['CDATA', (text: string) => `<![CDATA[\n${text}\n]]>`],
+    ['fenced code', (marker: string) => `\`\`\`markdown\n${marker}\n\`\`\``],
+    ['tilde fence', (marker: string) => `~~~\n${marker}\n~~~`],
+    ['blockquote', (marker: string) => `> ${marker}`],
+    ['HTML comment', (marker: string) => `<!-- 古い記録の引用\n${marker}`],
+  ])(
+    'does not count %s but retains a genuine marker alongside it',
+    (_, quote) => {
+      const marker = formatReminderMarker('real-event', SHA_A);
+      const example = formatReminderMarker('example-event', SHA_B);
+      expect(parseReminderMarker(quote(example))).toBeNull();
+      for (const body of [
+        `${marker}\n\n${quote(example)}`,
+        `${quote(example)}\n\n${marker}`,
+        `${marker}\n\n${quote(marker)}`,
+      ]) {
+        expect(parseReminderMarker(body)).toEqual({
+          deployEventId: 'real-event',
+          sha: SHA_A,
+        });
+      }
+      expect(parseReminderMarker(`${marker}\n\n${example}`)).toBeNull();
+    },
+  );
+});
+
 describe('collectActualDeploymentTargets', () => {
   it('renders catch-up mode and warns about a different observed live SHA', () => {
     const [target] = collectActualDeploymentTargets({
@@ -1406,6 +1439,126 @@ describe('planPostDeployReminders & renderReminderComment', () => {
         '追跡 Issue #17 の識別行を確認してください',
       );
     }
+  });
+
+  it('stops if only the generated heading remains visible after a quoted marker', () => {
+    const issue = {
+      number: 42,
+      title: TRACKING_ISSUE_TITLE,
+      user: { login: POST_DEPLOY_BOT_LOGIN },
+      body: `<!-- 以前の例
+${TRACKING_ISSUE_MARKER}
+# ${TRACKING_ISSUE_TITLE}
+-->`,
+    };
+    expect(() => findTrackingIssueCandidates([issue])).toThrow(
+      '追跡 Issue #42 の識別行を確認してください',
+    );
+  });
+
+  it.each([
+    ['preformatted HTML', (text: string) => `<pre>\n${text}\n</pre>`],
+    [
+      'HTML blockquote',
+      (text: string) => `<blockquote>\n\n${text}\n\n</blockquote>`,
+    ],
+    ['CDATA', (text: string) => `<![CDATA[\n${text}\n]]>`],
+    ['fenced code', (body: string) => `\`\`\`markdown\n${body}\n\`\`\``],
+    ['tilde fence', (body: string) => `~~~\n${body}\n~~~`],
+    ['blockquote', (body: string) => body.replace(/^/gm, '> ')],
+    [
+      'HTML comment',
+      () =>
+        `<!-- 追跡 Issue の引用\n# ${TRACKING_ISSUE_TITLE}\n${TRACKING_ISSUE_MARKER}`,
+    ],
+  ])(
+    'ignores %s examples in the tracking issue without discarding its own marker',
+    (_, quote) => {
+      const body = renderTrackingIssueBody();
+      const issue = {
+        number: 81,
+        title: TRACKING_ISSUE_TITLE,
+        body,
+        user: { login: POST_DEPLOY_BOT_LOGIN },
+      };
+      const example = quote(body);
+      expect(
+        findTrackingIssueCandidates([{ ...issue, body: example }]),
+      ).toEqual([]);
+      const before = { ...issue, body: `${example}\n\n${body}` };
+      const after = { ...issue, body: `${body}\n\n${example}` };
+      const renamed = { ...after, title: '追跡記録' };
+      for (const valid of [before, after, renamed]) {
+        expect(findTrackingIssueCandidates([valid])).toEqual([valid]);
+      }
+      expect(() =>
+        findTrackingIssueCandidates([
+          { ...issue, body: `${body}\n\n${TRACKING_ISSUE_MARKER}` },
+        ]),
+      ).toThrow('追跡 Issue #81 の識別行を確認してください');
+      expect(() =>
+        findTrackingIssueCandidates([
+          { ...issue, body: body.replace(TRACKING_ISSUE_MARKER, '') },
+        ]),
+      ).toThrow('追跡 Issue #81 の識別行を確認してください');
+    },
+  );
+
+  it('does not resend a real reminder with a quoted marker or skip an event with only a quoted marker', () => {
+    const targets = collectActualDeploymentTargets({
+      githubDeployments: [
+        {
+          id: 81,
+          sha: SHA_A,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'success',
+          latestDescription:
+            'v1 at=2026-12-19T02:00:00.000Z ver=cf-ver-81 dep=cf-dep-81',
+          payload: makePayload({ deployEventId: 'real-event' }),
+        },
+        {
+          id: 82,
+          sha: SHA_B,
+          environment: DEPLOY_RECORD_ENVIRONMENT,
+          latestState: 'success',
+          latestDescription:
+            'v1 at=2026-12-19T03:00:00.000Z ver=cf-ver-82 dep=cf-dep-82',
+          payload: makePayload({
+            deployEventId: 'example-event',
+            targetSha: SHA_B,
+          }),
+        },
+      ],
+    });
+    expect(targets).toHaveLength(2);
+    const issue = {
+      number: 81,
+      title: TRACKING_ISSUE_TITLE,
+      body: renderTrackingIssueBody(),
+      user: { login: POST_DEPLOY_BOT_LOGIN },
+    };
+    const realMarker = formatReminderMarker('real-event', SHA_A);
+    const example = `\`\`\`markdown\n${formatReminderMarker('example-event', SHA_B)}\n\`\`\``;
+    const actions = planPostDeployReminders({
+      targets,
+      trackingIssueCandidates: [issue],
+      allTrackingIssueComments: [
+        {
+          user: { login: POST_DEPLOY_BOT_LOGIN },
+          body: `${realMarker}\n\n${example}`,
+        },
+        { user: { login: POST_DEPLOY_BOT_LOGIN }, body: example },
+      ],
+    });
+    expect(actions).toEqual([
+      {
+        kind: 'comment-tracking-issue',
+        issueNumber: 81,
+        deployEventId: 'example-event',
+        targetSha: SHA_B,
+        body: renderReminderComment(targets[1]),
+      },
+    ]);
   });
 
   it('filters tracking issue candidates strictly and plans empty/deduped/rendered edge cases accurately', () => {

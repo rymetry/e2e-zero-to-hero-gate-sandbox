@@ -14,7 +14,7 @@ const EVIDENCE_HEADER =
   /^ {0,3}\|[ \t]*項目[ \t]*\|[ \t]*記入内容[ \t]*\|[ \t]*$/;
 const TABLE_DIVIDER = /^ {0,3}\|(?:[ \t]*:?-+:?[ \t]*\|){2}[ \t]*$/;
 
-const EMPTY_VALUE_PATTERN = /^[\s|:：\-=_~*`\u2014\u2013・/／、。.,]*$/;
+const EMPTY_VALUE_PATTERN = /^[\s+|:：\-=_~*`\u2014\u2013・/／、。.,]*$/;
 const NONE_VALUE_PATTERN =
   /^(?:なし|特になし|該当なし|未検証なし|未検証項目なし|未記入|（未記入）|\(未記入\)|none|n\/a)$/i;
 export const TEMPLATE_PLACEHOLDER_PATTERN =
@@ -26,21 +26,25 @@ const INVISIBLE_ENTITY =
   /&(?:[a-z]*space|nbsp|ensp|emsp(?:13|14)?|thinsp|hairsp|numsp|puncsp|tab|newline|shy|zwn?j|lrm|rlm|nobreak|af|it|ic|applyfunction|invisibletimes|invisiblecomma);/gi;
 
 const COMMENT_FIELDS = new Set(['head SHA', '公開前必須結果', '公開前判定']);
-const MEMO_FIELDS = new Set([
-  ...COMMENT_FIELDS,
-  '前回配信 SHA',
-  'base SHA',
-  '保留解除基準',
+const NOTE_FIELDS = new Set([
   '影響範囲と選定理由',
   '確認結果・証跡リンク',
   '未検証の必須項目と理由',
+]);
+const MEMO_FIELDS = new Set([
+  ...COMMENT_FIELDS,
+  ...NOTE_FIELDS,
+  '前回配信 SHA',
+  'base SHA',
+  '保留解除基準',
 ]);
 
 const GITHUB_REPO_URL_PATTERN =
   /^(?:(?:https?:)?\/\/(?:www\.)?|www\.)github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(.*)$/i;
 const COMMENT_PATH_PATTERN =
-  /^(?:issues|pull)\/[1-9]\d*\/?(?:\?[^#]*)?#issuecomment-([1-9]\d*)$/i;
-const RUN_PATH_PATTERN = /^actions\/runs\/([1-9]\d*)(?:[/?#].*)?$/i;
+  /^(?:issues|pull)\/([1-9]\d*)\/?(?:\?[^#]*)?#issuecomment-([1-9]\d*)$/i;
+const RUN_PATH_PATTERN =
+  /^actions\/runs\/([1-9]\d*)(?:\/(?:jobs?|attempts)\/[1-9]\d*)?\/?(?:[?#].*)?$/i;
 const SHORT_COMMENT_REF_PATTERN = /#issuecomment-([1-9]\d*\b)?/g;
 const ANY_HTTP_URL_PATTERN =
   /(?:https?:\/\/|(?<![A-Za-z0-9_.:/-])(?:\/\/|www\.))(?:[^\s<>()"'`,[\]\u0080-\uffff]|\([^\s<>()"'[\]\u0080-\uffff]*\))+/gi;
@@ -628,8 +632,9 @@ function isReleaseRecordLine(line) {
  * HTML コメントとコードフェンス内の例示は公開判定に使わない。
  * インラインコード内の HTML コメント記法はそのまま残す。
  * @param {string} markdown
+ * @param {Set<number>} [topLevelOffsets]
  */
-function scanVisibleMarkdown(markdown) {
+function scanVisibleMarkdown(markdown, topLevelOffsets) {
   const text = markdown.replace(/\r\n/g, '\n');
   const len = text.length;
   /** @type {string[]} */
@@ -645,6 +650,7 @@ function scanVisibleMarkdown(markdown) {
   const containers = [];
   let nestedRecord = false;
   let htmlLine = false;
+  let htmlUntilBlank = false;
   let i = 0;
 
   while (i < len) {
@@ -719,7 +725,29 @@ function scanVisibleMarkdown(markdown) {
         continue;
       }
 
-      if (containers.length && isReleaseRecordLine(line)) nestedRecord = true;
+      // GFM の生 HTML は開始行の種類によって、終端文字列または空行まで続く。
+      const rawBlock = /^ {0,3}(<\?|<!\[CDATA\[|<![a-z])/i.exec(line);
+      if (rawBlock) {
+        const end =
+          rawBlock[1] === '<?'
+            ? '?>'
+            : rawBlock[1] === '<![CDATA['
+              ? ']]>'
+              : '>';
+        const close = text.indexOf(end, i + rawBlock[0].length);
+        const blockEnd = close < 0 ? len : close + end.length;
+        const block = text.slice(i, blockEnd);
+        if (block.split('\n').some(isReleaseRecordLine)) nestedRecord = true;
+        out.push(block);
+        i = blockEnd;
+        continue;
+      }
+      if (!line.trim()) htmlUntilBlank = false;
+      if (/^ {0,3}<\/?[a-z][\w-]*(?=[\s/>])/i.test(line)) htmlUntilBlank = true;
+      if ((htmlUntilBlank || containers.length) && isReleaseRecordLine(line))
+        nestedRecord = true;
+      if (!listIndent && !quote && !containers.length && !htmlUntilBlank)
+        topLevelOffsets?.add(i);
       htmlLine =
         /^\s*</.test(line) &&
         (!line.includes('>') ||
@@ -793,19 +821,26 @@ function scanVisibleMarkdown(markdown) {
   }
 
   const visible = out.join('');
-  // GFM は HTML コメントより先に表を列へ分割する。非表示の列から値を補わない。
-  const sourceLines = text.split('\n');
-  const shifted = visible.split('\n').some((line, index) => {
-    const source = sourceLines[index];
-    return (
-      line !== source &&
-      TABLE_ROW_LINE_PATTERN.test(line) &&
-      (!TABLE_ROW_LINE_PATTERN.test(source) ||
-        splitMarkdownTableCells(source).length !==
-          splitMarkdownTableCells(line).length)
-    );
+  return {
+    visible,
+    complete: state === 'normal' && !nestedRecord,
+    source: text,
+  };
+}
+
+/**
+ * 通知の識別行自体が HTML コメントなので、除去前の行頭が例示の外にあるかを使う。
+ * @param {string[]} lines
+ */
+export function topLevelMarkdownLines(lines) {
+  const offsets = new Set();
+  scanVisibleMarkdown(lines.join('\n'), offsets);
+  let start = 0;
+  return lines.map((line) => {
+    const topLevel = offsets.has(start);
+    start += line.length + 1;
+    return topLevel ? line : '';
   });
-  return { visible, complete: state === 'normal' && !nestedRecord && !shifted };
 }
 
 /** @param {string} markdown */
@@ -883,21 +918,33 @@ function containsLabel(raw, reserved) {
 }
 
 /**
- * 本文では指定の表だけを読む。コメントでは head と結果の行が同じ表に
- * あることを要求し、任意の判定行は場所を問わず追加の停止条件にする。
+ * @typedef {{label: string, value: string, line: number}} ReviewRow
+ */
+
+/**
  * @param {string[]} lines
+ * @param {string[]} source
  * @param {Set<string>} fields
  * @param {number} [memoStart]
- * @returns {Map<string, string> | null}
+ * @returns {{ok: true, rows: Map<string, string>, notes: ReviewRow[], hiddenReference: boolean} | {ok: false, reason: 'DUPLICATE_MEMO_ROW' | 'INVALID_MEMO_TABLE'}}
  */
-function readReleaseRows(lines, fields, memoStart) {
+function readReleaseRows(lines, source, fields, memoStart) {
+  const duplicate = /** @type {const} */ ({
+    ok: false,
+    reason: 'DUPLICATE_MEMO_ROW',
+  });
+  /** @type {Map<string, string>} */
   const rows = new Map();
+  /** @type {ReviewRow[]} */
+  const notes = [];
   for (const [cell] of lines
     .join('\n')
     .matchAll(/<t[hd]\b[^>]*>[\s\S]*?<\/t[hd]\s*>/gi)) {
-    if ([...fields].some((field) => containsLabel(cell, field))) return null;
+    if ([...fields].some((field) => containsLabel(cell, field)))
+      return duplicate;
   }
   // 空行・見出し・区切り行をまたいで必須項目を集めないよう、表の開始行を照合する。
+  let hiddenReference = false;
   let block = 0;
   let recordBlock = memoStart;
   for (const [index, line] of lines.entries()) {
@@ -916,13 +963,24 @@ function readReleaseRows(lines, fields, memoStart) {
         /<t[hd]\b/i.test(line) &&
         [...fields].some((field) => containsLabel(line, field))
       )
-        return null;
+        return duplicate;
       continue;
     }
     const [label, ...cells] = splitMarkdownTableCells(raw);
     if (!fields.has(label)) {
+      if (source[index] !== line && raw.startsWith('|')) {
+        const original = splitMarkdownTableCells(source[index]);
+        if (
+          original.length !== cells.length + 1 &&
+          original.some((cell) =>
+            [...fields].some((field) => containsLabel(cell, field)),
+          )
+        ) {
+          return { ok: false, reason: 'INVALID_MEMO_TABLE' };
+        }
+      }
       // 本文の正本は定型の行だけ。引用や箇条書きでは最初の | の前に接頭辞が付く。
-      if (memoStart !== undefined && block === memoStart) return null;
+      if (memoStart !== undefined && block === memoStart) return duplicate;
       const candidate = raw.startsWith('|') ? label : `${label}|${cells[0]}`;
       if (
         !/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}a-zA-Z0-9]+$/u.test(
@@ -930,33 +988,55 @@ function readReleaseRows(lines, fields, memoStart) {
         ) &&
         [...fields].some((field) => containsLabel(candidate, field))
       )
-        return null;
+        return duplicate;
       continue;
     }
-    if (!isRow || rows.has(label) || cells.length === 0) return null;
+    if (!isRow || rows.has(label) || cells.length === 0) return duplicate;
+    // GFM は HTML コメントより先に列を分ける。機械判定値はコメントの両側から合成しない。
+    if (source[index] !== line) {
+      const [originalLabel, ...original] = splitMarkdownTableCells(
+        source[index],
+      );
+      if (
+        !TABLE_ROW_LINE_PATTERN.test(source[index]) ||
+        originalLabel !== label ||
+        original.length !== cells.length ||
+        (!NOTE_FIELDS.has(label) &&
+          original[0].replace(/<!--.*?-->/g, ' ').trim() !== cells[0])
+      ) {
+        return { ok: false, reason: 'INVALID_MEMO_TABLE' };
+      }
+    }
     if (memoStart !== undefined || label !== '公開前判定') {
       if (recordBlock === undefined) {
-        const header = lines[block - 2] ?? '';
+        const header = source[block - 2] ?? '';
         if (
-          !TABLE_DIVIDER.test(lines[block - 1] ?? '') ||
+          !TABLE_DIVIDER.test(source[block - 1] ?? '') ||
           !(MEMO_HEADER.test(header) || EVIDENCE_HEADER.test(header))
         )
-          return null;
+          return duplicate;
         recordBlock = block;
       }
-      if (recordBlock !== block) return null;
+      if (recordBlock !== block) return duplicate;
     }
     // 2 列の表で表示される値だけで記入の有無を判定し、後続列の参照も検査する。
     const first = cells[0];
-    rows.set(
-      label,
+    const missing =
       cells.length > 1 &&
-        (isNoneOrEmptyValue(first) || isPlaceholderText(first))
-        ? first
-        : cells.join(' | ').trim(),
-    );
+      (isNoneOrEmptyValue(first) || isPlaceholderText(first));
+    const value = missing ? first : cells.join(' | ').trim();
+    if (label === '確認結果・証跡リンク' && !missing) {
+      hiddenReference = cells
+        .slice(1)
+        .some(
+          (cell) =>
+            cell.match(ANY_HTTP_URL_PATTERN) || cell.includes('#issuecomment-'),
+        );
+    }
+    rows.set(label, value);
+    if (NOTE_FIELDS.has(label)) notes.push({ label, value, line: index + 1 });
   }
-  return rows;
+  return { ok: true, rows, notes, hiddenReference };
 }
 
 /** @param {string | undefined} value */
@@ -965,17 +1045,18 @@ function readToken(value) {
 }
 
 /**
- * 案内の行番号と公開判定が同じ範囲を指すよう、後続セクションの重複もここで調べる。
- * @param {string} visibleBody
- * @returns {{ok:false, reason:string} | {ok:true, lines:string[], firstLine:number}}
+ * @param {string[]} lines
+ * @param {string[]} source
+ * @returns {{ok:false, reason:'MISSING_MEMO_SECTION'|'MULTIPLE_MEMO_SECTIONS'|'INVALID_MEMO_HEADING'|'INVALID_MEMO_TABLE'} | {ok:true, start:number}}
  */
-export function findMemoSection(visibleBody) {
-  const lines = visibleBody.split('\n');
+function findMemoSection(lines, source) {
   let start = -1;
   let ambiguous = false;
   for (const [index, line] of lines.entries()) {
     if (MEMO_HEADING_PATTERN.test(line)) {
       if (start >= 0) return { ok: false, reason: 'MULTIPLE_MEMO_SECTIONS' };
+      if (!MEMO_HEADING_PATTERN.test(source[index]))
+        return { ok: false, reason: 'INVALID_MEMO_TABLE' };
       start = index + 1;
     } else if (
       (ATX_HEADING_PATTERN.test(line) ||
@@ -989,12 +1070,12 @@ export function findMemoSection(visibleBody) {
   if (start < 0) return { ok: false, reason: 'MISSING_MEMO_SECTION' };
   if (ambiguous) return { ok: false, reason: 'INVALID_MEMO_HEADING' };
   while (start < lines.length && !lines[start].trim()) start++;
-  if (!MEMO_HEADER.test(lines[start]) || !TABLE_DIVIDER.test(lines[start + 1]))
+  if (
+    !MEMO_HEADER.test(source[start]) ||
+    !TABLE_DIVIDER.test(source[start + 1])
+  )
     return { ok: false, reason: 'INVALID_MEMO_TABLE' };
-  start += 2;
-  let end = start;
-  while (end < lines.length && TABLE_ROW_LINE_PATTERN.test(lines[end])) end++;
-  return { ok: true, lines: lines.slice(start, end), firstLine: start + 1 };
+  return { ok: true, start: start + 2 };
 }
 
 /** @param {string} label */
@@ -1013,6 +1094,7 @@ function referenceLabel(label) {
  * `externalEvidenceUrls` として分離して外部コメント片の誤認識を防ぐ。
  * @param {unknown} body
  * @param {string} repoFullName
+ * @param {number} [prNumber]
  * @returns {
  *   | {
  *       ok: false,
@@ -1026,6 +1108,7 @@ function referenceLabel(label) {
  *     }
  *   | {
  *       ok: true,
+ *       notes: ReviewRow[],
  *       memo: {
  *         lastDeployedSha: string,
  *         baseSha: string,
@@ -1046,21 +1129,19 @@ function referenceLabel(label) {
  *     }
  * }
  */
-export function parseCanonicalPrMemo(body, repoFullName) {
+export function parseCanonicalPrMemo(body, repoFullName, prNumber) {
   if (typeof body !== 'string' || body.trim().length === 0) {
     return { ok: false, reason: 'EMPTY_PR_BODY' };
   }
-  const { visible, complete } = scanVisibleMarkdown(body);
+  const { visible, complete, source } = scanVisibleMarkdown(body);
   if (!complete) return { ok: false, reason: 'INVALID_MEMO_TABLE' };
-  const section = findMemoSection(visible);
+  const lines = visible.split('\n');
+  const original = source.split('\n');
+  const section = findMemoSection(lines, original);
   if (!section.ok) return section;
-  const rows = readReleaseRows(
-    visible.split('\n'),
-    MEMO_FIELDS,
-    section.firstLine - 1,
-  );
-  if (!rows) return { ok: false, reason: 'DUPLICATE_MEMO_ROW' };
-
+  const record = readReleaseRows(lines, original, MEMO_FIELDS, section.start);
+  if (!record.ok) return record;
+  const { rows, notes } = record;
   const lastDeployedSha = readToken(rows.get('前回配信 SHA'));
   const baseSha = readToken(rows.get('base SHA'));
   const headSha = readToken(rows.get('head SHA'));
@@ -1070,6 +1151,44 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   const unverifiedCell = rows.get('未検証の必須項目と理由') ?? '';
   const decision = readToken(rows.get('公開前判定'));
 
+  return {
+    ok: true,
+    notes,
+    memo: {
+      lastDeployedSha,
+      baseSha,
+      headSha,
+      holdEventId,
+      impactSummary,
+      requiredResult: readToken(rows.get('公開前必須結果')),
+      evidenceCell,
+      unverifiedCell,
+      decision,
+      ...parseEvidenceReferences(
+        evidenceCell,
+        visible,
+        repoFullName,
+        prNumber,
+        record.hiddenReference,
+      ),
+    },
+  };
+}
+
+/**
+ * @param {string} evidenceCell
+ * @param {string} visible
+ * @param {string} repoFullName
+ * @param {number} [prNumber]
+ * @param {boolean} [hiddenReference]
+ */
+function parseEvidenceReferences(
+  evidenceCell,
+  visible,
+  repoFullName,
+  prNumber,
+  hiddenReference,
+) {
   const repo = repoFullName.trim().toLowerCase();
   const externalUrls = new Set();
   const commentIds = new Set();
@@ -1081,13 +1200,54 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   )) {
     definitions.add(referenceLabel(label));
   }
-  // URL と短縮参照を境に要約を分け、参照だけの欄で未解決のラベルを見逃さない。
+  let invalidEvidenceReference = hiddenReference === true;
+  /** @param {string} url */
+  function recordUrl(url) {
+    const github = GITHUB_REPO_URL_PATTERN.exec(url);
+    if (!github || github[1].toLowerCase() !== repo) {
+      externalUrls.add(url);
+    } else {
+      const comment = COMMENT_PATH_PATTERN.exec(github[2]);
+      const run = RUN_PATH_PATTERN.exec(github[2]);
+      if (comment && prNumber !== undefined && Number(comment[1]) !== prNumber)
+        invalidEvidenceReference = true;
+      const id = Number(comment?.[2] ?? run?.[1]);
+      if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
+      else if (comment) commentIds.add(id);
+      else runIds.add(id);
+    }
+  }
+
+  // 明示リンクは宛先全体を照合する。裸の URL に続く句読点と装飾だけを除く。
   const summaries = evidenceCell
-    .replace(/\[[^[\]]*\]\(<?(?=(?:https?:)?\/\/)/gi, '')
-    .replace(ANY_HTTP_URL_PATTERN, '\n')
-    .replace(SHORT_COMMENT_REF_PATTERN, '\n')
+    .replace(
+      /(!?)\[([^[\]]*)\]\(\s*(?:<((?:https?:)?\/\/[^<>\s]+)>|((?:https?:)?\/\/[^\s()<>]+))\s*\)/gi,
+      (_, image, label, angled, plain) => {
+        if (image || isNoneOrEmptyValue(label)) invalidEvidenceReference = true;
+        recordUrl(angled ?? plain);
+        return '\n';
+      },
+    )
+    .replace(HTML_TAG, (tag, _close, name) => {
+      if (name.toLowerCase() !== 'a') return tag;
+      for (const [, href] of tag.matchAll(/\shref\s*=\s*["']?([^"'\s>]*)/gi)) {
+        if (!/^(?:https?:)?\/\//i.test(href)) invalidEvidenceReference = true;
+        else recordUrl(href);
+      }
+      return ' ';
+    })
+    .replace(ANY_HTTP_URL_PATTERN, (url) => {
+      recordUrl(url.replace(/[*.~!;:]+$/, ''));
+      return '\n';
+    })
+    .replace(SHORT_COMMENT_REF_PATTERN, (_, digits) => {
+      const id = Number(digits);
+      if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
+      else commentIds.add(id);
+      return '\n';
+    })
     .split('\n');
-  let invalidEvidenceReference = summaries.some((summary) => {
+  invalidEvidenceReference ||= summaries.some((summary) => {
     const hasText = /[\p{L}\p{N}]/u.test(
       summary.replace(HTML_TAG, '').replace(/\[[^[\]]*\]/g, ''),
     );
@@ -1100,36 +1260,8 @@ export function parseCanonicalPrMemo(body, repoFullName) {
           ? ''
           : raw;
       });
-    return plain.includes('[');
+    return plain.includes('[') || /\w+:\/\//.test(plain);
   });
-  for (const [tag, , name] of evidenceCell.matchAll(HTML_TAG)) {
-    if (name.toLowerCase() !== 'a') continue;
-    for (const [, href] of tag.matchAll(/\shref\s*=\s*["']?([^"'\s>]*)/gi)) {
-      if (!/^(?:https?:)?\/\//i.test(href)) invalidEvidenceReference = true;
-    }
-  }
-
-  // URL 内のフラグメントを短縮参照として二重に拾わない。
-  const withoutUrls = evidenceCell.replace(ANY_HTTP_URL_PATTERN, (url) => {
-    const github = GITHUB_REPO_URL_PATTERN.exec(url.replace(/[*.~!;:]+$/, ''));
-    if (!github || github[1].toLowerCase() !== repo) {
-      externalUrls.add(url);
-    } else {
-      const comment = COMMENT_PATH_PATTERN.exec(github[2]);
-      const run = RUN_PATH_PATTERN.exec(github[2]);
-      const id = Number(comment?.[1] ?? run?.[1]);
-      if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
-      else if (comment) commentIds.add(id);
-      else runIds.add(id);
-    }
-    return ' ';
-  });
-  if (/\w+:\/\//.test(withoutUrls)) invalidEvidenceReference = true;
-  for (const match of withoutUrls.matchAll(SHORT_COMMENT_REF_PATTERN)) {
-    const id = Number(match[1]);
-    if (!Number.isSafeInteger(id)) invalidEvidenceReference = true;
-    else commentIds.add(id);
-  }
 
   /** @type {Array<{ kind: 'comment', commentId: number, repo: string } | { kind: 'run', runId: number, repo: string }>} */
   const evidenceRefs = [];
@@ -1141,21 +1273,9 @@ export function parseCanonicalPrMemo(body, repoFullName) {
   }
 
   return {
-    ok: true,
-    memo: {
-      lastDeployedSha,
-      baseSha,
-      headSha,
-      holdEventId,
-      impactSummary,
-      requiredResult: readToken(rows.get('公開前必須結果')),
-      evidenceCell,
-      unverifiedCell,
-      decision,
-      evidenceRefs,
-      externalEvidenceUrls: [...externalUrls],
-      invalidEvidenceReference,
-    },
+    evidenceRefs,
+    externalEvidenceUrls: [...externalUrls],
+    invalidEvidenceReference,
   };
 }
 
@@ -1199,12 +1319,17 @@ export function validateCanonicalMemoContent({ memo }) {
  * @param {string} [expectedHeadSha]
  */
 export function verifyEvidenceCommentBody(body, expectedHeadSha) {
-  const { visible, complete } = scanVisibleMarkdown(
+  const { visible, complete, source } = scanVisibleMarkdown(
     typeof body === 'string' ? body : '',
   );
   if (!visible.trim()) return { ok: false, reason: 'EVIDENCE_COMMENT_EMPTY' };
 
-  const rows = readReleaseRows(visible.split('\n'), COMMENT_FIELDS);
+  const record = readReleaseRows(
+    visible.split('\n'),
+    source.split('\n'),
+    COMMENT_FIELDS,
+  );
+  const rows = record.ok ? record.rows : null;
   const headSha = readToken(rows?.get('head SHA'));
   if (
     !complete ||

@@ -53,7 +53,12 @@ const raceBody = `### 差分検証メモ
 | 未検証の必須項目と理由 | なし |
 | 公開前判定 | 公開可能 |`;
 
-function runGuide(event = 'schedule', jobs?: unknown, mode = 'sweep') {
+function runGuide(
+  event = 'schedule',
+  jobs?: unknown,
+  mode = 'sweep',
+  otherDeployments: unknown[] = [],
+) {
   const race = mode.startsWith('race');
   const targets = race ? [{ ...prs[0], body: raceBody }] : prs;
   const issue = {
@@ -62,6 +67,7 @@ function runGuide(event = 'schedule', jobs?: unknown, mode = 'sweep') {
     stateReason: 'COMPLETED',
     author: { login: 'owner' },
     timelineItems: {
+      totalCount: 1,
       nodes: [
         {
           id: 'CE_1',
@@ -134,7 +140,7 @@ case "$2" in
           exit 1
         fi
         printf '%s\\n' '{"data":{"repository":{"pullRequest":${JSON.stringify(audit)}}}}' ;;
-      *) echo '{"data":{"repository":{"deployments":{"pageInfo":{"hasNextPage":false},"nodes":[${JSON.stringify(history)}]}}}}' ;;
+      *) echo '{"data":{"repository":{"deployments":{"pageInfo":{"hasNextPage":false},"nodes":${JSON.stringify([...otherDeployments, history])}}}}}' ;;
     esac ;;
   */check-runs*) echo '{"check_runs":[{"id":1,"name":"check","head_sha":"${prs[0].head.sha}","app":{"id":15368},"status":"completed","conclusion":"success"}]}' ;;
   *page=2) echo '[]' ;;
@@ -211,6 +217,51 @@ describe('PR guide CLI', () => {
     expect(calls.filter((path) => path.includes('/compare/'))).toEqual([
       `repos/{owner}/{repo}/compare/${shared}...${firstBase}`,
     ]);
+  });
+
+  const failed = {
+    ...deployment,
+    databaseId: 124,
+    latestStatus: { state: 'FAILURE' },
+  };
+  const invalidRecord =
+    '配信と停止確認に必要な production-release の配信記録が不正です';
+  it.each([
+    [
+      'unknown schema',
+      { payload: { ...failed.payload, schema: 'unknown' } },
+      invalidRecord,
+    ],
+    ['unknown state', { latestStatus: { state: 'UNKNOWN' } }, invalidRecord],
+    ['mismatched SHA', { commitOid: secondBase }, invalidRecord],
+    [
+      'duplicate ID',
+      { databaseId: deployment.databaseId },
+      'production-release の配信記録が不正です（ID の重複または欠損）',
+    ],
+    [
+      'missing status state',
+      { latestStatus: {} },
+      'GitHub Deployment の最新ステータスが不明です',
+    ],
+  ] as const)(
+    'rejects a deployment with %s alongside a valid live deployment',
+    (_, change, message) => {
+      const { stdout, stderr } = runGuide('schedule', undefined, 'race', [
+        { ...failed, ...change },
+      ]);
+      expect(stdout).toContain(
+        '| マージ後の自動配信見込み | マージのみ（理由: 本番配信履歴が未取得） |',
+      );
+      expect(stderr).toContain(message);
+    },
+  );
+
+  it('accepts an earlier failed deployment with a JSON-encoded payload', () => {
+    const { stdout } = runGuide('schedule', undefined, 'race', [
+      { ...failed, payload: JSON.stringify(failed.payload) },
+    ]);
+    expect(stdout).toContain('| マージ後の自動配信見込み | 自動配信対象（');
   });
 
   it('leaves eligibility pending if the recorded deployment cannot be compared to the live deployment', () => {
