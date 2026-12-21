@@ -1,0 +1,20 @@
+name: Isolated schedule observation
+on:
+  schedule:
+    - cron: '32,41,47,57 13 21 12 *'
+    - cron: '7,17,27,37,47,57 14 21 12 *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  clock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Record event and UTC time
+        env:
+          EXPRESSION: ${{ github.event.schedule }}
+        run: |
+          date -u
+          printf '%s %s %s\n' "$GITHUB_EVENT_NAME" "$GITHUB_SHA" "$EXPRESSION"
