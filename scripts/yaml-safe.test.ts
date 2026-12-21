@@ -27,17 +27,25 @@ describe('parseYamlSafe', () => {
     >;
     expect(Object.keys(importers)).toEqual(['.']);
     expect(importers['.'].dependencies?.astro.specifier).toMatch(/^\^\d+\./);
-    expect(importers['.'].devDependencies?.['@mizchi/mutator'].specifier).toBe(
-      '0.5.7',
-    );
-    expect(importers['.'].devDependencies?.e2e.specifier).toBe('0.26.1');
 
     const packages = parsed.packages as Record<
       string,
       { resolution?: { integrity?: string } }
     >;
     expect(Object.keys(packages).length).toBeGreaterThan(0);
-    expect(packages['e2e@0.26.1']?.resolution?.integrity).toMatch(/^sha512-/);
+    const manifest = JSON.parse(
+      readFileSync(resolve(process.cwd(), 'package.json'), 'utf8'),
+    );
+    for (const name of ['@mizchi/mutator', 'e2e']) {
+      const pin = manifest.devDependencies[name];
+      expect(pin).toMatch(/^\d+\.\d+\.\d+$/);
+      const entry = importers['.'].devDependencies?.[name];
+      expect(entry?.specifier).toBe(pin);
+      expect(entry?.version.split('(')[0]).toBe(pin);
+      expect(packages[`${name}@${pin}`]?.resolution?.integrity).toMatch(
+        /^sha512-/,
+      );
+    }
   });
 
   it('rejects malformed YAML syntax', () => {
