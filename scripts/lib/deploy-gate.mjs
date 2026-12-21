@@ -509,8 +509,9 @@ export function assertRecoveryObservation(
       !needsBackfill &&
       (live.sha !== input.sha || !matchesCurrent(live)))
   ) {
+    const recorded = live ? `、GitHub の最新成功記録 #${live.databaseId}` : '';
     throw new Error(
-      'RECOVERY_LIVE_MISMATCH: 入力、Cloudflare の稼働版、公開 SHA、GitHub 記録を再確認してください',
+      `RECOVERY_LIVE_MISMATCH: 入力、Cloudflare の稼働版、公開 SHA、GitHub 記録を再確認してください（復旧対象 #${target.databaseId}${recorded}）`,
     );
   }
   if (!live || FAILED_STATES.includes(target.latestState)) return;
@@ -573,7 +574,7 @@ export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
     const { databaseId, environment, latestState } = record;
     if (!isPositiveId(databaseId) || ids.has(databaseId)) {
       throw new Error(
-        'sandbox-check-16 の配信記録が不正です（ID の重複または欠損）',
+        'sandbox-check-19 の配信記録が不正です（ID の重複または欠損）',
       );
     }
     ids.add(databaseId);
@@ -591,14 +592,14 @@ export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
       (!terminal && !GRAPHQL_PENDING_STATES.includes(latestState))
     ) {
       throw new Error(
-        '配信と停止確認に必要な sandbox-check-16 の配信記録が不正です',
+        `配信と停止確認に必要な sandbox-check-19 の配信記録が不正です（GitHub Deployment #${databaseId}）`,
       );
     }
   }
 }
 
 /**
- * 明示的な配信記録（sandbox-check-16）から現在の稼働 SHA・最新切り戻し・未確定配信を算出する。
+ * 明示的な配信記録（sandbox-check-19）から現在の稼働 SHA・最新切り戻し・未確定配信を算出する。
  * 稼働版の順序は Cloudflare 実配信時刻（cfDeployedAt）のみを使い、GitHub 登録時刻で代用しない。
  * @param {readonly {
  *   databaseId: number,

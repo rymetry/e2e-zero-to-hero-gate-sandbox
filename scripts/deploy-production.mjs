@@ -74,7 +74,7 @@ import {
 } from './release-github.mjs';
 
 const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
-const WRANGLER_BIN = '.gate/.github/wrangler/node_modules/.bin/wrangler';
+const WRANGLER_BIN = '.gate/tools/wrangler/node_modules/.bin/wrangler';
 const CLOUDFLARE_MAX_PAGES = 100;
 const STATUS_DESCRIPTION_MAX_LENGTH = 140;
 const VALID_LIVE_PROBE_STATUSES = new Set(['match', 'mismatch', 'unknown']);
@@ -189,7 +189,7 @@ const GATE_DIFF_WATCHED_PATHS = Object.freeze([
   'scripts/yaml-safe.mjs',
   'scripts/lib/skill-sync-manifest.mjs',
   'scripts/lib/skill-sync-manifest.json',
-  '.github/wrangler',
+  'tools/wrangler',
 ]);
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -2307,17 +2307,10 @@ export function createDeployProductionCli(overrides = {}) {
     if (!missing) return;
     // 絞り込み付きの検索は結果に上限がある。全件の取得と、自分の実行が見えていることを別途確かめる。
     const runs = fetchCompleteActionsList(
-      (page) => {
-        const response = ghJson([
-          'api',
-          `repos/${repo}/actions/runs?per_page=100&page=${page}`,
-        ]);
-        if (!Number.isSafeInteger(response?.total_count))
-          throw new Error('RECOVERY_SOURCE_RUN: total_count が不正です');
-        return response;
-      },
+      (page) =>
+        ghJson(['api', `repos/${repo}/actions/runs?per_page=100&page=${page}`]),
       'workflow_runs',
-      '復旧時の実行一覧',
+      'RECOVERY_SOURCE_RUN: 復旧時の実行一覧',
     );
     if (
       runs.some((r) => r.id === runId) ||
@@ -2530,7 +2523,7 @@ export function createDeployProductionCli(overrides = {}) {
       historyError !== null
         ? [
             `### Reconcile: ${historyError}`,
-            '- `sandbox-check-16` Deployment の履歴に不正な記録が存在するため、通常配信はフェイルクローズで停止中です。該当 Deployment の記録内容を確認してください。',
+            '- `sandbox-check-19` Deployment の履歴に不正な記録が存在するため、通常配信はフェイルクローズで停止中です。該当 Deployment の記録内容を確認してください。',
           ]
         : null;
     if (liveState.unresolved.length === 0) {
@@ -2863,7 +2856,7 @@ export function createDeployProductionCli(overrides = {}) {
     ];
     if (historyError !== null) {
       lines.push(
-        `> 警告: ${historyError} があるため通常配信は自動停止中です。\`sandbox-check-16\` Deployment の記録内容を確認してください。`,
+        `> 警告: ${historyError} があるため通常配信は自動停止中です。\`sandbox-check-19\` Deployment の記録内容を確認してください。`,
       );
     }
     const liveShaDrift = Boolean(
@@ -2982,7 +2975,7 @@ export function createDeployProductionCli(overrides = {}) {
         bodyLines.push(
           '### 停止確認済み (STOP_CONFIRMED)',
           `- 確認時刻: \`${nowIso}\``,
-          '- 正しい保留管理 Issue が `OPEN` であり、両デプロイワークフローに実行中の `deploy` / `rollback` ジョブおよび未確定の `sandbox-check-16` Deployment が 0 件であることを確認しました。',
+          '- 正しい保留管理 Issue が `OPEN` であり、両デプロイワークフローに実行中の `deploy` / `rollback` ジョブおよび未確定の `sandbox-check-19` Deployment が 0 件であることを確認しました。',
         );
       } else if (stop.status === 'STOP_PENDING_IN_FLIGHT') {
         bodyLines.push(
@@ -3011,7 +3004,7 @@ export function createDeployProductionCli(overrides = {}) {
           `- 確認時刻: \`${nowIso}\``,
           `- 理由: \`${stop.reason}\``,
           deploymentsError
-            ? `- 配信履歴を取得・検証できません。取得権限と \`sandbox-check-16\` の履歴を確認します。旧形式の失敗記録が原因なら、${recoveryGuide}`
+            ? `- 配信履歴を取得・検証できません。取得権限と \`sandbox-check-19\` の履歴を確認します。旧形式の失敗記録が原因なら、${recoveryGuide}`
             : '- 保留状態と実行中の処理を確認し、停止確認を再実行してください。',
         );
       }

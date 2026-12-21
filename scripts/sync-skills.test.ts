@@ -102,11 +102,11 @@ function createTempRepo() {
   );
 
   // Local repo-only skill that must remain untouched
-  mkdirSync(join(root, '.agents/skills/writing-unit-tests'), {
+  mkdirSync(join(root, '.agents/skills/unit-integration-tests'), {
     recursive: true,
   });
   writeFileSync(
-    join(root, '.agents/skills/writing-unit-tests/SKILL.md'),
+    join(root, '.agents/skills/unit-integration-tests/SKILL.md'),
     '# local skill\n',
     'utf8',
   );
@@ -220,7 +220,7 @@ describe('syncSkills and scripts/sync-skills.mjs CLI', () => {
     // Local repo skill must remain untouched.
     expect(
       readFileSync(
-        join(root, '.agents/skills/writing-unit-tests/SKILL.md'),
+        join(root, '.agents/skills/unit-integration-tests/SKILL.md'),
         'utf8',
       ),
     ).toBe('# local skill\n');

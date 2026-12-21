@@ -1168,15 +1168,11 @@ function skippedScheduledDeploy() {
     )
       return false;
     const jobs = fetchCompleteActionsList(
-      (page) => {
-        const result = gh([
+      (page) =>
+        gh([
           'api',
           `repos/{owner}/{repo}/actions/runs/${run.id}/jobs?per_page=100&page=${page}`,
-        ]);
-        if (!Number.isSafeInteger(result?.total_count))
-          throw new Error('jobs の total_count がありません');
-        return result;
-      },
+        ]),
       'jobs',
       '定期配信ジョブ',
     );

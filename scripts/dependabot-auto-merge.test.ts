@@ -2146,6 +2146,11 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
 
   it.each([
     {
+      name: 'missing count',
+      pages: [{ workflow_runs: [] }],
+      error: /total_count/,
+    },
+    {
       name: 'short page',
       pages: [{ total_count: 1, workflow_runs: [] }],
       error: /total_count/,
@@ -2225,7 +2230,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (url.includes('status=in_progress')) {
             const page = Number(url.match(/&page=(\d+)$/)?.[1]);
-            return pages[page - 1] ?? { workflow_runs: [] };
+            return pages[page - 1];
           }
           if (url.includes('runs?status='))
             return { total_count: 0, workflow_runs: [] };
@@ -2563,7 +2568,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2631,7 +2636,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2678,7 +2683,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2724,7 +2729,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2771,7 +2776,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2819,7 +2824,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2878,17 +2883,16 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
               // Run #901 enabled auto-merge on PR #99 and finished before the post-sweep active-run check.
               inFlightRun901Active = false;
             }
-            return {
-              workflow_runs: inFlightRun901Active
-                ? [
-                    { id: 777, status: 'in_progress' },
-                    { id: 901, status: 'in_progress' },
-                  ]
-                : [{ id: 777, status: 'in_progress' }],
-            };
+            const runs = inFlightRun901Active
+              ? [
+                  { id: 777, status: 'in_progress' },
+                  { id: 901, status: 'in_progress' },
+                ]
+              : [{ id: 777, status: 'in_progress' }];
+            return { total_count: runs.length, workflow_runs: runs };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             if (!initialSweepDone) {
@@ -2980,16 +2984,20 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             if (!preSweepChecked) {
               preSweepChecked = true;
               return {
+                total_count: 2,
                 workflow_runs: [
                   { id: 777, status: 'in_progress' },
                   { id: 902, status: 'in_progress' },
                 ],
               };
             }
-            return { workflow_runs: [{ id: 777, status: 'in_progress' }] };
+            return {
+              total_count: 1,
+              workflow_runs: [{ id: 777, status: 'in_progress' }],
+            };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3041,10 +3049,10 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=requested')) {
             runScans += 1;
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             // Only visible after the 2nd active-run scan (post-sweep check) completes!
@@ -3114,13 +3122,12 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=queued')) {
             queuedScans += 1;
-            return {
-              workflow_runs:
-                queuedScans === 1 ? [] : [{ id: 903, status: 'queued' }],
-            };
+            const runs =
+              queuedScans === 1 ? [] : [{ id: 903, status: 'queued' }];
+            return { total_count: runs.length, workflow_runs: runs };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3171,7 +3178,8 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 throw makeHttpError(503, 'Service Unavailable');
               return { value: 'true' };
             }
-            if (args[1]?.includes('runs?status=')) return { workflow_runs: [] };
+            if (args[1]?.includes('runs?status='))
+              return { total_count: 0, workflow_runs: [] };
             if (args.join(' ').includes('ListOpenPullRequestsAutoMerge'))
               return {
                 data: {
@@ -3313,9 +3321,10 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 (failure === 'after-runs' && runScans === 2)
               )
                 throw new Error(secret);
-              return { workflow_runs: [] };
+              return { total_count: 0, workflow_runs: [] };
             }
-            if (args[1]?.includes('runs?status=')) return { workflow_runs: [] };
+            if (args[1]?.includes('runs?status='))
+              return { total_count: 0, workflow_runs: [] };
             if (joined.includes('ListOpenPullRequestsAutoMerge')) {
               prScans += 1;
               if (
@@ -3533,7 +3542,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(403, 'Resource not accessible by integration');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3592,7 +3601,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(403, 'Resource not accessible by integration');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3648,7 +3657,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(403, 'Resource not accessible by integration');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3797,7 +3806,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -3879,7 +3888,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(502, 'Bad Gateway on PR #10');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -3935,6 +3944,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             }
             if (args[1]?.includes(`status=${activeStatus}`)) {
               return {
+                total_count: 2,
                 workflow_runs: [
                   { id: 777, status: activeStatus }, // self run must be excluded
                   { id: 901, status: activeStatus },
@@ -3942,7 +3952,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
               };
             }
             if (args[1]?.includes('runs?status=')) {
-              return { workflow_runs: [] };
+              return { total_count: 0, workflow_runs: [] };
             }
             throw new Error(`Unexpected ghJson: ${joined}`);
           },
@@ -3992,6 +4002,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=in_progress')) {
             return {
+              total_count: 2,
               workflow_runs: [
                 { id: 777, status: 'in_progress' },
                 { id: 888, status: 'in_progress' },
@@ -4000,21 +4011,24 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=queued')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 888, status: 'queued' }],
             };
           }
           if (args[1]?.includes('status=pending')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 902, status: 'pending' }],
             };
           }
           if (args[1]?.includes('status=waiting')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 902, status: 'waiting' }],
             };
           }
           if (args[1]?.includes('status=requested')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -4066,16 +4080,18 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=in_progress')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 777, status: 'in_progress' }],
             };
           }
           if (args[1]?.includes('status=queued')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 888, status: 'queued' }],
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -4140,7 +4156,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -4186,7 +4202,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -4252,7 +4268,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 };
               }
               if (args[1]?.includes('runs?status=')) {
-                return { workflow_runs: [] };
+                return { total_count: 0, workflow_runs: [] };
               }
               throw new Error(`Unexpected ghJson: ${joined}`);
             },
@@ -4301,6 +4317,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
         }
         if (args[1]?.includes('status=in_progress')) {
           return {
+            total_count: 2,
             workflow_runs: [
               { id: 777, status: 'in_progress' },
               { id: 888, status: 'in_progress' },
@@ -4308,7 +4325,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           };
         }
         if (args[1]?.includes('runs?status=')) {
-          return { workflow_runs: [] };
+          return { total_count: 0, workflow_runs: [] };
         }
         if (joined.includes('ListOpenPullRequestsAutoMerge')) {
           return {
@@ -4433,10 +4450,13 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           throw makeHttpError(403, 'Resource not accessible by integration');
         }
         if (args[1]?.includes('status=in_progress')) {
-          return { workflow_runs: [{ id: 777, status: 'in_progress' }] };
+          return {
+            total_count: 1,
+            workflow_runs: [{ id: 777, status: 'in_progress' }],
+          };
         }
         if (args[1]?.includes('runs?status=')) {
-          return { workflow_runs: [] };
+          return { total_count: 0, workflow_runs: [] };
         }
         if (joined.includes('ListOpenPullRequestsAutoMerge')) {
           return {

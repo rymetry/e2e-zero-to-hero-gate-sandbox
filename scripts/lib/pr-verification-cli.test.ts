@@ -26,7 +26,7 @@ const prs = [firstBase, firstBase, secondBase].map((sha, index) => ({
 const deployment = {
   databaseId: 123,
   commitOid: live,
-  environment: 'sandbox-check-16',
+  environment: 'sandbox-check-19',
   payload: {
     schema: 'deploy-record-v2',
     deployMode: 'forward',
@@ -158,7 +158,7 @@ case "$2" in
   ${targets.map((pr) => `*/pulls/${pr.number}) printf '%s\\n' '${JSON.stringify(pr)}' ;;`).join('\n  ')}
   */comments*) echo '[]' ;;
   */pulls/*/commits*) echo '[{"sha":"${prs[2].head.sha}","author":{"login":"dependabot[bot]","type":"Bot"},"committer":{"login":"web-flow"},"commit":{"verification":{"verified":true,"reason":"valid"}}}]' ;;
-  */pulls/3/files*) echo '[{"filename":".github/wrangler/package.json","status":"modified"}]' ;;
+  */pulls/3/files*) echo '[{"filename":"tools/wrangler/package.json","status":"modified"}]' ;;
   */files*) echo '[{"filename":"README.md","status":"modified"}]' ;;
   */compare/${shared}...${firstBase})
     if [ "$MODE" = race-error ]; then echo 'gh: failed (HTTP 502)' >&2; exit 1; fi
@@ -237,7 +237,7 @@ describe('PR guide CLI', () => {
     latestStatus: { state: 'FAILURE' },
   };
   const invalidRecord =
-    '配信と停止確認に必要な sandbox-check-16 の配信記録が不正です';
+    '配信と停止確認に必要な sandbox-check-19 の配信記録が不正です';
   it.each([
     [
       'unknown schema',
@@ -249,7 +249,7 @@ describe('PR guide CLI', () => {
     [
       'duplicate ID',
       { databaseId: deployment.databaseId },
-      'sandbox-check-16 の配信記録が不正です（ID の重複または欠損）',
+      'sandbox-check-19 の配信記録が不正です（ID の重複または欠損）',
     ],
     [
       'missing status state',
