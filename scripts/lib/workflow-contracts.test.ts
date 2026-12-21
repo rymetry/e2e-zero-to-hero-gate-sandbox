@@ -633,7 +633,7 @@ describe('workflow contracts', () => {
         cooldown?: unknown;
       }>;
     };
-    expect(config.updates).toHaveLength(4);
+    expect(config.updates).toHaveLength(3);
     expect(
       config.updates.map((update) => [
         update['package-ecosystem'],
@@ -644,7 +644,6 @@ describe('workflow contracts', () => {
       expect.arrayContaining([
         ['github-actions', '/', { 'default-days': 7 }],
         ['npm', '/.github/wrangler', { 'default-days': 7 }],
-        ['npm', '/tools/wrangler', { 'default-days': 7 }],
         ['npm', '/', undefined],
       ]),
     );

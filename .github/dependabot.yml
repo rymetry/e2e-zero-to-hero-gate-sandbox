@@ -23,10 +23,3 @@ updates:
       interval: monthly
     cooldown:
       default-days: 7
-  # 配置だけを変えた検証用のコピー。配信ワークフローからは参照しない。
-  - package-ecosystem: npm
-    directory: /tools/wrangler
-    schedule:
-      interval: monthly
-    cooldown:
-      default-days: 7
