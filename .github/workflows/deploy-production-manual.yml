@@ -290,7 +290,9 @@ jobs:
 
   notify-post-deploy:
     needs: deploy
+    # 切り戻しと復旧では先行のビルドが省かれるため、暗黙の success() に依存しない。
     if: >-
+      !cancelled() &&
       needs.deploy.result == 'success' &&
       (needs.deploy.outputs.outcome == 'success' ||
        needs.deploy.outputs.outcome == 'success_live_unverified') &&

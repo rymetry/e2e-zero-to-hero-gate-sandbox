@@ -794,15 +794,15 @@ describe('workflow contracts', () => {
     expect(checkAllIf).toContain("inputs.pr_number == ''");
   });
 
-  it('deploy-production-manual.yml triggers notify-post-deploy on both success and success_live_unverified outcomes', () => {
+  it('notifies after successful manual operations even when the build was skipped', () => {
     const wf = loadWorkflow('deploy-production-manual.yml');
-    const notifyIf = String(wf.jobs['notify-post-deploy'].if ?? '');
-
-    expect(notifyIf).toContain("needs.deploy.result == 'success'");
-    expect(notifyIf).toContain("needs.deploy.outputs.outcome == 'success'");
-    expect(notifyIf).toContain(
-      "needs.deploy.outputs.outcome == 'success_live_unverified'",
+    const notify = wf.jobs['notify-post-deploy'];
+    expect(notify.needs).toBe('deploy');
+    expect(String(notify.if).replace(/\s+/g, ' ').trim()).toBe(
+      "!cancelled() && needs.deploy.result == 'success' && " +
+        "(needs.deploy.outputs.outcome == 'success' || " +
+        "needs.deploy.outputs.outcome == 'success_live_unverified') && " +
+        "inputs.mode != 'seed-baseline'",
     );
-    expect(notifyIf).toContain("inputs.mode != 'seed-baseline'");
   });
 });
