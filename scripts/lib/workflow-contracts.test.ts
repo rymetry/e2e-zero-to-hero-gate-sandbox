@@ -778,10 +778,9 @@ describe('workflow contracts', () => {
       types: ['completed'],
     });
     expect(events.issues?.types).toEqual(['closed', 'reopened']);
-    expect('deployment_status' in events).toBe(true);
-    expect(checkAllIf).toContain(
-      "github.event.deployment.environment == 'sandbox-release-3207501'",
-    );
+    expect('deployment_status' in events).toBe(false);
+    expect(checkAllIf).not.toContain('github.event.deployment');
+    expect(checkAllIf).toContain("github.event_name == 'workflow_run'");
     expect(checkAllIf).toContain('vars.RELEASE_HOLD_ISSUE_NUMBER');
     expect(wf.concurrency).toEqual({
       group: 'pr-verification',
