@@ -84,8 +84,11 @@ Cloudflare の配信時刻はミリ秒より細かい桁も含めて比較しま
    ```bash
    gh api 'repos/{owner}/{repo}' --jq .default_branch
    gh api 'repos/{owner}/{repo}/actions/workflows/deploy-production.yml' --jq '[.id,.state,.path]'
-   gh run list --workflow deploy-production.yml --event schedule --limit 10 --json databaseId,createdAt,headSha,status,conclusion
-   gh run list --event schedule --limit 10 --json workflowName,databaseId,createdAt,headSha
+   sha=$(gh api 'repos/{owner}/{repo}/commits/HEAD' --jq .sha)
+   echo "$sha"
+   gh api -H 'Accept: application/vnd.github.raw+json' "repos/{owner}/{repo}/contents/.github/workflows/deploy-production.yml?ref=$sha" | grep -n 'cron:'
+   gh run list --all --workflow deploy-production.yml --event schedule --limit 10 --json databaseId,createdAt,headSha,status,conclusion
+   gh run list --all --event schedule --limit 10 --json workflowName,databaseId,createdAt,headSha
    ```
 
 2. 実行があれば候補選定と `readonly-reconcile` の結果、配信ジョブ、配信記録と通知を照合します。実行が0件の場合は、配信判定による停止とは区別します。既定ブランチの定義・変更履歴、Actions の有効状態、cron を変更したアカウント、同時期の他の定期実行と [GitHub Status](https://www.githubstatus.com/) を確認します。
