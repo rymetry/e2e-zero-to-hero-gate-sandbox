@@ -36,7 +36,7 @@
   },
   "dependencies": {
     "@astrojs/mdx": "^8.1.6",
-    "@astrojs/sitemap": "^3.7.7",
+    "@astrojs/sitemap": "^3.7.8",
     "@tailwindcss/vite": "^4.3.5",
     "astro": "^7.4.14",
     "astro-expressive-code": "^0.44.4",
