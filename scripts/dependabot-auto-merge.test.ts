@@ -1669,81 +1669,90 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
     expect(sent).toEqual([]);
   });
 
-  it('merges via direct squash on clean-status fallback when livePr.base.ref is main and checks are green', () => {
-    const sent: Array<{ method: string; path: string; payload: unknown }> = [];
+  it.each([9010, undefined, 0, -1, 2.5, '9010'])(
+    'checks the required CI ID %j before direct squash on clean status',
+    (id) => {
+      const sent: Array<{ method: string; path: string; payload: unknown }> =
+        [];
 
-    const result = runDependabotAutoMerge({
-      argv: [],
-      env: {
-        GH_REPO: REPO,
-        PR_NUMBER: '107',
-      },
-      fetchLiveDependabotPrContext: () =>
-        makeDependabotNpmContext({ prNumber: 107, autoMerge: null }),
-      ghJson: (args) => {
-        const joined = args.join(' ');
-        if (args[1]?.includes('/workflows/')) return { state: 'active' };
-        if (args[1]?.includes('/variables/DEPENDABOT_AUTO_MERGE_PAUSED')) {
-          throw makeHttpError(404, 'Not Found');
-        }
-        if (args[1]?.includes('/pulls/107/reviews')) {
-          return [
-            {
-              user: { login: 'github-actions[bot]' },
-              commit_id: HEAD_SHA,
-              state: 'APPROVED',
-            },
-          ];
-        }
-        if (joined.includes('enablePullRequestAutoMerge')) {
-          return {
-            errors: [{ message: 'Pull request is in clean status' }],
-          };
-        }
-        if (args[1] === `repos/${REPO}/pulls/107`) {
-          return {
-            state: 'open',
-            merged: false,
-            draft: false,
-            base: { ref: 'main' },
-            head: { sha: HEAD_SHA },
-            user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
-            auto_merge: null,
-          };
-        }
-        if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
-          return {
-            check_runs: [
+      const result = runDependabotAutoMerge({
+        argv: [],
+        env: {
+          GH_REPO: REPO,
+          PR_NUMBER: '107',
+        },
+        fetchLiveDependabotPrContext: () =>
+          makeDependabotNpmContext({ prNumber: 107, autoMerge: null }),
+        ghJson: (args) => {
+          const joined = args.join(' ');
+          if (args[1]?.includes('/workflows/')) return { state: 'active' };
+          if (args[1]?.includes('/variables/DEPENDABOT_AUTO_MERGE_PAUSED')) {
+            throw makeHttpError(404, 'Not Found');
+          }
+          if (args[1]?.includes('/pulls/107/reviews')) {
+            return [
               {
-                id: 9010,
-                name: DEFAULT_REQUIRED_CHECK_NAME,
-                app: { id: GITHUB_ACTIONS_APP_ID },
-                head_sha: HEAD_SHA,
-                status: 'completed',
-                conclusion: 'success',
+                user: { login: 'github-actions[bot]' },
+                commit_id: HEAD_SHA,
+                state: 'APPROVED',
               },
-            ],
-          };
-        }
-        throw new Error(`Unexpected ghJson: ${joined}`);
-      },
-      ghSend: (method, path, payload) => {
-        sent.push({ method, path, payload });
-        return {};
-      },
-      appendStepSummary: () => {},
-      log: () => {},
-    });
+            ];
+          }
+          if (joined.includes('enablePullRequestAutoMerge')) {
+            return {
+              errors: [{ message: 'Pull request is in clean status' }],
+            };
+          }
+          if (args[1] === `repos/${REPO}/pulls/107`) {
+            return {
+              state: 'open',
+              merged: false,
+              draft: false,
+              base: { ref: 'main' },
+              head: { sha: HEAD_SHA },
+              user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
+              auto_merge: null,
+            };
+          }
+          if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
+            return {
+              check_runs: [
+                {
+                  id,
+                  name: DEFAULT_REQUIRED_CHECK_NAME,
+                  app: { id: GITHUB_ACTIONS_APP_ID },
+                  head_sha: HEAD_SHA,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ],
+            };
+          }
+          throw new Error(`Unexpected ghJson: ${joined}`);
+        },
+        ghSend: (method, path, payload) => {
+          sent.push({ method, path, payload });
+          return {};
+        },
+        appendStepSummary: () => {},
+        log: () => {},
+      });
 
-    expect(result.action).toBe('merged');
-    expect(sent).toEqual([
-      {
-        method: 'PUT',
-        path: `repos/${REPO}/pulls/107/merge`,
-        payload: { sha: HEAD_SHA, merge_method: 'squash' },
-      },
-    ]);
-  });
+      if (id !== 9010) {
+        expect(result.action).toBe('aborted_checks_not_green');
+        expect(sent).toEqual([]);
+        return;
+      }
+      expect(result.action).toBe('merged');
+      expect(sent).toEqual([
+        {
+          method: 'PUT',
+          path: `repos/${REPO}/pulls/107/merge`,
+          payload: { sha: HEAD_SHA, merge_method: 'squash' },
+        },
+      ]);
+    },
+  );
 
   it('aborts with aborted_pr_changed before PUT /merge when livePr.base.ref changes to release or is undefined', () => {
     const cases: Array<{
