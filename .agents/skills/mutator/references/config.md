@@ -47,7 +47,8 @@ export default defineConfig({
 | `reportDir` | `--report-dir <dir>` | where `json` / `html` go (default `.mutator/report`) |
 | `thresholds` | `--threshold-break <n>` | percentages: `high` (default 80) and `low` (default 60, at most `high`) label the score; below `break` (default none) the run exits 2 |
 | `failOnSurvived` | `--fail-on-survived` | exit 2 when any mutant survives |
-| `typecheck` | `--[no-]typecheck` | type-check mutants with the project's TypeScript first; ill-typed ones are `CompileError` and not run (default `auto`) |
+| `typecheck` | `--[no-]typecheck` | type-check mutants with the project's TypeScript first (without it, its `tsrs` or the one Vite+ brings, then Bun's checker); ill-typed ones are `CompileError` and not run (default `auto`) |
+| `typecheckTsconfig` | `--typecheck-tsconfig <file>` | the tsconfig mutants are type-checked with (default `tsconfig.json`), e.g. one that extends the project's and turns `noUnusedLocals` / `noUnusedParameters` off and `allowUnreachableCode` on, so a mutant that only leaves a name unused or code unreachable still runs |
 | `weakMutation` | `--no-weak-mutation` | weak mutation decides a covered mutant no test reaches with a different value as Survived without running it (default on) |
 | `minimalRelational` | `--minimal-relational` | relational operators get the subsumption-minimal set (`<` -> `<=`, `!=`, `false`); replacements a `.length` / `indexOf` lower bound proves equivalent are skipped (default off) |
 | `skipHangs` | `--skip-hangs` | skip mutants that likely hang a loop: a reversed `for` update, an emptied body the loop advances in (default off; heuristic) |
