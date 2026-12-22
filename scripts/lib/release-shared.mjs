@@ -28,12 +28,7 @@ const HTML_TAG_AT = new RegExp(HTML_TAG.source, 'iy');
 const INVISIBLE_ENTITY =
   /&(?:[a-z]*space|nbsp|ensp|emsp(?:13|14)?|thinsp|hairsp|numsp|puncsp|tab|newline|shy|zwn?j|lrm|rlm|nobreak|af|it|ic|applyfunction|invisibletimes|invisiblecomma);/gi;
 
-const COMMENT_VALUE_PATTERNS = new Map([
-  ['head SHA', /[a-f0-9]{40}/gi],
-  ['公開前必須結果', /不?合格|未検証/g],
-  ['公開前判定', /公開(?:可能|保留)/g],
-]);
-const COMMENT_FIELDS = new Set(COMMENT_VALUE_PATTERNS.keys());
+const COMMENT_FIELDS = new Set(['head SHA', '公開前必須結果', '公開前判定']);
 const NOTE_FIELDS = new Set([
   '影響範囲と選定理由',
   '確認結果・証跡リンク',
@@ -971,27 +966,21 @@ function competingLabel(label, fields, tableValue, headSha) {
       if (namesField) return true;
     }
     if (parts.includes(name)) return true;
-    const pattern = COMMENT_VALUE_PATTERNS.get(field);
-    if (!pattern) return false;
-    const value = visibleCellText(tableValue);
-    const matches = [...value.matchAll(pattern)];
-    const last = matches.at(-1);
-    if (!last) return false;
-    const punctuation = /^[\s\p{P}\p{S}]*$/u;
-    if (
-      namesField ||
-      plain.includes('訂正') ||
-      punctuation.test(value.slice(0, matches[0].index))
-    )
-      return true;
-    if (!punctuation.test(value.slice(last.index + last[0].length)))
-      return false;
-    const separator = /[\p{P}\p{S}]\s*$/u;
-    const sourceIndex = tableValue.lastIndexOf(last[0]);
+    if (!COMMENT_FIELDS.has(field)) return false;
+    const value = visibleCellText(tableValue).replace(/\s/gu, '');
+    if (/[a-f0-9]{40}/i.test(value)) return true;
+    // 装飾や語尾によらず否定的な結果を優先する。前後の結果を分けた経緯説明だけは過去の失敗を含められる。
+    if (/不合格|未検証|公開保留/.test(value)) {
+      return !(
+        !plain.includes('訂正') &&
+        plain.endsWith('説明') &&
+        /^(修正|変更|更新)前[^、。]+[、。]\1後(?:に|は)(?:成功|合格|公開可能)。?$/.test(
+          value,
+        )
+      );
+    }
     return (
-      field === 'head SHA' ||
-      separator.test(value.slice(0, last.index)) ||
-      (sourceIndex > 0 && separator.test(tableValue.slice(0, sourceIndex)))
+      (namesField || plain.includes('訂正')) && /合格|公開可能/.test(value)
     );
   });
 }

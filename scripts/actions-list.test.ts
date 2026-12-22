@@ -49,6 +49,54 @@ describe('fetchCompleteActionsList', () => {
   });
 
   it.each([
+    [102, [100, 101], 'retry'],
+    [101, [100], 'reject'],
+    [102, [101, 101], 'reject'],
+    [102, [0, 101], 'reject'],
+  ] as const)(
+    'distinguishes page drift from invalid IDs %#',
+    (total, ids, expected) => {
+      const pages: number[] = [];
+      const logs: string[] = [];
+      const read = () =>
+        fetchCompleteActionsList(
+          (page) => {
+            pages.push(page);
+            if (pages.length === 1)
+              return {
+                total_count: 101,
+                workflow_runs: Array.from({ length: 100 }, (_, i) => ({
+                  id: i + 1,
+                })),
+              };
+            if (page === 2)
+              return {
+                total_count: total,
+                workflow_runs: ids.map((id) => ({ id })),
+              };
+            return { total_count: 1, workflow_runs: [{ id: 31 }] };
+          },
+          'workflow_runs',
+          'runs',
+          (line) => logs.push(line),
+        );
+      if (expected === 'retry') {
+        expect(read()).toEqual([{ id: 31 }]);
+        expect(pages).toEqual([1, 2, 1]);
+        expect(logs).toEqual([
+          expect.stringMatching(
+            /page=2.*expected=101.*actual=102.*attempt=1\/3/,
+          ),
+        ]);
+      } else {
+        expect(read).toThrow('ID');
+        expect(pages).toEqual([1, 2]);
+        expect(logs).toEqual([]);
+      }
+    },
+  );
+
+  it.each([
     [{ workflow_runs: [] }, 'total_count'],
     [{ total_count: '1', workflow_runs: [] }, 'total_count'],
     [{ total_count: 1, workflow_runs: null }, '配列'],

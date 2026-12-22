@@ -76,17 +76,24 @@ function readPages(
       throw new InvalidActionsListError(
         `${label}が 1 ページの上限を超えています (page=${page})`,
       );
+    const countChanged = totalCount !== null && count !== totalCount;
+    // 総件数が変わると前ページの末尾が再掲され得る。同じ応答内の重複は常に拒否する。
+    const pageIds = countChanged && key === 'workflow_runs' ? new Set() : ids;
     for (const item of entries) {
-      if (!Number.isSafeInteger(item?.id) || item.id < 1 || ids.has(item.id)) {
+      if (
+        !Number.isSafeInteger(item?.id) ||
+        item.id < 1 ||
+        pageIds.has(item.id)
+      ) {
         throw new InvalidActionsListError(
           `${label}の ID が不正または重複しています (page=${page})`,
         );
       }
       validate?.(item);
-      ids.add(item.id);
+      pageIds.add(item.id);
       items.push(item);
     }
-    if (totalCount !== null && count !== totalCount) {
+    if (countChanged) {
       throw new ActionsCountMismatch(
         `${label}の total_count が変化しました (page=${page}, expected=${totalCount}, actual=${count}, fetched=${items.length})`,
       );
