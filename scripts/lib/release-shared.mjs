@@ -984,7 +984,7 @@ function competingLabel(label, fields, tableValue, headSha) {
     const namesField = parts.some((part) => part.endsWith(name));
     if (plain.endsWith('訂正') || (namesField && plain.includes('訂正')))
       return true;
-    const value = visibleCellText(tableValue).replace(/[\s*_`~]/gu, '');
+    const visible = visibleCellText(tableValue).replace(/[*_`~]/gu, '');
     if (field === 'head SHA') {
       if (
         headSha &&
@@ -992,11 +992,12 @@ function competingLabel(label, fields, tableValue, headSha) {
         /\p{L}/u.test(plain.replace(name, ''))
       )
         return false;
-      const candidate = value.replace(/\brun#?\d{1,20}\b/gi, '');
-      if (namesField || /[a-f0-9]{4,}/i.test(candidate)) return true;
+      const candidate = visible.replace(/\brun\s*#?\s*\d{1,20}\b/gi, '');
+      if (namesField || /\b[a-f0-9]{4,}\b/i.test(candidate)) return true;
     }
     if (parts.includes(name)) return true;
     if (!COMMENT_FIELDS.has(field)) return false;
+    const value = visible.replace(/\s/gu, '');
     if (/[a-f0-9]{40}/i.test(value)) return true;
     if (!/合格|未検証|公開(?:保留|可能)/.test(value)) return false;
     return (
