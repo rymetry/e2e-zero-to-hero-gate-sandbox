@@ -935,6 +935,34 @@ function memoProblem(index, message, reason = 'INVALID_MEMO_TABLE') {
   });
 }
 
+// 補足では公開を許可しない。結果語を含む場合だけ、正本と矛盾しない書式かを調べる。
+function isAffirmativeNote(label, value) {
+  if (label.endsWith('説明')) {
+    const change = /^(修正|変更|更新)前[^、。]+[、。]\1後(?:に|は)(.+)$/.exec(
+      value,
+    );
+    if (change)
+      return /^(?:(?:合格|公開可能)(?:です|でした)?|成功(?:しました)?)。?$/.test(
+        change[2],
+      );
+  }
+  const summary = value
+    .replace(/、未検証なし。?$/, '')
+    .replace(/[（(]\d[\d,]*件[）)]/g, '')
+    .replace(/。$/, '');
+  if (/不合格|未合格|未検証|公開保留/.test(summary)) return false;
+  const items = summary.split(/[、。]/);
+  return items.every((item, index) => {
+    const verdict = /(?:合格|公開可能)(?:です|でした)?$/.exec(item);
+    if (!verdict)
+      return index < items.length - 1 && !/合格|公開可能/.test(item);
+    let prefix = item.slice(0, verdict.index);
+    if (label.endsWith('確認方法'))
+      prefix = prefix.replace(/合格した(?:場合|とき)に?$/, '');
+    return !/合格|公開可能/.test(prefix);
+  });
+}
+
 /**
  * 表の外では説明文の部分一致を重複としない。装飾や不可視文字だけを挟んだ項目名は区別できない。
  * @param {string} label
@@ -956,6 +984,7 @@ function competingLabel(label, fields, tableValue, headSha) {
     const namesField = parts.some((part) => part.endsWith(name));
     if (plain.endsWith('訂正') || (namesField && plain.includes('訂正')))
       return true;
+    const value = visibleCellText(tableValue).replace(/[\s*_`~]/gu, '');
     if (field === 'head SHA') {
       if (
         headSha &&
@@ -963,24 +992,15 @@ function competingLabel(label, fields, tableValue, headSha) {
         /\p{L}/u.test(plain.replace(name, ''))
       )
         return false;
-      if (namesField) return true;
+      const candidate = value.replace(/\brun#?\d{1,20}\b/gi, '');
+      if (namesField || /[a-f0-9]{4,}/i.test(candidate)) return true;
     }
     if (parts.includes(name)) return true;
     if (!COMMENT_FIELDS.has(field)) return false;
-    const value = visibleCellText(tableValue).replace(/\s/gu, '');
     if (/[a-f0-9]{40}/i.test(value)) return true;
-    // 装飾や語尾によらず否定的な結果を優先する。前後の結果を分けた経緯説明だけは過去の失敗を含められる。
-    if (/不合格|未検証|公開保留/.test(value)) {
-      return !(
-        !plain.includes('訂正') &&
-        plain.endsWith('説明') &&
-        /^(修正|変更|更新)前[^、。]+[、。]\1後(?:に|は)(?:成功|合格|公開可能)。?$/.test(
-          value,
-        )
-      );
-    }
+    if (!/合格|未検証|公開(?:保留|可能)/.test(value)) return false;
     return (
-      (namesField || plain.includes('訂正')) && /合格|公開可能/.test(value)
+      namesField || plain.includes('訂正') || !isAffirmativeNote(plain, value)
     );
   });
 }
