@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# git config だけが参照する変数。残すと git push と異なる設定を読む。
+unset GIT_CONFIG
+
+# ミラー送信による暗黙の削除は更新行に現れないことがある。
+mirror=$(git config --bool --default=false --get "remote.$1.mirror")
+if [[ "$mirror" == true ]]; then
+  echo 'pre-push: mirror 設定が有効な送信先への push を拒否しました。送信先の remote.<name>.mirror を確認してください。' >&2
+  exit 1
+fi
+
+# 送信元は空白を含むため、末尾のオブジェクト ID を除いて右から更新先を読む。
+# 手動で統合した hook から末尾の改行なしで渡された行も検査する。
+while IFS= read -r update || [[ -n "$update" ]]; do
+  without_oid=${update% *}
+  destination=${without_oid##* }
+  # 送信元が改行を含むと、行の途中までが渡る。更新先の直前が ID の行だけを判定する。
+  local_oid=${without_oid% *}
+  local_oid=${local_oid##* }
+  if [[ "$destination" == refs/heads/main && ${#local_oid} -ge 40 && "$local_oid" != *[!0-9a-f]* ]]; then
+    echo 'pre-push: main への直接 push を拒否しました。作業ブランチに push し、PR を作成してください。' >&2
+    exit 1
+  fi
+done

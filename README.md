@@ -44,6 +44,57 @@ pnpm mutate
 pnpm release:diff
 ```
 
+## main への直接 push を防ぐ
+
+`main` への変更は PR 経由で反映します。手元から誤って `main` に push しないように、Git の `pre-push` を clone ごとに導入してください。
+
+### clone ごとに導入する
+
+リポジトリのルートで、次の両方を実行します。GitHub の設定は変わりません。
+
+```bash
+bash .github/scripts/install-pre-push.sh
+bash .github/scripts/install-pre-push.sh --check
+```
+
+`pre-push: 有効` と表示されれば、Git が参照する場所に正本と同じ内容の実行可能なファイルがあります。`--check` は確認だけを行います。未導入や競合の場合は理由を表示し、終了コード 1 を返します。
+
+正本は [`.agents/hooks/pre-push`](.agents/hooks/pre-push) です。Git の hooks ディレクトリにコピーするので、正本がない古いブランチや、同じディレクトリを共有する別の worktree でも動きます。ブランチや worktree ごとに `core.hooksPath` を変えている場合は、それぞれの環境で `git rev-parse --git-path hooks` の出力を確認してください。
+
+再実行しても、同じコピーがあれば何も変更しません。正本を更新したときはコピーとの差分を確認し、以前のコピーを退避してから再実行してください。
+
+`pre-push` に `jq` は不要です。ただし、Claude Code と Codex が終了時に行うコンフリクトマーカーの検査は `jq` を使います。`jq` がないと、マーカーが残っていても終了を止めず、警告だけを表示します。
+
+### 既存の hook と競合したとき
+
+既存の `pre-push` や `core.hooksPath` は上書きしません。自動で連結すると、先に動く hook が標準入力を読み切り、後続の hook が更新先を確認できないためです。
+
+1. `git config --show-origin --get core.hooksPath` で設定元を確認します。未設定なら `git rev-parse --git-path hooks/pre-push` で配置先を確認します。
+2. 独自の hooks ディレクトリに `pre-push` がなければ、適用範囲を確認して正本を `pre-push` としてコピーし、実行権限を付けます。複数のリポジトリで共有する場所には、このリポジトリだけの判定を直接置かないでください。
+3. 既存の hook があれば退避し、両方の処理に同じ引数と標準入力の全行を渡すように統合します。どちらかが失敗したら push を止めてください。
+4. 独自の設定や手動で統合した hook は、`--check` では未導入と表示されます。テスト用のリモートで既存の処理が動き、`main` への更新が拒否されることを確認してください。
+
+### 保護の範囲
+
+人とエージェントのどちらが実行しても、[Git の pre-push](https://git-scm.com/docs/githooks#_pre_push) は送信先ごとに次の判定を行います。
+
+- 送信先の `remote.<name>.mirror` が有効なら、更新行がなくても拒否します。
+- 更新先に `refs/heads/main` があれば、通常更新、強制更新、削除を含めてその送信先への push 全体を拒否します。作業ブランチに push して PR を作成してください。ミラー設定が無効または未設定なら、作業ブランチやタグだけの送信は `refs/tags/main` も含めて許可します。
+
+複数のリモートに送信するときは、別のリモートで完了した更新を取り消せません。
+
+次の場合は、この hook では止まりません。エージェントによる明示的なミラー送信と `git push --no-verify` の使用は原則禁止です。
+
+- 明示的な `git push --mirror` では、リモートにしかない `main` の暗黙の削除を Git が hook に通知しないことがあります。ミラー設定も無効または未設定なら、この削除は検出できません。
+- `git push --no-verify` では Git が hook を呼び出さないため、`main` への強制更新も止まりません。`git -c core.hooksPath=<別の場所> push` のように、実行時に参照先を変えた場合や、`git send-pack` のように `pre-push` を呼ばない内部コマンドで送信した場合も同じです。
+- 導入していない clone では、この hook は動きません。
+
+ローカルの hook は、導入した環境で Git が呼び出した場合にだけ動きます。GitHub のブランチ保護も併用します。
+
+### 緊急対応
+
+緊急対応時は、管理者が GitHub 側のブランチ保護の例外を利用できます。管理者が手元で push するときもこの hook は動くため、緊急対応に限り `--no-verify` を付けてください。
+
 ## ディレクトリ構成
 
 ```text

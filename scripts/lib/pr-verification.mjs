@@ -349,19 +349,17 @@ const STATIC_IMPACT_RULES = [
     id: 'skills-hooks',
     category: 'skills',
     match: (path) =>
-      path.startsWith('.agents/skills/') ||
-      path.startsWith('.agents/hooks/') ||
-      path === '.agents/hooks.json' ||
+      path.startsWith('.agents/') ||
       path.startsWith('.claude/') ||
       path.startsWith('.codex/') ||
-      path === '.github/scripts/sync-skills.sh' ||
+      path.startsWith('.github/scripts/') ||
       path === 'scripts/sync-skills.mjs' ||
-      path === 'scripts/lib/skill-sync-manifest.json' ||
-      path === 'scripts/lib/skill-sync-manifest.mjs',
+      path.startsWith('scripts/lib/skill-sync-manifest.'),
     target: 'スキル・hook 定義',
     checks: () => [
       '`bash .github/scripts/sync-skills.sh --check`',
       '`bash .agents/hooks/self-test.sh`',
+      '`bash .github/scripts/test-pre-push.sh`',
       '相対リンク・`.claude/skills/` シンボリックリンク実在確認',
     ],
     reason: 'スキル・hook 関連ファイルの変更',

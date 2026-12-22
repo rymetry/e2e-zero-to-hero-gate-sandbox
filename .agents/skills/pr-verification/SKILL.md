@@ -27,7 +27,7 @@ description: PR の影響範囲の判定と差分検証記録の運用手順。P
 | `src/lib/*`・`scripts/lib/*` | 自動検査に加えて `pnpm mutate`（`X-04`）を実行する。未変更の PR は理由を添えて `対象外` とする。`src/lib/progress-store.ts` は観点 13 と一覧・章画面の進捗保存・再開も対象へ加える |
 | `src/pages/*`・`src/components/*`・`src/layouts/*`・`src/styles/*` | [verify-e2e-zero-to-hero](../verify-e2e-zero-to-hero/SKILL.md) でローカルの画面操作、キーボード操作、アクセシビリティを確認する（`X-05`・`X-06`） |
 | `tracking/*`・`package.json` | `pnpm release:diff` の採否判断、公式仕様準拠の確認（`X-07`・`X-08`）、影響章の再検証を行う |
-| `.agents/skills/*`・`.agents/hooks/*`・`scripts/sync-skills.mjs`・`scripts/lib/skill-sync-manifest.*` | `bash .github/scripts/sync-skills.sh --check`、`bash .agents/hooks/self-test.sh`、相対リンクと `.claude/skills/` シンボリックリンクの実在を確認する |
+| `.agents/*`・`.claude/*`・`.codex/*`・`.github/scripts/*`・`scripts/sync-skills.mjs`・`scripts/lib/skill-sync-manifest.*` | `bash .github/scripts/sync-skills.sh --check`、`bash .agents/hooks/self-test.sh`、`bash .github/scripts/test-pre-push.sh`、相対リンクと `.claude/skills/` シンボリックリンクの実在を確認する |
 | `docs/*`・運用文書 | 相対リンク実在、禁止表記、正本（[docs/release-checklist.md](../../../docs/release-checklist.md)）との整合を確認する |
 | `.github/workflows/*`・`scripts/*.mjs` | 最小権限、起動条件、PR コード非実行の境界、および [docs/release-gate-operations.md](../../../docs/release-gate-operations.md) との整合を確認する |
 
