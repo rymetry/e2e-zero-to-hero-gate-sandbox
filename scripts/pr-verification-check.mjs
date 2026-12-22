@@ -607,9 +607,12 @@ export function verifyPrEvidenceReferences({
         }
         continue;
       }
-      if (!verifyEvidenceComment(comment, { prNumber, headSha }).ok) {
+      const targetCheck = verifyEvidenceComment(comment, { prNumber, headSha });
+      if (!targetCheck.ok) {
         invalidReasons.push(
-          '参照コメントの PR・head SHA・公開前必須結果が一致しません',
+          'diagnostic' in targetCheck
+            ? `参照コメント #issuecomment-${ref.commentId} の ${targetCheck.diagnostic} (${targetCheck.reason})`
+            : '参照コメントの PR・head SHA・公開前必須結果が一致しません',
         );
         continue;
       }

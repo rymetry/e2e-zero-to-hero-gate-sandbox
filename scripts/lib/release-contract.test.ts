@@ -178,19 +178,25 @@ describe('release evidence contract', () => {
     const commentRefs = [{ kind: 'comment' as const, commentId: 12, repo }];
     const runRefs = [{ kind: 'run' as const, runId: 13, repo }];
     const owners = ['owner'];
-    for (const [body, number, success] of [
+    const table = evidence().split('\n\n')[0];
+    for (const [body, number, success, problemLine] of [
       [evidence(), 81, true],
       [evidence(), 82, false],
-      [evidence().split('\n\n')[0], 81, true],
+      [table, 81, true],
+      [`${table}\n| 検証時の head SHA | ${'b'.repeat(40)} |`, 81, false, 5],
+      [`${table}\n| 検証時の head SHA | ${sha} |`, 81, true],
+      [`${table}\n| 公開前必須結果の訂正 | → 不合格 |`, 81, false, 5],
+      [`説明\r\n\r\n${table}\n訂正後の公開前判定 | 「公開保留」`, 81, false, 7],
       [`${evidence()}\n修正前に失敗し修正後に成功`, 81, true],
       [`${evidence()}\n| 公開前判定 | 公開可能 |`, 81, true],
       [`${evidence()}\n| 公開前判定 | 公開保留 |`, 81, false],
       [`${evidence()}\n| 公開前判定 | 公開可能（仮） |`, 81, false],
-      [evidence('未検証'), 81, false],
+      [evidence('未検証'), 81, false, 4],
       [`${evidence()}\n公開前判定 | 公開保留 |`, 81, false],
       [`${evidence()}\n| <strong>公開前判定</strong> | 公開保留 |`, 81, false],
       [evidence('不合格'), 81, false],
-      [evidence('合格', 'b'.repeat(40)), 81, false],
+      [evidence('合格', 'b'.repeat(40)), 81, false, 3],
+      [`証跡\n\n${evidence('合格', 'b'.repeat(40))}`, 81, false, 5],
       ['Found 3 errors', 81, false],
       [`${evidence()}\n| 公開前必須結果 | 不合格 |`, 81, false],
     ] as const) {
@@ -226,6 +232,17 @@ describe('release evidence contract', () => {
         success,
         success,
       ]);
+      if (problemLine) {
+        const location = `#issuecomment-12 の ${problemLine} 行目`;
+        expect(gate).toMatchObject({
+          reason: 'EVIDENCE_COMMENT_FAILED_OR_INVALIDATED',
+          detail: expect.stringContaining(location),
+        });
+        expect(guide).toEqual({
+          status: 'invalid',
+          reasons: [expect.stringContaining(location)],
+        });
+      }
     }
     const ci = {
       exists: true,

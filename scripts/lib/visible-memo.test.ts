@@ -83,6 +83,41 @@ describe('visible release records', () => {
     '##　追記\n公開前判定の訂正 | 公開保留',
     '| --- | --- |\n| head SHA（訂正） | 旧版 |',
     `| head SHA の訂正 | ${'d'.repeat(40)} |`,
+    '| 公開前必須結果の訂正 | → 不合格 |',
+    '| 公開前判定の訂正結果 | 判定結果は「公開保留」です |',
+    '| 公開前必須結果の訂正内容 | 再実行の結果は未検証です |',
+    '| 公開前判定の再確認 | 前回は公開可能、今回は「公開保留」 |',
+    '| 公開前判定の再確認 | 再確認の結果は`公開保留` |',
+    '| 公開前必須結果の再確認 | 再確認の結果は**不合格** |',
+    '| 公開前判定の再確認 | 公開保留（調査中） |',
+    '| 変更後の公開前判定 | → 「公開保留」 |',
+    '| 再判定後の公開前判定 | 修正後は「公開保留」 |',
+    '訂正後の公開前判定 | 「公開保留」',
+    '  | **訂正後の公開前判定** | ⇨ **公開保留** |',
+    '追記\n公開前必須結果の訂正 | &#x2192; `未検証`',
+    '\\| 訂正後の公開前判定 | 「公開保留」 |',
+    '公開前判定の訂正 | 再確認中',
+    '    訂正後の公開前判定 | 公開保留',
+    '    - 訂正後の公開前判定 | 「公開保留」',
+    '    > 訂正後の公開前判定 | 「公開保留」',
+    '> > | 公開前判定 | 公開保留 |',
+    '- > | 公開前必須結果 | 不合格 |',
+    '    補足 | 確認\n訂正後の公開前判定 | 「公開保留」',
+    '    公開前判定の再確認 | 再確認の結果は「公開保留」',
+    '<div>\n公開前必須結果の再確認 | 再確認の結果は「不合格」\n</div>',
+    '<div>\n公開前必須結果の訂正 | → 不合格\n</div>',
+    `| 検証時の head SHA | ${expected.baseSha} |`,
+    `| 検証時の head SHA | ${expected.headSha.slice(0, 39)} |`,
+    `| 検証時の head SHA（確認用） | ${expected.headSha.slice(0, 39)} |`,
+    `| 検証時の head SHA | ${expected.headSha} | ${expected.baseSha} |`,
+    `| 検証時の head SHA | b<!-- 注 -->${expected.headSha.slice(1)} |`,
+    `| 検証時の head SHA | ${expected.baseSha} <!-- 注 --> |`,
+    `| 検証時の head SHA | ${expected.headSha} <!-- 注 --> | ${expected.baseSha} |`,
+    `| head SHA: | ${expected.headSha} |`,
+    `| head SHA（訂正） | ${expected.headSha} |`,
+    `| head SHA（短縮） | ${expected.headSha.slice(0, 7)} |`,
+    '| 検証時の head SHA | 不明 |',
+    `| head SHA | ${expected.headSha} |`,
   ])('rejects conflicting rows in the same rendered table (%s)', (row) => {
     expect(check(`${memo()}\n${row}`)).toEqual({
       ok: false,
@@ -90,6 +125,49 @@ describe('visible release records', () => {
     });
     expect(verifyEvidenceCommentBody(`${proof}\n${row}`)).toEqual(invalidProof);
   });
+
+  it.each([
+    '<details>\n<summary>テスト | 補足</summary>\n</details>',
+    '   <DIV class="note">\n例 | 補足\n</DIV>',
+    '    補足 | 確認',
+    '\t補足 | 確認',
+  ])('ends the memo table before a separate block (%j)', (block) => {
+    expect(check(`${memo()}\n${block}`)).toEqual(ok);
+    expect(check(`${memo()}\n${block}\n\n| 公開前判定 | 公開保留 |`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+  });
+
+  it.each([
+    '   補足 | 確認',
+    '<em>補足 | 確認</em>',
+    '<divx>例 | 補足</divx>',
+    '<pre/>\n例 | 補足',
+    '</script>\n例 | 補足',
+  ])('keeps an extra inline row in the memo table (%s)', (extra) => {
+    expect(check(`${memo()}\n${extra}`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+  });
+
+  it.each([
+    `| 検証時の head SHA | ${expected.headSha} |`,
+    `| 検証時の head SHA | ${expected.headSha} <!-- 注 --> |`,
+    `| 検証時の head SHA | <!-- 注 --> \`${expected.headSha}\` |`,
+    `| PR 本文の head SHA | \`${expected.headSha}\` |`,
+  ])(
+    'accepts a matching SHA note on either side of the head row (%s)',
+    (note) => {
+      const before = proof.replace('| head SHA', `${note}\n| head SHA`);
+      expect(verifyEvidenceCommentBody(before)).toEqual(ok);
+      expect(verifyEvidenceCommentBody(`${proof}\n${note}`)).toEqual(ok);
+      expect(
+        verifyEvidenceCommentBody(proof.replace(/^\| head SHA.*$/m, note)),
+      ).toEqual(invalidProof);
+    },
+  );
 
   it.each(['', '## 参考', '> 引用', '- 補足', '---'])(
     'keeps a separate block outside the release table after %j',
@@ -105,6 +183,14 @@ describe('visible release records', () => {
     '| head SHA の一致 | 合格 |',
     '| 公開前判定と配信後確認 | 本文を参照 |',
     '| 公開前必須結果の確認方法 | 本文を参照 |',
+    '| 公開前必須結果の要約 | 全テスト合格 |',
+    '| 公開前必須結果の実行内容 | pnpm check、pnpm test、pnpm build は全て合格 |',
+    '| 公開前判定の確認方法 | 必須結果が合格した場合に公開可能 |',
+    '| 公開前必須結果の訂正方法 | 本文を参照 |',
+    '| 公開前必須結果の説明 | 修正前に不合格となり、修正後に成功 |',
+    '| 判定メモ | 修正前に失敗、修正後に成功 |',
+    '| - | 公開前判定 |',
+    '| 再確認 | 公開前必須結果の訂正例は「不合格」です |',
     '| PR 本文の `公開前判定` 欄 | - | 確認 |',
   ])('accepts supporting rows within the evidence table (%s)', (detail) => {
     expect(verifyEvidenceCommentBody(`${proof}\n${detail}`)).toEqual(ok);
