@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | ローカル hook | `.agents/hooks/pre-tool-use-pr-reminder.sh` | Claude Code / Codex 共通で `gh pr create` / `gh pr new` 直前に記録忘れを軽量案内（ブロックなし） |
 | PR Verification | `.github/workflows/pr-verification.yml` | 差分検証メモの不足・旧 SHA・未配信累積差分・影響範囲・貼り付けスニペット・自動配信見込みを案内 |
-| CI | `.github/workflows/ci.yml` | `pnpm check`・`pnpm test`・`pnpm build`・`sync-skills.sh --check` の機械検証（API `context: "check"`, `app_id: 15368`, UI 表示 `CI / check`） |
+| CI | `.github/workflows/ci.yml` | `self-test.sh`・`test-pre-push.sh`・`pnpm check`・`pnpm test`・`pnpm build`・`sync-skills.sh --check` の機械検証（API `context: "check"`, `app_id: 15368`, UI 表示 `CI / check`） |
 | 通常自動配信＋無人照合 | `.github/workflows/deploy-production.yml` | `push: [main]` と 30 分間隔の定期実行（ベストエフォート）で、公開条件を満たす通常 PR・Dependabot PR を 3 ジョブ分離で自動配信。あわせて読み取り専用の稼働 SHA 乖離・未確定検知を無人実行 |
 | 承認付き例外操作 | `.github/workflows/deploy-production-manual.yml` | `production-manual` Environment（Required Reviewer あり）で `catch-up` / `early-deploy` / `rollback` / `seed-baseline` / `reconcile` を実行 |
 | 保留状態通知 | `.github/workflows/release-hold-status.yml` | 固定の保留管理 Issue の Reopen / Close 時に停止確認状態（4 状態）や解除結果を即時コメント。保留中に実行中だったデプロイの完了（`workflow_run: completed`）と手動再確認（`workflow_dispatch`）でも停止完了を再判定 |

@@ -6,11 +6,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/env bash \"$(git rev-parse --show-toplevel)/.agents/hooks/pre-tool-use-policy.sh\"",
-            "timeout": 5
-          },
-          {
-            "type": "command",
             "command": "/usr/bin/env bash \"$(git rev-parse --show-toplevel)/.agents/hooks/pre-tool-use-pr-reminder.sh\"",
             "timeout": 5
           }

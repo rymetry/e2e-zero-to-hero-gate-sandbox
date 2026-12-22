@@ -581,6 +581,7 @@ describe('analyzeImpact', () => {
         { status: 'A', path: '.github/workflows/pr-verification.yml' },
         { status: 'A', path: 'scripts/pr-verification-check.mjs' },
         { status: 'M', path: '.github/scripts/sync-skills.sh' },
+        { status: 'M', path: '.github/scripts/test-pre-push.sh' },
         {
           status: 'M',
           path: 'src/content/chapters/a1-appendix-tools-and-settings.mdx',
@@ -595,11 +596,13 @@ describe('analyzeImpact', () => {
       impact.items.find((i) => i.id === 'workflows-scripts')?.paths,
     ).toEqual([
       '.github/scripts/sync-skills.sh',
+      '.github/scripts/test-pre-push.sh',
       '.github/workflows/pr-verification.yml',
       'scripts/pr-verification-check.mjs',
     ]);
     expect(impact.items.find((i) => i.id === 'skills-hooks')?.paths).toEqual([
       '.github/scripts/sync-skills.sh',
+      '.github/scripts/test-pre-push.sh',
     ]);
 
     const manifestImpact = analyzeImpact({
@@ -607,6 +610,8 @@ describe('analyzeImpact', () => {
         { status: 'M', path: 'scripts/sync-skills.mjs' },
         { status: 'M', path: 'scripts/lib/skill-sync-manifest.json' },
         { status: 'M', path: 'scripts/lib/skill-sync-manifest.mjs' },
+        { status: 'M', path: 'scripts/lib/skill-sync-manifest.test.ts' },
+        { status: 'M', path: 'scripts/lib/skill-sync-manifest-copy.mjs' },
       ],
       diffStatus: 'ok',
       chapterOrder: CHAPTER_ORDER,
@@ -616,6 +621,7 @@ describe('analyzeImpact', () => {
     ).toEqual([
       'scripts/lib/skill-sync-manifest.json',
       'scripts/lib/skill-sync-manifest.mjs',
+      'scripts/lib/skill-sync-manifest.test.ts',
       'scripts/sync-skills.mjs',
     ]);
     expect(impact.chapters).toEqual([
@@ -907,9 +913,13 @@ describe('analyzeImpact', () => {
 
     for (const skillPath of [
       '.agents/hooks/self-test.sh',
+      '.agents/hooks/pre-push',
       '.agents/hooks.json',
+      '.agents/README.md',
       '.claude/skills/foo',
       '.codex/config.toml',
+      '.codex/hooks.json',
+      '.github/scripts/install-pre-push.sh',
     ]) {
       const skillRes = analyzeImpact({
         prFiles: [{ status: 'M', path: skillPath }],
@@ -923,6 +933,7 @@ describe('analyzeImpact', () => {
         checks: [
           '`bash .github/scripts/sync-skills.sh --check`',
           '`bash .agents/hooks/self-test.sh`',
+          '`bash .github/scripts/test-pre-push.sh`',
           '相対リンク・`.claude/skills/` シンボリックリンク実在確認',
         ],
         reason: 'スキル・hook 関連ファイルの変更',

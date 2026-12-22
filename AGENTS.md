@@ -14,7 +14,7 @@
 | Mutation | `pnpm mutate`（`mutator --since origin/main`） | `src/lib/`・`scripts/lib/` を変更したとき |
 | サイト操作 | `verify-e2e-zero-to-hero` スキル | `src/pages/`・`src/components/`・`src/layouts/`・`src/styles/` を変更したとき、またはそれらの画面に波及する変更をしたとき |
 | Release diff（上流 `e2e-inc/e2e` 差分確認） | `pnpm release:diff`（ロック更新は `pnpm release:diff -- --update <tag>`） | 上流のリリースに追従するとき、`tracking/`・`package.json` を変更したとき |
-| スキル・hook の検査 | `bash .github/scripts/sync-skills.sh --check` と `bash .agents/hooks/self-test.sh` | `.agents/`・`.claude/`・`.codex/` を変更したとき |
+| スキル・hook の検査 | `bash .github/scripts/sync-skills.sh --check`・`bash .agents/hooks/self-test.sh`・`bash .github/scripts/test-pre-push.sh` | `.agents/`・`.claude/`・`.codex/`・`.github/scripts/` を変更したとき |
 
 ### 開発・配信
 
@@ -86,6 +86,7 @@
 ### Git と PR
 
 - `main` へ直接 push しない。変更は PR 経由で反映する。
+- エージェントによる `git push --mirror` などの明示的なミラー送信と、`git push --no-verify` の使用は原則禁止とする。
 - 依頼の範囲外の変更や、依頼者・他のエージェントによる未コミットの変更および進行中の作業を保護する。明示的な指示なく、それらを上書き・破棄・巻き戻ししない。
 - コミットの書き方は [CONTRIBUTING.md](CONTRIBUTING.md) に従う。
 
