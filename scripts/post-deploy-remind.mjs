@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// GitHub Deployments（environment: sandbox-release-3207501 / schema: deploy-record-v2）の実配信成功履歴を基準に、
+// GitHub Deployments（environment: sandbox-step4-3224b27 / schema: deploy-record-v2）の実配信成功履歴を基準に、
 // 配信後の公開環境確認（第 12 節・観点 18）リマインドを単一追跡 Issue へ 1 件ずつ収束させる。
 
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { deploymentNodes, deploymentSummary } from './deployment-history.mjs';
 import { collectPages } from './lib/pages.mjs';
 import {
   collectActualDeploymentTargets,
   collectAlreadyNotifiedKeys,
-  DEPLOY_RECORD_ENVIRONMENT,
   findTrackingIssueCandidates,
   invalidTrackingIssue,
   isAllowedTrackingIssue,
@@ -17,49 +17,14 @@ import {
   POST_DEPLOY_LABEL,
   planPostDeployReminders,
 } from './lib/post-deploy-reminder.mjs';
-import { apiFailure, resolveNextGraphqlCursor } from './lib/release-shared.mjs';
+import { apiFailure } from './lib/release-shared.mjs';
+import {
+  ghJson as gh,
+  resolveReleaseOwners,
+  resolveRepositoryNameWithOwner,
+} from './release-github.mjs';
 
 const INCLUDED_PR_LOOKUP_LIMIT = 50;
-
-const PRODUCTION_DEPLOYMENTS_QUERY = `
-query($owner: String!, $name: String!, $environment: String!, $cursor: String) {
-  repository(owner: $owner, name: $name) {
-    deployments(
-      environments: [$environment]
-      first: 100
-      after: $cursor
-      orderBy: { field: CREATED_AT, direction: DESC }
-    ) {
-      pageInfo {
-        hasNextPage
-        endCursor
-      }
-      nodes {
-        databaseId
-        commitOid
-        environment
-        payload
-        createdAt
-        latestStatus {
-          state
-          description
-          createdAt
-        }
-      }
-    }
-  }
-}
-`;
-
-function gh(args, input) {
-  return JSON.parse(
-    execFileSync('gh', args, {
-      encoding: 'utf8',
-      input,
-      maxBuffer: 64 * 1024 * 1024,
-    }),
-  );
-}
 
 function send(method, path, payload) {
   return gh(
@@ -79,33 +44,6 @@ function formatError(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function resolveRepositoryNameWithOwner() {
-  const fromEnv = (
-    process.env.GH_REPO ||
-    process.env.GITHUB_REPOSITORY ||
-    ''
-  ).trim();
-  if (fromEnv?.includes('/')) {
-    const [owner, name] = fromEnv.split('/', 2);
-    if (owner && name) return { owner, name };
-  }
-  const viewed = gh(['repo', 'view', '--json', 'nameWithOwner']);
-  const [owner, name] = String(viewed?.nameWithOwner ?? '').split('/', 2);
-  if (!owner || !name) {
-    throw new Error('対象リポジトリ（owner/repo）を特定できませんでした');
-  }
-  return { owner, name };
-}
-
-function resolveAllowedTrackingAuthors(botLogin, repoOwner) {
-  const rawOwners = (process.env.RELEASE_OWNERS ?? '')
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-  const owners = rawOwners.length > 0 ? rawOwners : [repoOwner];
-  return [...new Set([botLogin, ...owners])];
-}
-
 /**
  * @param {string} owner
  * @param {string} name
@@ -113,70 +51,12 @@ function resolveAllowedTrackingAuthors(botLogin, repoOwner) {
  */
 export function fetchProductionReleaseDeployments(owner, name, ghFn = gh) {
   const deployments = [];
-  /** @type {string | null} */
-  let cursor = null;
-  /** @type {Set<string>} */
-  const seenCursors = new Set();
-
-  while (true) {
-    const args = [
-      'api',
-      'graphql',
-      '-f',
-      `query=${PRODUCTION_DEPLOYMENTS_QUERY}`,
-      '-f',
-      `owner=${owner}`,
-      '-f',
-      `name=${name}`,
-      '-f',
-      `environment=${DEPLOY_RECORD_ENVIRONMENT}`,
-    ];
-    if (cursor !== null) {
-      args.push('-f', `cursor=${cursor}`);
-    }
-
-    const response = ghFn(args);
-    if (Array.isArray(response?.errors) && response.errors.length > 0) {
-      const messages = response.errors
-        .map((err) => err?.message ?? String(err))
-        .join('; ');
-      throw new Error(
-        `GitHub GraphQL deployments 取得に失敗しました: ${messages}`,
+  for (const node of deploymentNodes(owner, name, ghFn, 'commitOid')) {
+    if (node)
+      deployments.push(
+        deploymentSummary(node, node.latestStatus?.state ?? null),
       );
-    }
-
-    const connection = response?.data?.repository?.deployments;
-    if (!connection || !Array.isArray(connection.nodes)) {
-      throw new Error(
-        'GitHub GraphQL deployments 応答に deployments.nodes が含まれていません',
-      );
-    }
-    const nodes = connection.nodes;
-    for (const node of nodes) {
-      if (!node) continue;
-      deployments.push({
-        id: node.databaseId,
-        sha: node.commitOid,
-        environment: node.environment,
-        latestState: node.latestStatus?.state ?? null,
-        latestDescription: node.latestStatus?.description ?? null,
-        latestStatusCreatedAt: node.latestStatus?.createdAt ?? null,
-        payload: node.payload ?? null,
-        createdAt: node.createdAt ?? null,
-      });
-    }
-
-    const nextCursor = resolveNextGraphqlCursor(
-      connection?.pageInfo,
-      seenCursors,
-      'GitHub Deployments',
-    );
-    if (nextCursor === null) {
-      break;
-    }
-    cursor = nextCursor;
   }
-
   return deployments;
 }
 
@@ -343,7 +223,12 @@ async function main(argv) {
     (process.env.POST_DEPLOY_BOT_LOGIN ?? '').trim() || POST_DEPLOY_BOT_LOGIN;
 
   const { owner, name } = resolveRepositoryNameWithOwner();
-  const allowedTrackingAuthors = resolveAllowedTrackingAuthors(botLogin, owner);
+  const allowedTrackingAuthors = [
+    ...new Set([
+      botLogin,
+      ...resolveReleaseOwners(owner, process.env.RELEASE_OWNERS),
+    ]),
+  ];
 
   const githubDeployments = fetchProductionReleaseDeployments(owner, name);
   const targets = collectActualDeploymentTargets({ githubDeployments });

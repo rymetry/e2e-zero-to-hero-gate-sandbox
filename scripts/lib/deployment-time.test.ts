@@ -15,7 +15,7 @@ const record = {
 };
 const success = {
   databaseId: 1,
-  environment: 'sandbox-release-3207501',
+  environment: 'sandbox-step4-3224b27',
   sha,
   payload: { ...record, schema: 'deploy-record-v2' },
   latestState: 'SUCCESS',

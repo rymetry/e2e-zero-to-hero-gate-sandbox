@@ -1,13 +1,14 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   auditPrDecision,
   checkCurrentHead,
   deleteComment,
-  fetchHoldIssueGraphql,
   fetchProductionDeploymentsGraphql,
   fetchUndeployedCumulativeBestEffort,
   verifyPrEvidenceReferences,
 } from '../pr-verification-check.mjs';
+import { fetchHoldIssueGraphql } from '../release-github.mjs';
 import {
   deriveLiveDeploymentState,
   evaluateHoldIssue,
@@ -580,6 +581,7 @@ describe('analyzeImpact', () => {
         { status: 'A', path: '.github/workflows/pr-verification.yml' },
         { status: 'A', path: 'scripts/pr-verification-check.mjs' },
         { status: 'M', path: '.github/scripts/sync-skills.sh' },
+        { status: 'M', path: '.github/scripts/test-pre-push.sh' },
         {
           status: 'M',
           path: 'src/content/chapters/a1-appendix-tools-and-settings.mdx',
@@ -594,11 +596,13 @@ describe('analyzeImpact', () => {
       impact.items.find((i) => i.id === 'workflows-scripts')?.paths,
     ).toEqual([
       '.github/scripts/sync-skills.sh',
+      '.github/scripts/test-pre-push.sh',
       '.github/workflows/pr-verification.yml',
       'scripts/pr-verification-check.mjs',
     ]);
     expect(impact.items.find((i) => i.id === 'skills-hooks')?.paths).toEqual([
       '.github/scripts/sync-skills.sh',
+      '.github/scripts/test-pre-push.sh',
     ]);
 
     const manifestImpact = analyzeImpact({
@@ -606,6 +610,8 @@ describe('analyzeImpact', () => {
         { status: 'M', path: 'scripts/sync-skills.mjs' },
         { status: 'M', path: 'scripts/lib/skill-sync-manifest.json' },
         { status: 'M', path: 'scripts/lib/skill-sync-manifest.mjs' },
+        { status: 'M', path: 'scripts/lib/skill-sync-manifest.test.ts' },
+        { status: 'M', path: 'scripts/lib/skill-sync-manifest-copy.mjs' },
       ],
       diffStatus: 'ok',
       chapterOrder: CHAPTER_ORDER,
@@ -615,6 +621,7 @@ describe('analyzeImpact', () => {
     ).toEqual([
       'scripts/lib/skill-sync-manifest.json',
       'scripts/lib/skill-sync-manifest.mjs',
+      'scripts/lib/skill-sync-manifest.test.ts',
       'scripts/sync-skills.mjs',
     ]);
     expect(impact.chapters).toEqual([
@@ -906,9 +913,13 @@ describe('analyzeImpact', () => {
 
     for (const skillPath of [
       '.agents/hooks/self-test.sh',
+      '.agents/hooks/pre-push',
       '.agents/hooks.json',
+      '.agents/README.md',
       '.claude/skills/foo',
       '.codex/config.toml',
+      '.codex/hooks.json',
+      '.github/scripts/install-pre-push.sh',
     ]) {
       const skillRes = analyzeImpact({
         prFiles: [{ status: 'M', path: skillPath }],
@@ -922,6 +933,7 @@ describe('analyzeImpact', () => {
         checks: [
           '`bash .github/scripts/sync-skills.sh --check`',
           '`bash .agents/hooks/self-test.sh`',
+          '`bash .github/scripts/test-pre-push.sh`',
           '相対リンク・`.claude/skills/` シンボリックリンク実在確認',
         ],
         reason: 'スキル・hook 関連ファイルの変更',
@@ -930,8 +942,13 @@ describe('analyzeImpact', () => {
       });
     }
 
+    const workflowPaths = [
+      '.github/dependabot.yml',
+      'tools/wrangler/package.json',
+      'tools/wrangler/pnpm-lock.yaml',
+    ];
     const dependabotRes = analyzeImpact({
-      prFiles: [{ status: 'M', path: '.github/dependabot.yml' }],
+      prFiles: workflowPaths.map((path) => ({ status: 'M', path })),
       diffStatus: 'ok',
       chapterOrder: CHAPTER_ORDER,
     });
@@ -943,7 +960,7 @@ describe('analyzeImpact', () => {
       target: 'ワークフロー・運用スクリプト',
       checks: ['権限最小化の確認', '起動条件の確認', '運用手順との整合確認'],
       reason: 'GitHub Actions ワークフロー・運用スクリプトの変更',
-      paths: ['.github/dependabot.yml'],
+      paths: workflowPaths,
       needsConfirmation: false,
     });
 
@@ -953,6 +970,7 @@ describe('analyzeImpact', () => {
       'tsconfig.json.bak',
       'tsconfig/a.json',
       'nested/scripts/check.mjs',
+      'tools/wrangler-other/package.json',
       'scripts/check.mjs.bak',
       'nested/src/content/chapters/01.mdx',
       'src/content/chapters/01.mdx.bak',
@@ -2362,7 +2380,7 @@ describe('hold issue evaluation, deployment selection, closing keyword guard, an
     }
   });
 
-  it('selects latest sandbox-release-3207501 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
+  it('selects latest sandbox-step4-3224b27 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
     const latestState = deriveGuideDeploymentState([
       // Newer createdAt, older cfDeployedAt -> loses to real cfDeployedAt
       {
@@ -2929,6 +2947,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       });
       expect(guide).toContain(reason);
       expect(guide).toContain(action);
+      expect(guide).not.toContain('書式の訂正だけでは');
       expect(guide).not.toContain(other);
       expect(guide).not.toContain('有効な記録を確認済み');
       expect(guide).toContain('| マージ後の自動配信見込み | マージのみ');
@@ -3123,18 +3142,112 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       conclusion: 'success',
     };
     expect(
-      checkCurrentHead(HEAD_1, repoFullName, () => ({ check_runs: [check] })),
+      checkCurrentHead(HEAD_1, repoFullName, () => ({
+        total_count: 1,
+        check_runs: [check],
+      })),
     ).toBe(true);
     expect(
       checkCurrentHead(HEAD_1, repoFullName, () => ({
+        total_count: 2,
         check_runs: [check, { ...check, id: 4, conclusion: 'failure' }],
       })),
     ).toBe(false);
     expect(
       checkCurrentHead(HEAD_1, repoFullName, () => ({
+        total_count: 1,
         check_runs: [{ ...check, head_sha: HEAD_2 }],
       })),
     ).toBe(false);
+  });
+
+  it('requires a valid ID to order a failed check against a successful check', () => {
+    const check = {
+      name: 'check',
+      app: { id: 15368 },
+      head_sha: HEAD_1,
+      status: 'completed',
+    };
+    const passed = (id: number | undefined) =>
+      checkCurrentHead(HEAD_1, 'owner/site', () => ({
+        total_count: 2,
+        check_runs: [
+          { ...check, id, conclusion: 'failure' },
+          { ...check, id: 2, conclusion: 'success' },
+        ],
+      }));
+    expect(passed(1)).toBe(true);
+    expect(passed(undefined)).toBe(false);
+    expect(passed(0)).toBe(false);
+    expect(passed(2)).toBe(false);
+  });
+
+  it.each(['name', 'app', 'head_sha', 'total_count'] as const)(
+    'never falls back to an older success when the check response lacks %s',
+    (field) => {
+      const check = {
+        name: 'check',
+        head_sha: HEAD_1,
+        app: { id: 15368 },
+        status: 'completed',
+        id: 1,
+        conclusion: 'success',
+      };
+      const failed: Record<string, unknown> = {
+        ...check,
+        id: 2,
+        conclusion: 'failure',
+      };
+      const response: Record<string, unknown> = {
+        total_count: 2,
+        check_runs: [check, failed],
+      };
+      const passed = () =>
+        checkCurrentHead(HEAD_1, 'owner/site', () => response);
+      failed.app = { id: 23456 };
+      expect(passed()).toBe(true);
+      if (field === 'total_count') {
+        delete response.total_count;
+      } else {
+        failed.app = check.app;
+        delete failed[field];
+      }
+      expect(passed()).toBe(false);
+    },
+  );
+
+  it('rejects a later failed check and truncated pages when auditing the current head', () => {
+    const check = {
+      name: 'check',
+      app: { id: 15368 },
+      head_sha: HEAD_1,
+      status: 'completed',
+      conclusion: 'success',
+    };
+    const first = Array.from({ length: 100 }, (_, i) => ({
+      ...check,
+      id: i + 1,
+    }));
+    const audit = (conclusion: string, total_count: number) => {
+      const pages: number[] = [];
+      const result = checkCurrentHead(HEAD_1, 'owner/site', (args) => {
+        const page = Number(
+          new URL(`https://api.github.com/${args[1]}`).searchParams.get(
+            'page',
+          ) ?? 1,
+        );
+        pages.push(page);
+        return {
+          total_count,
+          check_runs: page === 1 ? first : [{ ...check, id: 101, conclusion }],
+        };
+      });
+      expect(pages).toEqual([1, 2]);
+      return result;
+    };
+    expect(audit('success', 101)).toBe(true);
+    expect(audit('failure', 101)).toBe(false);
+    expect(audit('success', 102)).toBe(false);
   });
 
   it('looks up all undeployed commits beyond twenty and keeps missing lookup errors explicit', () => {
@@ -3215,19 +3328,17 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
         ...changes,
       });
     expect(check()).toEqual({ status: 'verified', reasons: [] });
-    for (const changes of [{ headSha: HEAD_2 }, { prNumber: 79 }]) {
-      expect(check(changes)).toEqual({
-        status: 'invalid',
-        reasons: [
-          '参照コメントの PR・head SHA・公開前必須結果が一致しません',
-          ...(changes.headSha
-            ? [
-                '参照 Actions run #9 の対象が一致しません (EVIDENCE_RUN_TARGET_MISMATCH)',
-              ]
-            : []),
-        ],
-      });
-    }
+    expect(check({ prNumber: 79 })).toEqual({
+      status: 'invalid',
+      reasons: ['参照コメントの PR・head SHA・公開前必須結果が一致しません'],
+    });
+    expect(check({ headSha: HEAD_2 })).toEqual({
+      status: 'invalid',
+      reasons: [
+        '参照コメント #issuecomment-8 の 3 行目に対象の head SHA を 40 桁で記入してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+        '参照 Actions run #9 の対象が一致しません (EVIDENCE_RUN_TARGET_MISMATCH)',
+      ],
+    });
   });
 
   it('includes undeployedCumulativeFiles in analyzeImpact and triggers X-04 when cumulative diff touches scripts/lib/', () => {
@@ -4088,7 +4199,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 101,
         sha: 'a'.repeat(40),
-        environment: 'sandbox-release-3207501',
+        environment: 'sandbox-step4-3224b27',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=2026-12-19T01:00:00Z ver=v1 dep=d1',
         latestStatusCreatedAt: '2026-12-19T01:00:01Z',
@@ -4103,7 +4214,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 102,
         sha: 'b'.repeat(40),
-        environment: 'sandbox-release-3207501',
+        environment: 'sandbox-step4-3224b27',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=not-a-timestamp ver=v2 dep=d2',
         latestStatusCreatedAt: '2026-12-19T02:00:01Z',
@@ -7334,7 +7445,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     expect(checkCommentBody(7404, held)).toEqual({
       status: 'invalid',
       reasons: [
-        '参照コメント #issuecomment-7404 の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+        '参照コメント #issuecomment-7404 の 7 行目の「公開前判定」が「公開可能」ではありません (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
       ],
     });
 
@@ -7702,6 +7813,19 @@ describe('canonical PR guide', () => {
     );
   });
 
+  it('does not warn about the instructions in a completed PR template', () => {
+    const template = readFileSync('.github/PULL_REQUEST_TEMPLATE.md', 'utf8');
+    const body = makeV3PrBody();
+    const guide = render(
+      template.replace(
+        /^### 差分検証メモ[\s\S]*?(?=^## )/m,
+        body.slice(body.indexOf('### 差分検証メモ')),
+      ),
+    );
+    expect(guide).toContain('| マージ後の自動配信見込み | 自動配信対象');
+    expect(guide).not.toContain('（表の外）');
+  });
+
   it('shows the line of a non-binding label outside the record', () => {
     const guide = render(
       makeV3PrBody({ extraBody: '| head SHA の一致 | 確認済み |' }),
@@ -7834,6 +7958,16 @@ describe('canonical PR guide', () => {
         }),
       ),
     ).toContain('| 記録状態 | 記録なし |');
+  });
+
+  it('distinguishes a shorthand issue reference from an ordinary numbered check', () => {
+    const bad = render(makeV3PrBody({ result: '観点 #3 を確認' }));
+    expect(bad).toContain('| 記録状態 | 書式の修正が必要 |');
+    expect(bad).toContain('#数字');
+    expect(bad).not.toContain('自動配信対象（');
+    const good = render(makeV3PrBody({ result: '観点 3 を確認' }));
+    expect(good).toContain('| 記録状態 | 有効な記録を確認済み |');
+    expect(good).toContain('| マージ後の自動配信見込み | 自動配信対象（');
   });
 
   it('names only verifiable targets when an evidence URL is invalid', () => {

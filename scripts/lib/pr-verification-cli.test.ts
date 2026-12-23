@@ -26,7 +26,7 @@ const prs = [firstBase, firstBase, secondBase].map((sha, index) => ({
 const deployment = {
   databaseId: 123,
   commitOid: live,
-  environment: 'sandbox-release-3207501',
+  environment: 'sandbox-step4-3224b27',
   payload: {
     schema: 'deploy-record-v2',
     deployMode: 'forward',
@@ -152,13 +152,13 @@ case "$2" in
         printf '%s\\n' '{"data":{"repository":{"pullRequest":${JSON.stringify(audit)}}}}' ;;
       *) echo '{"data":{"repository":{"deployments":{"pageInfo":{"hasNextPage":false},"nodes":${JSON.stringify([...otherDeployments, history])}}}}}' ;;
     esac ;;
-  */check-runs*) echo '{"check_runs":[{"id":1,"name":"check","head_sha":"${prs[0].head.sha}","app":{"id":15368},"status":"completed","conclusion":"success"}]}' ;;
+  */check-runs*) echo '{"total_count":1,"check_runs":[{"id":1,"name":"check","head_sha":"${prs[0].head.sha}","app":{"id":15368},"status":"completed","conclusion":"success"}]}' ;;
   *page=2) echo '[]' ;;
   */pulls\\?state=open*) printf '%s\\n' '${JSON.stringify(targets)}' ;;
   ${targets.map((pr) => `*/pulls/${pr.number}) printf '%s\\n' '${JSON.stringify(pr)}' ;;`).join('\n  ')}
   */comments*) echo '[]' ;;
-  */pulls/*/commits*) echo '[{"author":{"login":"dependabot[bot]","type":"Bot"},"committer":{"login":"web-flow"},"commit":{"verification":{"verified":true,"reason":"valid"}}}]' ;;
-  */pulls/3/files*) echo '[{"filename":".github/wrangler/package.json","status":"modified"}]' ;;
+  */pulls/*/commits*) echo '[{"sha":"${prs[2].head.sha}","author":{"login":"dependabot[bot]","type":"Bot"},"committer":{"login":"web-flow"},"commit":{"verification":{"verified":true,"reason":"valid"}}}]' ;;
+  */pulls/3/files*) echo '[{"filename":"tools/wrangler/package.json","status":"modified"}]' ;;
   */files*) echo '[{"filename":"README.md","status":"modified"}]' ;;
   */compare/${shared}...${firstBase})
     if [ "$MODE" = race-error ]; then echo 'gh: failed (HTTP 502)' >&2; exit 1; fi
@@ -237,7 +237,7 @@ describe('PR guide CLI', () => {
     latestStatus: { state: 'FAILURE' },
   };
   const invalidRecord =
-    '配信と停止確認に必要な sandbox-release-3207501 の配信記録が不正です';
+    '配信と停止確認に必要な sandbox-step4-3224b27 の配信記録が不正です';
   it.each([
     [
       'unknown schema',
@@ -249,7 +249,7 @@ describe('PR guide CLI', () => {
     [
       'duplicate ID',
       { databaseId: deployment.databaseId },
-      'sandbox-release-3207501 の配信記録が不正です（ID の重複または欠損）',
+      'sandbox-step4-3224b27 の配信記録が不正です（ID の重複または欠損）',
     ],
     [
       'missing status state',

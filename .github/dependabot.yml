@@ -18,7 +18,7 @@ updates:
           - '@e2e-dev/*'
   # 配信用 Wrangler の更新は手動確認対象。
   - package-ecosystem: npm
-    directory: /.github/wrangler
+    directory: /tools/wrangler
     schedule:
       interval: monthly
     cooldown:

@@ -57,6 +57,7 @@ function makePr(overrides: Partial<DependabotPrMeta> = {}): DependabotPrMeta {
     headRepoFullName: REPO,
     user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
     commitsCount: 1,
+    headSha: SHA_1,
     ...overrides,
   };
 }
@@ -566,13 +567,13 @@ describe('npm updates and peer resolution', () => {
     }
   });
 
-  it('rejects .github/wrangler/ updates as manual review while distinguishing sibling directories', () => {
+  it('rejects tools/wrangler/ updates as manual review while distinguishing sibling directories', () => {
     const fixture = makeAstroPatchFixture();
 
     for (const changedFiles of [
-      ['.github/wrangler/package.json', '.github/wrangler/pnpm-lock.yaml'],
-      ['.github/wrangler'],
-      ['package.json', '.github/wrangler/package.json'],
+      ['tools/wrangler/package.json', 'tools/wrangler/pnpm-lock.yaml'],
+      ['tools/wrangler'],
+      ['package.json', 'tools/wrangler/package.json'],
     ]) {
       const policy = evaluateDependabotPolicy({
         pr: makePr(),
@@ -584,7 +585,7 @@ describe('npm updates and peer resolution', () => {
       expect(policy).toEqual({
         eligible: false,
         reasonCode: 'DEPLOY_WRANGLER_DIR_CHANGED',
-        message: '配信用 Wrangler (.github/wrangler/) の更新は手動確認対象です',
+        message: '配信用 Wrangler (tools/wrangler/) の更新は手動確認対象です',
         ecosystem: 'npm',
         updatedPackages: [],
         syncedPackages: [],
@@ -595,7 +596,7 @@ describe('npm updates and peer resolution', () => {
     const sibling = evaluateDependabotPolicy({
       pr: makePr(),
       commits: [makeCommit()],
-      changedFiles: ['.github/wrangler-other/package.json'],
+      changedFiles: ['tools/wrangler-other/package.json'],
       repoFullName: REPO,
       ecosystemData: fixture,
     });
@@ -1164,6 +1165,7 @@ describe('npm updates and peer resolution', () => {
       { type: 'directory', directory: '../evil' },
       { integrity: 'md5-AAAAAAAAAAAAAAAAAAAAAA==' },
       { integrity: 'sha512-not valid base64!' },
+      { integrity: [INTEGRITY_ASTRO_2] },
       {},
     ];
     for (const resolution of badResolutions) {
@@ -1880,25 +1882,31 @@ describe('GitHub Actions diff evaluation', () => {
     ).toEqual([]);
   });
 
-  it.each(['|2', '>+2', '|2-', '&script |2', '!!str >2+'])(
-    'rejects Action-like edits inside the %s block scalar',
-    (header) => {
-      const base = [
-        'jobs:',
-        '  check:',
-        '    steps:',
-        `      - run: ${header}`,
-        `          uses: actions/checkout@${SHA_1} # v7.0.1`,
-      ].join('\n');
-      const head = base.replace(`${SHA_1} # v7.0.1`, `${SHA_2} # v7.0.2`);
-      expect(
-        evaluateGithubActionsDiff({
-          files: makeWorkflowFiles('.github/workflows/ci.yml', base, head),
-          resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
-        }),
-      ).toMatchObject({ ok: false, code: 'UNALLOWED_WORKFLOW_EDIT' });
-    },
-  );
+  it.each([
+    '|2',
+    '>+2',
+    '|2-',
+    '&script |2',
+    '&script  |2',
+    '|+',
+    '|-   # inline comment',
+    '!!str >2+',
+  ])('rejects Action-like edits inside the %s block scalar', (header) => {
+    const base = [
+      'jobs:',
+      '  check:',
+      '    steps:',
+      `      - run: ${header}`,
+      `          uses: actions/checkout@${SHA_1} # v7.0.1`,
+    ].join('\n');
+    const head = base.replace(`${SHA_1} # v7.0.1`, `${SHA_2} # v7.0.2`);
+    expect(
+      evaluateGithubActionsDiff({
+        files: makeWorkflowFiles('.github/workflows/ci.yml', base, head),
+        resolvedTagShas: { 'actions/checkout@v7.0.2': SHA_2 },
+      }),
+    ).toMatchObject({ ok: false, code: 'UNALLOWED_WORKFLOW_EDIT' });
+  });
 
   it('rejects Action-like edits inside a sequence block scalar', () => {
     const base = [
@@ -2365,7 +2373,7 @@ describe('evaluateDependabotPolicy security gates', () => {
         {
           pr: makePr({ state: 'closed', merged: true }),
           commits: [makeCommit()],
-          changedFiles: ['.github/wrangler/package.json'],
+          changedFiles: ['tools/wrangler/package.json'],
           repoFullName: REPO,
           ecosystemData: fixture,
           allowMerged: true,
@@ -2410,7 +2418,11 @@ describe('evaluateDependabotPolicy security gates', () => {
 
     const exact250 = evaluateDependabotPolicy({
       pr: makePr({ commitsCount: 250 }),
-      commits: Array.from({ length: 250 }, () => makeCommit()),
+      commits: Array.from({ length: 250 }, (_, i) =>
+        makeCommit({
+          sha: i === 249 ? SHA_1 : i.toString(16).padStart(40, '0'),
+        }),
+      ),
       changedFiles: ['package.json', 'pnpm-lock.yaml'],
       repoFullName: REPO,
       ecosystemData: fixture,

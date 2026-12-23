@@ -140,6 +140,9 @@ describe('workflow contracts', () => {
     const events = new Set(
       audited.flatMap((file) => Object.keys(getTriggers(loadWorkflow(file)))),
     );
+    expect(docs).toContain(
+      `対象の ${audited.length} ファイルと除外なし、${events.size} イベントの一致`,
+    );
     expect(policy.rules).toHaveLength(1);
     expect(policy.rules[0].type).toBe('restrict_action_events');
     expect(policy.rules[0].parameters.allowed_events.sort()).toEqual(
@@ -291,7 +294,7 @@ describe('workflow contracts', () => {
         deployStepId,
       ]);
       expect(scriptSteps?.[0].run?.trim()).toBe(
-        'set -euo pipefail\npnpm --dir .gate/.github/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile',
+        'set -euo pipefail\npnpm --dir .gate/tools/wrangler install --frozen-lockfile --ignore-scripts --ignore-pnpmfile',
       );
       expect(scriptSteps?.[0]['working-directory']).toBeUndefined();
       const execute = scriptSteps?.[1];
@@ -633,6 +636,10 @@ describe('workflow contracts', () => {
         cooldown?: unknown;
       }>;
     };
+    const pkg = JSON.parse(
+      readFileSync('tools/wrangler/package.json', 'utf-8'),
+    );
+    expect(pkg.devDependencies.wrangler).toMatch(/^\d+\.\d+\.\d+$/);
     expect(config.updates).toHaveLength(3);
     expect(
       config.updates.map((update) => [
@@ -643,7 +650,7 @@ describe('workflow contracts', () => {
     ).toEqual(
       expect.arrayContaining([
         ['github-actions', '/', { 'default-days': 7 }],
-        ['npm', '/.github/wrangler', { 'default-days': 7 }],
+        ['npm', '/tools/wrangler', { 'default-days': 7 }],
         ['npm', '/', undefined],
       ]),
     );
@@ -794,15 +801,15 @@ describe('workflow contracts', () => {
     expect(checkAllIf).toContain("inputs.pr_number == ''");
   });
 
-  it('deploy-production-manual.yml triggers notify-post-deploy on both success and success_live_unverified outcomes', () => {
+  it('notifies after successful manual operations even when the build was skipped', () => {
     const wf = loadWorkflow('deploy-production-manual.yml');
-    const notifyIf = String(wf.jobs['notify-post-deploy'].if ?? '');
-
-    expect(notifyIf).toContain("needs.deploy.result == 'success'");
-    expect(notifyIf).toContain("needs.deploy.outputs.outcome == 'success'");
-    expect(notifyIf).toContain(
-      "needs.deploy.outputs.outcome == 'success_live_unverified'",
+    const notify = wf.jobs['notify-post-deploy'];
+    expect(notify.needs).toBe('deploy');
+    expect(String(notify.if).replace(/\s+/g, ' ').trim()).toBe(
+      "!cancelled() && needs.deploy.result == 'success' && " +
+        "(needs.deploy.outputs.outcome == 'success' || " +
+        "needs.deploy.outputs.outcome == 'success_live_unverified') && " +
+        "inputs.mode != 'seed-baseline'",
     );
-    expect(notifyIf).toContain("inputs.mode != 'seed-baseline'");
   });
 });

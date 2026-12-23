@@ -313,6 +313,16 @@ describe('checkLivePausedStatus', () => {
     ['malformed body', '{', denied],
     ['missing message', '{"status":"403"}', denied],
     [
+      'missing status and diagnostic',
+      JSON.stringify({ message: forbidden }),
+      '',
+    ],
+    [
+      'conflicting status in response',
+      JSON.stringify({ message: forbidden, status: 500 }),
+      denied,
+    ],
+    [
       'rate limit in JSON',
       '{"status":"403","message":"API rate limit exceeded"}',
       denied,
@@ -467,7 +477,14 @@ describe('ensureAutoMergeDisabled', () => {
         }
         if (joined.includes('ReadDependabotAutoMergeState')) {
           calls.push('read-back');
-          expect(joined).toContain('prNumber=101');
+          expect(args.slice(4)).toEqual([
+            '-f',
+            'owner=rymetry',
+            '-f',
+            'name=e2e-zero-to-hero',
+            '-F',
+            'prNumber=101',
+          ]);
           return {
             data: {
               repository: {
@@ -537,6 +554,42 @@ describe('ensureAutoMergeDisabled', () => {
               },
       }),
     ).toThrow(/PR #101.*read-back.*識別情報/);
+  });
+
+  it.each([
+    ['mutation', 'disablePullRequestAutoMerge failed: denied'],
+    [
+      'read-back',
+      'PR #101 の autoMergeRequest read-back に失敗しました: denied',
+    ],
+  ])('rejects partial GraphQL data on %s', (failure, expected) => {
+    const calls: string[] = [];
+    expect(() =>
+      ensureAutoMergeDisabled({
+        repo: REPO,
+        prNumber: 101,
+        nodeId: PR_NODE_ID,
+        ghJson: (args) => {
+          const operation = args
+            .join(' ')
+            .includes('disablePullRequestAutoMerge')
+            ? 'mutation'
+            : 'read-back';
+          calls.push(operation);
+          return {
+            errors: operation === failure ? [{ message: 'denied' }] : [],
+            data: {
+              repository: {
+                pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+              },
+            },
+          };
+        },
+      }),
+    ).toThrow(expected);
+    expect(calls).toEqual(
+      failure === 'mutation' ? ['mutation'] : ['mutation', 'read-back'],
+    );
   });
 
   it('succeeds idempotently when mutation reports auto-merge is not enabled and read-back confirms null', () => {
@@ -668,14 +721,18 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
   );
 
   it.each([
-    ['initial', 1],
-    ['pre-enable', 2],
-    ['post-approval', 3],
-    ['post-enable', 3],
-    ['pre-merge', 3],
+    ['initial', 1, true],
+    ['pre-enable', 2, true],
+    ['pre-enable', 2, false],
+    ['post-approval', 3, true],
+    ['post-approval', 3, false],
+    ['post-enable', 3, true],
+    ['post-enable', 3, false],
+    ['pre-merge', 3, true],
+    ['pre-merge', 3, false],
   ] as const)(
-    'preserves the pause failure when the subsequent API call also fails at %s',
-    (phase, failure) => {
+    'reports the pause failure at %s (pause checks=%i, cleanup fails=%j)',
+    (phase, failure, cleanupFails) => {
       let checks = 0;
       const events: string[] = [];
       const summary: string[] = [];
@@ -732,6 +789,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
               };
             if (path.includes('/check-runs'))
               return {
+                total_count: 1,
                 check_runs: [
                   {
                     id: 9001,
@@ -743,16 +801,30 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
                   },
                 ],
               };
-            if (
-              query.includes('ReadDependabotPrLightweightMeta') ||
-              query.includes('disablePullRequestAutoMerge')
-            ) {
-              events.push(
-                query.includes('disablePullRequestAutoMerge')
-                  ? 'disable'
-                  : 'read',
-              );
+            if (query.includes('ReadDependabotPrLightweightMeta')) {
+              events.push('read');
               throw makeHttpError(503, 'Service Unavailable');
+            }
+            if (query.includes('disablePullRequestAutoMerge')) {
+              events.push('disable');
+              if (cleanupFails) throw makeHttpError(503, 'Service Unavailable');
+              return {
+                data: {
+                  disablePullRequestAutoMerge: {
+                    pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+                  },
+                },
+              };
+            }
+            if (query.includes('ReadDependabotAutoMergeState')) {
+              events.push('read-back');
+              return {
+                data: {
+                  repository: {
+                    pullRequest: { id: PR_NODE_ID, autoMergeRequest: null },
+                  },
+                },
+              };
             }
             throw new Error(`Unexpected request: ${query}`);
           },
@@ -763,10 +835,12 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           warn: (...args) => events.push(args.join(' ')),
           appendStepSummary: (lines) => summary.push(...lines),
         }),
-      ).toThrow(/503/);
+      ).toThrow(cleanupFails ? /503/ : /PAUSE_STATUS_UNKNOWN.*502/);
       expect(events).toEqual([
         expect.stringContaining('PAUSE_STATUS_UNKNOWN'),
-        phase === 'initial' ? 'read' : 'disable',
+        ...(phase === 'initial' ? ['read'] : []),
+        ...(phase !== 'initial' ? ['disable'] : []),
+        ...(!cleanupFails ? ['read-back'] : []),
       ]);
       expect(events[0]).toContain('502');
       expect(events[0]).toContain('PR #101');
@@ -776,10 +850,14 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
       expect(report).toContain(phase);
       expect(report).toContain('PAUSE_STATUS_UNKNOWN');
       expect(report).toContain('HTTP 502');
-      expect(report).toContain(
-        '自動マージ予約の解除を確認できませんでした（HTTP 503）',
-      );
-      expect(report).not.toContain('解除済み');
+      if (cleanupFails) {
+        expect(report).toContain(
+          '自動マージ予約の解除を確認できませんでした（HTTP 503）',
+        );
+        expect(report).not.toContain('解除済み');
+      } else {
+        expect(report).toContain('解除済み');
+      }
     },
   );
 
@@ -1491,6 +1569,12 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
         }
         if (joined.includes('enablePullRequestAutoMerge')) {
           calls.push('enable');
+          expect(args.slice(4)).toEqual([
+            '-f',
+            'pullRequestId=PR_RACE_104',
+            '-f',
+            `expectedHeadOid=${HEAD_SHA}`,
+          ]);
           return {
             data: {
               enablePullRequestAutoMerge: {
@@ -1591,6 +1675,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
         }
         if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
           return {
+            total_count: 1,
             check_runs: [
               {
                 id: 9001,
@@ -1620,90 +1705,113 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
     expect(sent).toEqual([]);
   });
 
-  it('merges via direct squash on clean-status fallback when livePr.base.ref is main and checks are green', () => {
-    const sent: Array<{ method: string; path: string; payload: unknown }> = [];
+  it.each([9010, undefined, 0, -1, 2.5, '9010'])(
+    'checks the required CI ID %j before direct squash on clean status',
+    (id) => {
+      const sent: Array<{ method: string; path: string; payload: unknown }> =
+        [];
 
-    const result = runDependabotAutoMerge({
-      argv: [],
-      env: {
-        GH_REPO: REPO,
-        PR_NUMBER: '107',
-      },
-      fetchLiveDependabotPrContext: () =>
-        makeDependabotNpmContext({ prNumber: 107, autoMerge: null }),
-      ghJson: (args) => {
-        const joined = args.join(' ');
-        if (args[1]?.includes('/workflows/')) return { state: 'active' };
-        if (args[1]?.includes('/variables/DEPENDABOT_AUTO_MERGE_PAUSED')) {
-          throw makeHttpError(404, 'Not Found');
-        }
-        if (args[1]?.includes('/pulls/107/reviews')) {
-          return [
-            {
-              user: { login: 'github-actions[bot]' },
-              commit_id: HEAD_SHA,
-              state: 'APPROVED',
-            },
-          ];
-        }
-        if (joined.includes('enablePullRequestAutoMerge')) {
-          return {
-            errors: [{ message: 'Pull request is in clean status' }],
-          };
-        }
-        if (args[1] === `repos/${REPO}/pulls/107`) {
-          return {
-            state: 'open',
-            merged: false,
-            draft: false,
-            base: { ref: 'main' },
-            head: { sha: HEAD_SHA },
-            user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
-            auto_merge: null,
-          };
-        }
-        if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
-          return {
-            check_runs: [
+      const result = runDependabotAutoMerge({
+        argv: [],
+        env: {
+          GH_REPO: REPO,
+          PR_NUMBER: '107',
+        },
+        fetchLiveDependabotPrContext: () =>
+          makeDependabotNpmContext({ prNumber: 107, autoMerge: null }),
+        ghJson: (args) => {
+          const joined = args.join(' ');
+          if (args[1]?.includes('/workflows/')) return { state: 'active' };
+          if (args[1]?.includes('/variables/DEPENDABOT_AUTO_MERGE_PAUSED')) {
+            throw makeHttpError(404, 'Not Found');
+          }
+          if (args[1]?.includes('/pulls/107/reviews')) {
+            return [
               {
-                id: 9010,
-                name: DEFAULT_REQUIRED_CHECK_NAME,
-                app: { id: GITHUB_ACTIONS_APP_ID },
-                head_sha: HEAD_SHA,
-                status: 'completed',
-                conclusion: 'success',
+                user: { login: 'github-actions[bot]' },
+                commit_id: HEAD_SHA,
+                state: 'APPROVED',
               },
-            ],
-          };
-        }
-        throw new Error(`Unexpected ghJson: ${joined}`);
-      },
-      ghSend: (method, path, payload) => {
-        sent.push({ method, path, payload });
-        return {};
-      },
-      appendStepSummary: () => {},
-      log: () => {},
-    });
+            ];
+          }
+          if (joined.includes('enablePullRequestAutoMerge')) {
+            return {
+              errors: [{ message: 'Pull request is in clean status' }],
+            };
+          }
+          if (args[1] === `repos/${REPO}/pulls/107`) {
+            return {
+              state: 'open',
+              merged: false,
+              draft: false,
+              base: { ref: 'main' },
+              head: { sha: HEAD_SHA },
+              user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
+              auto_merge: null,
+            };
+          }
+          if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
+            return {
+              total_count: 1,
+              check_runs: [
+                {
+                  id,
+                  name: DEFAULT_REQUIRED_CHECK_NAME,
+                  app: { id: GITHUB_ACTIONS_APP_ID },
+                  head_sha: HEAD_SHA,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ],
+            };
+          }
+          throw new Error(`Unexpected ghJson: ${joined}`);
+        },
+        ghSend: (method, path, payload) => {
+          sent.push({ method, path, payload });
+          return {};
+        },
+        appendStepSummary: () => {},
+        log: () => {},
+      });
 
-    expect(result.action).toBe('merged');
-    expect(sent).toEqual([
-      {
-        method: 'PUT',
-        path: `repos/${REPO}/pulls/107/merge`,
-        payload: { sha: HEAD_SHA, merge_method: 'squash' },
-      },
-    ]);
-  });
+      if (id !== 9010) {
+        expect(result.action).toBe('aborted_checks_not_green');
+        expect(sent).toEqual([]);
+        return;
+      }
+      expect(result.action).toBe('merged');
+      expect(sent).toEqual([
+        {
+          method: 'PUT',
+          path: `repos/${REPO}/pulls/107/merge`,
+          payload: { sha: HEAD_SHA, merge_method: 'squash' },
+        },
+      ]);
+    },
+  );
 
-  it('aborts with aborted_pr_changed before PUT /merge when livePr.base.ref changes to release or is undefined', () => {
+  it('aborts before PUT /merge if the live PR state, draft, base, or head changed', () => {
     const cases: Array<{
       label: string;
-      base: { ref?: string } | undefined;
+      overrides: Record<string, unknown>;
     }> = [
-      { label: 'base.ref changed to release', base: { ref: 'release' } },
-      { label: 'base.ref is undefined', base: { ref: undefined } },
-      { label: 'base object is missing', base: undefined },
+      {
+        label: 'base.ref changed to release',
+        overrides: { base: { ref: 'release' } },
+      },
+      {
+        label: 'base.ref is undefined',
+        overrides: { base: { ref: undefined } },
+      },
+      { label: 'base object is missing', overrides: { base: undefined } },
+      { label: 'PR closed', overrides: { state: 'closed' } },
+      { label: 'PR reports merged=true', overrides: { merged: true } },
+      { label: 'PR converted to draft', overrides: { draft: true } },
+      {
+        label: 'head SHA changed',
+        overrides: { head: { sha: 'c'.repeat(40) } },
+      },
     ];
 
     for (const testCase of cases) {
@@ -1743,15 +1851,16 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
               state: 'open',
               merged: false,
               draft: false,
-              base: testCase.base,
+              base: { ref: 'main' },
               head: { sha: HEAD_SHA },
               user: { login: DEPENDABOT_LOGIN, type: 'Bot' },
               auto_merge: null,
+              ...testCase.overrides,
             };
           }
           if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
             checkRunsCalled = true;
-            return { check_runs: [] };
+            return { total_count: 0, check_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -1842,6 +1951,7 @@ describe('runDependabotAutoMerge: stale auto-merge disabling and mid-run pause r
           if (args[1]?.includes(`/commits/${HEAD_SHA}/check-runs`)) {
             checkRunsCalled = true;
             return {
+              total_count: 1,
               check_runs: [
                 {
                   id: 9011,
@@ -2036,9 +2146,14 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
 
   it.each([
     {
+      name: 'missing count',
+      pages: [{ workflow_runs: [] }],
+      error: /total_count/,
+    },
+    {
       name: 'short page',
       pages: [{ total_count: 1, workflow_runs: [] }],
-      error: /total_count/,
+      error: /total_count.*page=1.*expected=1.*actual=0.*attempt=3\/3/,
     },
     {
       name: 'overfilled count',
@@ -2091,6 +2206,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
   ])('rejects incomplete Actions run list: $name', ({ pages, error }) => {
     const outputs: Record<string, string> = {};
     const summary: string[] = [];
+    const warnings: string[] = [];
     expect(() =>
       runDependabotAutoMerge({
         argv: ['--emergency-stop'],
@@ -2115,7 +2231,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (url.includes('status=in_progress')) {
             const page = Number(url.match(/&page=(\d+)$/)?.[1]);
-            return pages[page - 1] ?? { workflow_runs: [] };
+            return pages[page - 1];
           }
           if (url.includes('runs?status='))
             return { total_count: 0, workflow_runs: [] };
@@ -2123,13 +2239,14 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
         },
         writeOutputs: (out) => Object.assign(outputs, out),
         appendStepSummary: (lines) => summary.push(...lines),
-        warn: () => {},
+        warn: (line) => warnings.push(String(line)),
         log: () => {},
       }),
     ).toThrow(/stopStatus=STOP_INDETERMINATE/);
     expect(outputs.stop_status).toBe('STOP_INDETERMINATE');
     expect(outputs.other_active_runs_count).toBe('unknown');
     expect(summary.join('\n')).toMatch(error);
+    expect(warnings.join('\n')).toMatch(error);
   });
 
   it('sweeps only genuine Dependabot PRs across pages, enforces strict live-disable -> pre-sweep runs -> sweep -> post-sweep runs -> read-back -> final live-disable order, and confirms stop excluding self run', () => {
@@ -2140,6 +2257,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
     const summary: string[] = [];
     const warnings: string[] = [];
     let listCalls = 0;
+    const listRequests: string[][] = [];
 
     const result = runDependabotAutoMerge({
       argv: ['--emergency-stop'],
@@ -2164,6 +2282,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           throw makeHttpError(403, 'Resource not accessible by integration');
         }
         if (joined.includes('ListOpenPullRequestsAutoMerge')) {
+          listRequests.push(args);
           const hasCursor = joined.includes('cursor=CUR_2');
           if (!hasCursor) {
             listCalls += 1;
@@ -2302,6 +2421,20 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
     });
 
     expect(disabledNodes).toEqual(['PR_DEP_11', 'PR_DEP_13']);
+    const firstPage = [
+      'api',
+      'graphql',
+      '-f',
+      expect.stringMatching(
+        /query=.*pullRequests\(states: \[OPEN\], first: 100, after: \$cursor\)/s,
+      ),
+      '-f',
+      'owner=rymetry',
+      '-f',
+      'name=e2e-zero-to-hero',
+    ];
+    const nextPage = [...firstPage, '-f', 'cursor=CUR_2'];
+    expect(listRequests).toEqual([firstPage, nextPage, firstPage, nextPage]);
     expect(scannedRunStatuses).toEqual([
       'in_progress',
       'queued',
@@ -2437,7 +2570,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2505,7 +2638,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2552,7 +2685,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2598,7 +2731,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2645,7 +2778,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2693,7 +2826,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -2752,17 +2885,16 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
               // Run #901 enabled auto-merge on PR #99 and finished before the post-sweep active-run check.
               inFlightRun901Active = false;
             }
-            return {
-              workflow_runs: inFlightRun901Active
-                ? [
-                    { id: 777, status: 'in_progress' },
-                    { id: 901, status: 'in_progress' },
-                  ]
-                : [{ id: 777, status: 'in_progress' }],
-            };
+            const runs = inFlightRun901Active
+              ? [
+                  { id: 777, status: 'in_progress' },
+                  { id: 901, status: 'in_progress' },
+                ]
+              : [{ id: 777, status: 'in_progress' }];
+            return { total_count: runs.length, workflow_runs: runs };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             if (!initialSweepDone) {
@@ -2854,16 +2986,20 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             if (!preSweepChecked) {
               preSweepChecked = true;
               return {
+                total_count: 2,
                 workflow_runs: [
                   { id: 777, status: 'in_progress' },
                   { id: 902, status: 'in_progress' },
                 ],
               };
             }
-            return { workflow_runs: [{ id: 777, status: 'in_progress' }] };
+            return {
+              total_count: 1,
+              workflow_runs: [{ id: 777, status: 'in_progress' }],
+            };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -2915,10 +3051,10 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=requested')) {
             runScans += 1;
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             // Only visible after the 2nd active-run scan (post-sweep check) completes!
@@ -2988,13 +3124,12 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=queued')) {
             queuedScans += 1;
-            return {
-              workflow_runs:
-                queuedScans === 1 ? [] : [{ id: 903, status: 'queued' }],
-            };
+            const runs =
+              queuedScans === 1 ? [] : [{ id: 903, status: 'queued' }];
+            return { total_count: runs.length, workflow_runs: runs };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3045,7 +3180,8 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 throw makeHttpError(503, 'Service Unavailable');
               return { value: 'true' };
             }
-            if (args[1]?.includes('runs?status=')) return { workflow_runs: [] };
+            if (args[1]?.includes('runs?status='))
+              return { total_count: 0, workflow_runs: [] };
             if (args.join(' ').includes('ListOpenPullRequestsAutoMerge'))
               return {
                 data: {
@@ -3141,6 +3277,10 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
     'final-prs',
     'final-null-node',
     'final-no-reservation-field',
+    'final-graphql-errors',
+    'final-missing-cursor',
+    'final-unsafe-number',
+    'final-missing-author',
   ] as const)(
     'continues possible emergency-stop checks after %s fails without exposing the error',
     (failure) => {
@@ -3183,9 +3323,10 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 (failure === 'after-runs' && runScans === 2)
               )
                 throw new Error(secret);
-              return { workflow_runs: [] };
+              return { total_count: 0, workflow_runs: [] };
             }
-            if (args[1]?.includes('runs?status=')) return { workflow_runs: [] };
+            if (args[1]?.includes('runs?status='))
+              return { total_count: 0, workflow_runs: [] };
             if (joined.includes('ListOpenPullRequestsAutoMerge')) {
               prScans += 1;
               if (
@@ -3193,18 +3334,30 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 (failure === 'final-prs' && prScans === 2)
               )
                 throw new Error(secret);
+              const invalidNodes: Record<string, unknown[]> = {
+                'final-null-node': [null],
+                'final-no-reservation-field': [
+                  { id: node.id, number: 10, author: node.author },
+                ],
+                'final-unsafe-number': [
+                  { ...node, number: Number.MAX_SAFE_INTEGER + 1 },
+                ],
+                'final-missing-author': [{ ...node, author: null }],
+              };
               return {
+                errors:
+                  disabled && failure === 'final-graphql-errors'
+                    ? [{ message: secret }]
+                    : [],
                 data: {
                   repository: {
                     pullRequests: {
-                      pageInfo: { hasNextPage: false, endCursor: null },
-                      nodes: !disabled
-                        ? [node]
-                        : failure === 'final-null-node'
-                          ? [null]
-                          : failure === 'final-no-reservation-field'
-                            ? [{ id: node.id, number: 10, author: node.author }]
-                            : [],
+                      pageInfo: {
+                        hasNextPage:
+                          disabled && failure === 'final-missing-cursor',
+                        endCursor: null,
+                      },
+                      nodes: disabled ? (invalidNodes[failure] ?? []) : [node],
                     },
                   },
                 },
@@ -3391,7 +3544,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(403, 'Resource not accessible by integration');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3450,7 +3603,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(403, 'Resource not accessible by integration');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3506,7 +3659,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(403, 'Resource not accessible by integration');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           if (joined.includes('ListOpenPullRequestsAutoMerge')) {
             return {
@@ -3655,7 +3808,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -3737,7 +3890,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             throw makeHttpError(502, 'Bad Gateway on PR #10');
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -3793,6 +3946,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             }
             if (args[1]?.includes(`status=${activeStatus}`)) {
               return {
+                total_count: 2,
                 workflow_runs: [
                   { id: 777, status: activeStatus }, // self run must be excluded
                   { id: 901, status: activeStatus },
@@ -3800,7 +3954,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
               };
             }
             if (args[1]?.includes('runs?status=')) {
-              return { workflow_runs: [] };
+              return { total_count: 0, workflow_runs: [] };
             }
             throw new Error(`Unexpected ghJson: ${joined}`);
           },
@@ -3850,6 +4004,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=in_progress')) {
             return {
+              total_count: 2,
               workflow_runs: [
                 { id: 777, status: 'in_progress' },
                 { id: 888, status: 'in_progress' },
@@ -3858,21 +4013,24 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=queued')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 888, status: 'queued' }],
             };
           }
           if (args[1]?.includes('status=pending')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 902, status: 'pending' }],
             };
           }
           if (args[1]?.includes('status=waiting')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 902, status: 'waiting' }],
             };
           }
           if (args[1]?.includes('status=requested')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -3924,16 +4082,18 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           }
           if (args[1]?.includes('status=in_progress')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 777, status: 'in_progress' }],
             };
           }
           if (args[1]?.includes('status=queued')) {
             return {
+              total_count: 1,
               workflow_runs: [{ id: 888, status: 'queued' }],
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -3998,7 +4158,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -4044,7 +4204,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
             };
           }
           if (args[1]?.includes('runs?status=')) {
-            return { workflow_runs: [] };
+            return { total_count: 0, workflow_runs: [] };
           }
           throw new Error(`Unexpected ghJson: ${joined}`);
         },
@@ -4110,7 +4270,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
                 };
               }
               if (args[1]?.includes('runs?status=')) {
-                return { workflow_runs: [] };
+                return { total_count: 0, workflow_runs: [] };
               }
               throw new Error(`Unexpected ghJson: ${joined}`);
             },
@@ -4159,6 +4319,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
         }
         if (args[1]?.includes('status=in_progress')) {
           return {
+            total_count: 2,
             workflow_runs: [
               { id: 777, status: 'in_progress' },
               { id: 888, status: 'in_progress' },
@@ -4166,7 +4327,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           };
         }
         if (args[1]?.includes('runs?status=')) {
-          return { workflow_runs: [] };
+          return { total_count: 0, workflow_runs: [] };
         }
         if (joined.includes('ListOpenPullRequestsAutoMerge')) {
           return {
@@ -4291,10 +4452,13 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
           throw makeHttpError(403, 'Resource not accessible by integration');
         }
         if (args[1]?.includes('status=in_progress')) {
-          return { workflow_runs: [{ id: 777, status: 'in_progress' }] };
+          return {
+            total_count: 1,
+            workflow_runs: [{ id: 777, status: 'in_progress' }],
+          };
         }
         if (args[1]?.includes('runs?status=')) {
-          return { workflow_runs: [] };
+          return { total_count: 0, workflow_runs: [] };
         }
         if (joined.includes('ListOpenPullRequestsAutoMerge')) {
           return {

@@ -5,44 +5,54 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  classifyDependabotFiles,
   collectUpdatedActionTagRefs,
-  DEPENDABOT_LOGIN,
   detectUpdatedNpmPackages,
   evaluateDependabotPolicy,
+  isDependabotRestAuthor,
 } from './lib/dependabot-policy.mjs';
+import { isSha40 } from './lib/release-shared.mjs';
 import { parseYamlSafe } from './yaml-safe.mjs';
 
 const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
-const MAX_COMMIT_PAGES = 3;
-const MAX_FILE_PAGES = 3;
+const MAX_COMMITS = 250;
 const MAX_CHANGED_FILES_UNTRUNCATED = 300;
 const MAX_TAG_PEEL_HOPS = 5;
-const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/;
-const WORKFLOW_FILE_PATTERN = /^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/;
 const REPO_PATTERN = /^[^/\s]+\/[^/\s]+$/;
 
-/** @param {string[]} args */
-function ghJson(args) {
+/**
+ * @param {string[]} args
+ * @param {string} [input]
+ */
+export function ghJson(args, input) {
   return JSON.parse(
     execFileSync('gh', args, {
       encoding: 'utf8',
       maxBuffer: MAX_BUFFER_BYTES,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      input,
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     }),
   );
 }
 
-/** @param {unknown} error */
-function isNotFoundError(error) {
-  if (!error || typeof error !== 'object') return false;
-  const stderr =
-    'stderr' in error && typeof error.stderr === 'string' ? error.stderr : '';
-  const message =
-    'message' in error && typeof error.message === 'string'
-      ? error.message
-      : '';
-  const combined = `${stderr}\n${message}`;
-  return combined.includes('HTTP 404') || combined.includes('404 Not Found');
+/** @param {unknown} value */
+function stringOrEmpty(value) {
+  return typeof value === 'string' ? value : '';
+}
+
+/** @param {string} path */
+function fetchOptionalResource(path) {
+  try {
+    return ghJson(['api', path]);
+  } catch (error) {
+    const message = [
+      stringOrEmpty(error?.stderr),
+      stringOrEmpty(error?.message),
+    ].join('\n');
+    if (message.includes('HTTP 404') || message.includes('404 Not Found'))
+      return null;
+    throw error;
+  }
 }
 
 /**
@@ -56,17 +66,9 @@ function fetchFileAtRef(repo, filePath, ref) {
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');
-  let response;
-  try {
-    response = ghJson([
-      'api',
-      `repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
-    ]);
-  } catch (error) {
-    if (isNotFoundError(error)) return null;
-    throw error;
-  }
-
+  const response = fetchOptionalResource(
+    `repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+  );
   if (Array.isArray(response) || response?.type !== 'file') {
     return null;
   }
@@ -77,7 +79,7 @@ function fetchFileAtRef(repo, filePath, ref) {
   ) {
     return Buffer.from(response.content, 'base64').toString('utf8');
   }
-  if (typeof response.sha === 'string' && FULL_SHA_PATTERN.test(response.sha)) {
+  if (isSha40(response.sha)) {
     const blob = ghJson(['api', `repos/${repo}/git/blobs/${response.sha}`]);
     if (blob?.encoding === 'base64' && typeof blob.content === 'string') {
       return Buffer.from(blob.content, 'base64').toString('utf8');
@@ -93,17 +95,9 @@ function fetchFileAtRef(repo, filePath, ref) {
  * @returns {string | null}
  */
 function resolveGithubTagCommitSha(actionRepo, tag) {
-  let refData;
-  try {
-    refData = ghJson([
-      'api',
-      `repos/${actionRepo}/git/ref/tags/${encodeURIComponent(tag)}`,
-    ]);
-  } catch (error) {
-    if (isNotFoundError(error)) return null;
-    throw error;
-  }
-
+  const refData = fetchOptionalResource(
+    `repos/${actionRepo}/git/ref/tags/${encodeURIComponent(tag)}`,
+  );
   // GitHub API は完全一致するタグがない場合に前方一致の配列を返すことがあるため完全一致を要求する。
   if (Array.isArray(refData) || refData?.ref !== `refs/tags/${tag}`) {
     return null;
@@ -112,123 +106,81 @@ function resolveGithubTagCommitSha(actionRepo, tag) {
   let obj = refData.object;
   for (
     let hop = 0;
-    hop < MAX_TAG_PEEL_HOPS &&
-    obj?.type === 'tag' &&
-    typeof obj.sha === 'string' &&
-    FULL_SHA_PATTERN.test(obj.sha);
+    hop < MAX_TAG_PEEL_HOPS && obj?.type === 'tag' && isSha40(obj.sha);
     hop += 1
   ) {
     const tagObj = ghJson(['api', `repos/${actionRepo}/git/tags/${obj.sha}`]);
     obj = tagObj?.object;
   }
 
-  if (
-    obj?.type === 'commit' &&
-    typeof obj.sha === 'string' &&
-    FULL_SHA_PATTERN.test(obj.sha)
-  ) {
+  if (obj?.type === 'commit' && isSha40(obj.sha)) {
     return obj.sha;
   }
   return null;
 }
 
 /**
- * @param {string} repo
- * @param {number} prNumber
+ * @param {string} path
+ * @param {number} limit
  */
-function fetchPrCommits(repo, prNumber) {
-  const commits = [];
-  for (let page = 1; page <= MAX_COMMIT_PAGES; page += 1) {
-    const batch = ghJson([
-      'api',
-      `repos/${repo}/pulls/${prNumber}/commits?per_page=100&page=${page}`,
-    ]);
-    if (!Array.isArray(batch) || batch.length === 0) break;
-    for (const raw of batch) {
-      commits.push({
-        sha: typeof raw?.sha === 'string' ? raw.sha : '',
-        authorLogin:
-          typeof raw?.author?.login === 'string' ? raw.author.login : '',
-        authorType:
-          typeof raw?.author?.type === 'string' ? raw.author.type : '',
-        committerLogin:
-          typeof raw?.committer?.login === 'string' ? raw.committer.login : '',
-        verified: raw?.commit?.verification?.verified === true,
-        verificationReason:
-          typeof raw?.commit?.verification?.reason === 'string'
-            ? raw.commit.verification.reason
-            : '',
-      });
+function fetchPrPages(path, limit) {
+  const items = [];
+  for (let page = 1; items.length < limit; page += 1) {
+    const batch = ghJson(['api', `${path}?per_page=100&page=${page}`]);
+    if (!Array.isArray(batch)) {
+      throw new Error(`${path} の応答が配列ではありません (page=${page})`);
     }
-    if (batch.length < 100 || commits.length >= 250) break;
+    items.push(...batch);
+    if (batch.length < 100) break;
   }
-  return commits;
+  return items;
 }
 
 /**
- * @param {string} repo
- * @param {number} prNumber
+ * @param {Array<{ filename: string, status: string, previous_filename?: string }>} rawFiles
  * @param {number} expectedCount
  */
-function fetchPrChangedFiles(repo, prNumber, expectedCount) {
-  /** @type {Array<{ filename: string, status: string, previous_filename?: string }>} */
-  const rawFiles = [];
-  for (let page = 1; page <= MAX_FILE_PAGES; page += 1) {
-    const batch = ghJson([
-      'api',
-      `repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
-    ]);
-    if (!Array.isArray(batch) || batch.length === 0) break;
-    rawFiles.push(...batch);
-    if (
-      batch.length < 100 ||
-      rawFiles.length >= MAX_CHANGED_FILES_UNTRUNCATED
-    ) {
-      break;
-    }
-  }
-
-  const diffTruncated =
-    rawFiles.length < expectedCount ||
-    rawFiles.length >= MAX_CHANGED_FILES_UNTRUNCATED ||
-    expectedCount >= MAX_CHANGED_FILES_UNTRUNCATED;
-
-  /** @type {string[]} */
-  const changedFiles = [];
-  const seen = new Set();
+function collectChangedFiles(rawFiles, expectedCount) {
+  const paths = new Set();
+  const filenames = new Set();
+  const incomplete = { changedFiles: [], diffTruncated: true };
+  if (
+    rawFiles.length !== expectedCount ||
+    rawFiles.length >= MAX_CHANGED_FILES_UNTRUNCATED
+  )
+    return incomplete;
   for (const file of rawFiles) {
-    if (typeof file?.filename === 'string' && !seen.has(file.filename)) {
-      seen.add(file.filename);
-      changedFiles.push(file.filename);
-    }
+    const name = file?.filename;
     if (
-      file?.status === 'renamed' &&
-      typeof file?.previous_filename === 'string' &&
-      !seen.has(file.previous_filename)
-    ) {
-      seen.add(file.previous_filename);
-      changedFiles.push(file.previous_filename);
+      typeof name !== 'string' ||
+      !name ||
+      filenames.has(name) ||
+      typeof file.status !== 'string' ||
+      !file.status
+    )
+      return incomplete;
+    filenames.add(name);
+    paths.add(name);
+    if (file.status === 'renamed') {
+      if (typeof file.previous_filename !== 'string' || !file.previous_filename)
+        return incomplete;
+      paths.add(file.previous_filename);
+    } else if (file.previous_filename !== undefined) {
+      return incomplete;
     }
   }
-
-  return { changedFiles, diffTruncated };
+  return { changedFiles: [...paths], diffTruncated: false };
 }
 
-/** @param {string | null} raw */
-function safeParseJsonOrNull(raw) {
+/**
+ * 読み込み失敗は呼び出し元に伝え、構文を解析できない場合は手動確認の対象にする。
+ * @param {string | null} raw
+ * @param {(value: string) => unknown} parse
+ */
+function parseManifest(raw, parse) {
   if (typeof raw !== 'string') return null;
   try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-/** @param {string | null} raw */
-function safeParseYamlOrNull(raw) {
-  if (typeof raw !== 'string') return null;
-  try {
-    return parseYamlSafe(raw);
+    return parse(raw);
   } catch {
     return null;
   }
@@ -252,38 +204,42 @@ export function fetchLiveDependabotPrContext(
     throw new Error(`PR 番号が不正です: ${String(prNumber)}`);
   }
 
-  const rawPr = ghJson(['api', `repos/${repo}/pulls/${prNumber}`]);
+  const prPath = `repos/${repo}/pulls/${prNumber}`;
+  const rawPr = ghJson(['api', prPath]);
   const pr = {
     number: Number(rawPr.number),
-    nodeId: typeof rawPr.node_id === 'string' ? rawPr.node_id : '',
-    state: typeof rawPr.state === 'string' ? rawPr.state : '',
+    nodeId: stringOrEmpty(rawPr.node_id),
+    state: stringOrEmpty(rawPr.state),
     draft: Boolean(rawPr.draft),
     merged: Boolean(rawPr.merged),
-    baseRef: typeof rawPr.base?.ref === 'string' ? rawPr.base.ref : '',
-    baseSha: typeof rawPr.base?.sha === 'string' ? rawPr.base.sha : '',
-    headRef: typeof rawPr.head?.ref === 'string' ? rawPr.head.ref : '',
-    headSha: typeof rawPr.head?.sha === 'string' ? rawPr.head.sha : '',
-    headRepoFullName:
-      typeof rawPr.head?.repo?.full_name === 'string'
-        ? rawPr.head.repo.full_name
-        : '',
+    baseRef: stringOrEmpty(rawPr.base?.ref),
+    baseSha: stringOrEmpty(rawPr.base?.sha),
+    headRef: stringOrEmpty(rawPr.head?.ref),
+    headSha: stringOrEmpty(rawPr.head?.sha),
+    headRepoFullName: stringOrEmpty(rawPr.head?.repo?.full_name),
     user: rawPr.user
       ? {
-          login: typeof rawPr.user.login === 'string' ? rawPr.user.login : '',
-          type: typeof rawPr.user.type === 'string' ? rawPr.user.type : '',
+          login: stringOrEmpty(rawPr.user.login),
+          type: stringOrEmpty(rawPr.user.type),
         }
       : null,
-    commitsCount: Number(rawPr.commits ?? 0),
-    changedFilesCount: Number(rawPr.changed_files ?? 0),
+    commitsCount: rawPr.commits,
+    changedFilesCount: rawPr.changed_files,
     autoMerge: rawPr.auto_merge ?? null,
     mergeableState:
       typeof rawPr.mergeable_state === 'string' ? rawPr.mergeable_state : null,
   };
 
-  const commits = fetchPrCommits(repo, prNumber);
-  const { changedFiles, diffTruncated } = fetchPrChangedFiles(
-    repo,
-    prNumber,
+  const commits = fetchPrPages(`${prPath}/commits`, MAX_COMMITS).map((raw) => ({
+    sha: stringOrEmpty(raw?.sha),
+    authorLogin: stringOrEmpty(raw?.author?.login),
+    authorType: stringOrEmpty(raw?.author?.type),
+    committerLogin: stringOrEmpty(raw?.committer?.login),
+    verified: raw?.commit?.verification?.verified === true,
+    verificationReason: stringOrEmpty(raw?.commit?.verification?.reason),
+  }));
+  const { changedFiles, diffTruncated } = collectChangedFiles(
+    fetchPrPages(`${prPath}/files`, MAX_CHANGED_FILES_UNTRUNCATED),
     pr.changedFilesCount,
   );
 
@@ -292,46 +248,24 @@ export function fetchLiveDependabotPrContext(
   /** @type {Record<string, string>} */
   const resolvedTagShas = {};
 
-  if (
-    !diffTruncated &&
-    changedFiles.length > 0 &&
-    FULL_SHA_PATTERN.test(pr.baseSha) &&
-    FULL_SHA_PATTERN.test(pr.headSha)
-  ) {
-    const isAllNpm = changedFiles.every(
-      (file) => file === 'package.json' || file === 'pnpm-lock.yaml',
-    );
-    const isAllWorkflows = changedFiles.every((file) =>
-      WORKFLOW_FILE_PATTERN.test(file),
-    );
-
-    if (isAllNpm) {
-      const basePackageJsonRaw = readFileAtRef(
-        repo,
-        'package.json',
-        pr.baseSha,
-      );
-      const headPackageJsonRaw = readFileAtRef(
-        repo,
-        'package.json',
-        pr.headSha,
-      );
-      const baseLockfileRaw = readFileAtRef(repo, 'pnpm-lock.yaml', pr.baseSha);
-      const headLockfileRaw = readFileAtRef(repo, 'pnpm-lock.yaml', pr.headSha);
-
+  if (!diffTruncated && isSha40(pr.baseSha) && isSha40(pr.headSha)) {
+    const readDiff = (path) => ({
+      path,
+      baseContent: readFileAtRef(repo, path, pr.baseSha),
+      headContent: readFileAtRef(repo, path, pr.headSha),
+    });
+    const ecosystem = classifyDependabotFiles(changedFiles);
+    if (ecosystem === 'npm') {
+      const pkg = readDiff('package.json');
+      const lock = readDiff('pnpm-lock.yaml');
       ecosystemData = {
-        basePackageJson: safeParseJsonOrNull(basePackageJsonRaw),
-        headPackageJson: safeParseJsonOrNull(headPackageJsonRaw),
-        baseLockfile: safeParseYamlOrNull(baseLockfileRaw),
-        headLockfile: safeParseYamlOrNull(headLockfileRaw),
+        basePackageJson: parseManifest(pkg.baseContent, JSON.parse),
+        headPackageJson: parseManifest(pkg.headContent, JSON.parse),
+        baseLockfile: parseManifest(lock.baseContent, parseYamlSafe),
+        headLockfile: parseManifest(lock.headContent, parseYamlSafe),
       };
-    } else if (isAllWorkflows) {
-      const workflowFiles = changedFiles.map((filePath) => ({
-        path: filePath,
-        baseContent: readFileAtRef(repo, filePath, pr.baseSha),
-        headContent: readFileAtRef(repo, filePath, pr.headSha),
-      }));
-
+    } else if (ecosystem === 'github-actions') {
+      const workflowFiles = changedFiles.map(readDiff);
       const tagRefs = collectUpdatedActionTagRefs(workflowFiles);
       for (const { repo: actionRepo, tag } of tagRefs) {
         const commitSha = resolveGithubTagCommitSha(actionRepo, tag);
@@ -356,7 +290,7 @@ export function fetchLiveDependabotPrContext(
 }
 
 /** @param {string[]} argv */
-function parseArgs(argv) {
+export function parseDependabotArgs(argv) {
   /** @type {Record<string, string | boolean>} */
   const flags = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -392,7 +326,7 @@ function writeGitHubOutput(outputPath, entries) {
 }
 
 function runCli() {
-  const flags = parseArgs(process.argv.slice(2));
+  const flags = parseDependabotArgs(process.argv.slice(2));
   const repo =
     (typeof flags.repo === 'string' ? flags.repo : '') ||
     process.env.GH_REPO ||
@@ -420,33 +354,18 @@ function runCli() {
   if (mode === 'skill-sync') {
     const isSameRepoDependabot =
       context.pr.state === 'open' &&
-      context.pr.user?.login === DEPENDABOT_LOGIN &&
-      context.pr.user?.type === 'Bot' &&
+      isDependabotRestAuthor(context.pr.user) &&
       context.pr.headRepoFullName === repo;
     const npmFilesOnly =
       !context.diffTruncated &&
-      context.changedFiles.length > 0 &&
-      context.changedFiles.every(
-        (file) => file === 'package.json' || file === 'pnpm-lock.yaml',
-      );
+      classifyDependabotFiles(context.changedFiles) === 'npm';
 
-    /** @type {string[]} */
-    let syncedPackages = [];
-    let detectionCode = 'SKIPPED';
-
-    if (isSameRepoDependabot && npmFilesOnly && context.ecosystemData) {
-      const npm = detectUpdatedNpmPackages({
-        basePackageJson: context.ecosystemData.basePackageJson,
-        headPackageJson: context.ecosystemData.headPackageJson,
-        baseLockfile: context.ecosystemData.baseLockfile,
-        headLockfile: context.ecosystemData.headLockfile,
-      });
-      detectionCode = npm.code;
-      if (npm.ok) {
-        syncedPackages = npm.syncedPackages;
-      }
-    }
-
+    const npm =
+      isSameRepoDependabot && npmFilesOnly && context.ecosystemData
+        ? detectUpdatedNpmPackages(context.ecosystemData)
+        : null;
+    const syncedPackages = npm?.ok ? npm.syncedPackages : [];
+    const detectionCode = npm?.code ?? 'SKIPPED';
     const hasSyncedPackages = syncedPackages.length > 0;
     writeGitHubOutput(outputPath, {
       'synced-packages': syncedPackages.join(','),
@@ -474,13 +393,7 @@ function runCli() {
   }
 
   const policy = evaluateDependabotPolicy({
-    pr: context.pr,
-    commits: context.commits,
-    changedFiles: context.changedFiles,
-    diffTruncated: context.diffTruncated,
-    repoFullName: context.repoFullName,
-    ecosystemData: context.ecosystemData,
-    resolvedTagShas: context.resolvedTagShas,
+    ...context,
     paused: process.env.DEPENDABOT_AUTO_MERGE_PAUSED === 'true',
   });
 

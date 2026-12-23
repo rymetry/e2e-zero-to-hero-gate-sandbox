@@ -16,6 +16,8 @@
 - `target_sha`、`cf_deployment_id`、`cf_version_id`、`cf_deployed_at` は **現在の稼働版** の完全 SHA、Cloudflare の Deployment ID、Version ID、実配信時刻です。単一の Version に 100% 配信されている必要があります。
 - `reason` は調査結果と根拠を記した 1 行です。詳細を保留管理 Issue に残すときはコメント ID も添えます。監査用の固定欄を含む [Deployment Status の説明は 140 文字まで](https://docs.github.com/en/rest/deployments/statuses#create-a-deployment-status)です。
 
+失敗記録の除外と未成立の基準登録には、未配信を確認する対象がありません。`confirm_not_deployed_on_cloudflare` が `true` の場合は `RECOVERY_CONFIRM` で停止します。対象と復旧方法を確認してから `false` で申請し直します。
+
 | `recovery_kind` | 承認する条件 | `confirm_not_deployed_on_cloudflare` |
 | --- | --- | --- |
 | `exclude-failed` | 旧スキーマなどの不正な確定済み記録。履歴が `failure` または `error` だけで、先頭に `inactive` が 1 件あっても可。既存の正常な成功記録が稼働版と一致 | `false` |

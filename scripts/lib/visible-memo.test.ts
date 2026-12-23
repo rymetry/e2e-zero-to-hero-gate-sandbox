@@ -75,6 +75,173 @@ describe('visible release records', () => {
     );
   });
 
+  it.each([
+    '公開前判定（訂正） | 公開保留',
+    '\\| 公開前判定 | 公開保留 |',
+    '| 公開前必須結果（訂正） | 不合格 |',
+    '追記\n訂正した公開前必須結果 | 不合格',
+    '##　追記\n公開前判定の訂正 | 公開保留',
+    '| --- | --- |\n| head SHA（訂正） | 旧版 |',
+    `| head SHA の訂正 | ${'d'.repeat(40)} |`,
+    '| head SHA の確認方法 | GitHub Actions run 123456 対象 1234567 |',
+    '| head SHA の再確認 | GitHub Actions run 123456abc |',
+    '| head SHA の再確認 | 1234567 |',
+    '| head SHA の確認方法 | run 123456 の対象は aaaaaaa です |',
+    '| 公開前必須結果の要約 | pnpm check 合格、pnpm test 合格ではありません、pnpm build 合格 |',
+    '| 公開前必須結果の要約 | 全テスト合格（1件不合格） |',
+    '| 公開前必須結果の要約 | 未合格 |',
+    '| head SHA の再確認 | aaaaaaa |',
+    '| head SHA の再確認 | 検証対象は aaaaaaa です |',
+    '| head SHA の確認 | 対象は `baba` |',
+    '| head SHA の要約 | bbb**bbbb** |',
+    '| 公開前判定の要約 | 公開可能ではありません |',
+    '| 公開前必須結果の要約 | 合格ではありません |',
+    '| 公開前必須結果の要約 | 全テスト不*合格* |',
+    '| 公開前必須結果の要約 | 全テスト不_合格_ |',
+    '| 公開前判定の再確認 | 公*開*保留 |',
+    '| 公開前判定の再確認 | 公開可能を取り消します |',
+    '| 公開前必須結果の説明 | 修正前は合格でした。修正後は不合格です。 |',
+    '| 公開前必須結果の説明 | 修正前に不合格でした。修正後は合格ではありません。 |',
+    '| 公開前必須結果の要約 | 未検証なしとは言えません |',
+    '| 公開前必須結果の要約 | 合格ではありません。別件は合格 |',
+    '| 公開前必須結果の要約 | 全テスト合格、未検証あり |',
+    '| 公開前必須結果の要約 | 全テスト不合格 |',
+    '| 公開前判定の再確認 | 再判定の結果は公開保留 |',
+    '| 公開前必須結果の再確認 | 再実行の結果は不合格です |',
+    '| 公開前必須結果の要約 | 全テスト未検証です |',
+    '| 公開前必須結果の要約 | 1件不合格、ほかは合格 |',
+    '| 公開前判定の説明 | 前回は公開可能、今回は公開保留です |',
+    '| 公開前必須結果の説明 | 修正前に不合格となり、修正後も不合格 |',
+    '| 公開前必須結果の確認 | 確認結果は公開保留です |',
+    `| head SHA の再確認 | 検証対象は ${expected.baseSha} です |`,
+    '| 公開前必須結果の訂正 | → 不合格 |',
+    '| 公開前判定の訂正結果 | 判定結果は「公開保留」です |',
+    '| 公開前必須結果の訂正内容 | 再実行の結果は未検証です |',
+    '| 公開前判定の再確認 | 前回は公開可能、今回は「公開保留」 |',
+    '| 公開前判定の再確認 | 再確認の結果は`公開保留` |',
+    '| 公開前必須結果の再確認 | 再確認の結果は**不合格** |',
+    '| 公開前判定の再確認 | 公開保留（調査中） |',
+    '| 変更後の公開前判定 | → 「公開保留」 |',
+    '| 再判定後の公開前判定 | 修正後は「公開保留」 |',
+    '訂正後の公開前判定 | 「公開保留」',
+    '  | **訂正後の公開前判定** | ⇨ **公開保留** |',
+    '追記\n公開前必須結果の訂正 | &#x2192; `未検証`',
+    '\\| 訂正後の公開前判定 | 「公開保留」 |',
+    '公開前判定の訂正 | 再確認中',
+    '    訂正後の公開前判定 | 公開保留',
+    '    - 訂正後の公開前判定 | 「公開保留」',
+    '    > 訂正後の公開前判定 | 「公開保留」',
+    '> > | 公開前判定 | 公開保留 |',
+    '- > | 公開前必須結果 | 不合格 |',
+    '    補足 | 確認\n訂正後の公開前判定 | 「公開保留」',
+    '    公開前判定の再確認 | 再確認の結果は「公開保留」',
+    '<div>\n公開前必須結果の再確認 | 再確認の結果は「不合格」\n</div>',
+    '<div>\n公開前必須結果の訂正 | → 不合格\n</div>',
+    `| 検証時の head SHA | ${expected.baseSha} |`,
+    `| 検証時の head SHA | ${expected.headSha.slice(0, 39)} |`,
+    `| 検証時の head SHA（確認用） | ${expected.headSha.slice(0, 39)} |`,
+    `| 検証時の head SHA | ${expected.headSha} | ${expected.baseSha} |`,
+    `| 検証時の head SHA | b<!-- 注 -->${expected.headSha.slice(1)} |`,
+    `| 検証時の head SHA | ${expected.baseSha} <!-- 注 --> |`,
+    `| 検証時の head SHA | ${expected.headSha} <!-- 注 --> | ${expected.baseSha} |`,
+    `| head SHA: | ${expected.headSha} |`,
+    `| head SHA（訂正） | ${expected.headSha} |`,
+    `| head SHA（短縮） | ${expected.headSha.slice(0, 7)} |`,
+    '| 検証時の head SHA | 不明 |',
+    `| head SHA | ${expected.headSha} |`,
+  ])('rejects conflicting rows in the same rendered table (%s)', (row) => {
+    expect(check(`${memo()}\n${row}`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+    expect(verifyEvidenceCommentBody(`${proof}\n${row}`)).toEqual(invalidProof);
+  });
+
+  it.each([
+    '<details>\n<summary>テスト | 補足</summary>\n</details>',
+    '   <DIV class="note">\n例 | 補足\n</DIV>',
+    '    補足 | 確認',
+    '\t補足 | 確認',
+  ])('ends the memo table before a separate block (%j)', (block) => {
+    expect(check(`${memo()}\n${block}`)).toEqual(ok);
+    expect(check(`${memo()}\n${block}\n\n| 公開前判定 | 公開保留 |`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+  });
+
+  it.each([
+    '   補足 | 確認',
+    '<em>補足 | 確認</em>',
+    '<divx>例 | 補足</divx>',
+    '<pre/>\n例 | 補足',
+    '</script>\n例 | 補足',
+  ])('keeps an extra inline row in the memo table (%s)', (extra) => {
+    expect(check(`${memo()}\n${extra}`)).toEqual({
+      ok: false,
+      reason: 'DUPLICATE_MEMO_ROW',
+    });
+  });
+
+  it.each([
+    `| 検証時の head SHA | ${expected.headSha} |`,
+    `| 検証時の head SHA | ${expected.headSha} <!-- 注 --> |`,
+    `| 検証時の head SHA | <!-- 注 --> \`${expected.headSha}\` |`,
+    `| PR 本文の head SHA | \`${expected.headSha}\` |`,
+  ])(
+    'accepts a matching SHA note on either side of the head row (%s)',
+    (note) => {
+      const before = proof.replace('| head SHA', `${note}\n| head SHA`);
+      expect(verifyEvidenceCommentBody(before)).toEqual(ok);
+      expect(verifyEvidenceCommentBody(`${proof}\n${note}`)).toEqual(ok);
+      expect(
+        verifyEvidenceCommentBody(proof.replace(/^\| head SHA.*$/m, note)),
+      ).toEqual(invalidProof);
+    },
+  );
+
+  it.each(['', '## 参考', '> 引用', '- 補足', '---'])(
+    'keeps a separate block outside the release table after %j',
+    (separator) => {
+      const extra = `\n${separator}\n公開前判定の説明 | 文書`;
+      expect(check(memo() + extra)).toEqual(ok);
+      expect(verifyEvidenceCommentBody(proof + extra)).toEqual(ok);
+    },
+  );
+
+  it.each([
+    '| 公開前必須の全観点（結果の集計） | X-01 | 合格 |',
+    '| head SHA の一致 | 合格 |',
+    '| 公開前判定と配信後確認 | 本文を参照 |',
+    '| 公開前必須結果の確認方法 | 本文を参照 |',
+    '| 公開前必須結果の要約 | 3項目すべて：合格 |',
+    '| 公開前必須結果の実行内容 | pnpm check、pnpm test、pnpm build は全て**合格** |',
+    '| 公開前必須結果の説明 | 修正前に不合格でした。修正後は合格です。 |',
+    '| 公開前必須結果の説明 | 更新前は未検証、更新後に成功しました。 |',
+    '| 公開前判定の説明 | 変更前は公開保留でした。変更後は公開可能です。 |',
+    '| 公開前必須結果の要約 | 全テスト合格、未検証なし |',
+    '| 公開前必須結果の要約 | 全テスト合格、未検証なし。 |',
+    '| head SHA の確認方法 | GitHub Actions run 123456 |',
+    '| head SHA の確認方法 | GitHub Actions run #123456 succeeded |',
+    '| head SHA の確認方法 | GitHub Actions の run 123456 の詳細画面を確認 |',
+    '| 公開前必須結果の要約 | pnpm check 合格、pnpm test 合格、pnpm build 合格 |',
+    '| 公開前必須結果の要約 | 全テスト合格（992件） |',
+    '| 公開前必須結果の要約 | 全テスト合格（1,024件） |',
+    '| 公開前必須結果の要約 | 全テスト合格 |',
+    '| 公開前必須結果の実行内容 | pnpm check、pnpm test、pnpm build は全て合格 |',
+    '| 公開前判定の確認方法 | 必須結果が合格した場合に公開可能 |',
+    '| 公開前必須結果の訂正方法 | 本文を参照 |',
+    '| 公開前必須結果の説明 | 修正前に不合格となり、修正後に成功 |',
+    '| 公開前必須結果の説明 | 更新前は未検証。更新後は合格。 |',
+    '| 公開前判定の説明 | 変更前は公開保留、変更後は公開可能 |',
+    '| 判定メモ | 修正前に失敗、修正後に成功 |',
+    '| - | 公開前判定 |',
+    '| 再確認 | 公開前必須結果の訂正例は「不合格」です |',
+    '| PR 本文の `公開前判定` 欄 | - | 確認 |',
+  ])('accepts supporting rows within the evidence table (%s)', (detail) => {
+    expect(verifyEvidenceCommentBody(`${proof}\n${detail}`)).toEqual(ok);
+  });
+
   it.each(['文書のみ', 'pnpm test 成功', 'なし'])(
     'keeps an inline comment opener within its note cell (%s)',
     (value) => {
