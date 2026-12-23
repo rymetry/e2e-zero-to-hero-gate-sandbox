@@ -26,7 +26,7 @@ const prs = [firstBase, firstBase, secondBase].map((sha, index) => ({
 const deployment = {
   databaseId: 123,
   commitOid: live,
-  environment: 'sandbox-check-19',
+  environment: 'sandbox-step4-3224b27',
   payload: {
     schema: 'deploy-record-v2',
     deployMode: 'forward',
@@ -237,7 +237,7 @@ describe('PR guide CLI', () => {
     latestStatus: { state: 'FAILURE' },
   };
   const invalidRecord =
-    '配信と停止確認に必要な sandbox-check-19 の配信記録が不正です';
+    '配信と停止確認に必要な sandbox-step4-3224b27 の配信記録が不正です';
   it.each([
     [
       'unknown schema',
@@ -249,7 +249,7 @@ describe('PR guide CLI', () => {
     [
       'duplicate ID',
       { databaseId: deployment.databaseId },
-      'sandbox-check-19 の配信記録が不正です（ID の重複または欠損）',
+      'sandbox-step4-3224b27 の配信記録が不正です（ID の重複または欠損）',
     ],
     [
       'missing status state',

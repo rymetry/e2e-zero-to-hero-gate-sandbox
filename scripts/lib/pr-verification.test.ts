@@ -2380,7 +2380,7 @@ describe('hold issue evaluation, deployment selection, closing keyword guard, an
     }
   });
 
-  it('selects latest sandbox-check-19 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
+  it('selects latest sandbox-step4-3224b27 deploy-record-v2 SUCCESS deployment by real cfDeployedAt including baseline', () => {
     const latestState = deriveGuideDeploymentState([
       // Newer createdAt, older cfDeployedAt -> loses to real cfDeployedAt
       {
@@ -3328,19 +3328,17 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
         ...changes,
       });
     expect(check()).toEqual({ status: 'verified', reasons: [] });
-    for (const changes of [{ headSha: HEAD_2 }, { prNumber: 79 }]) {
-      expect(check(changes)).toEqual({
-        status: 'invalid',
-        reasons: [
-          '参照コメントの PR・head SHA・公開前必須結果が一致しません',
-          ...(changes.headSha
-            ? [
-                '参照 Actions run #9 の対象が一致しません (EVIDENCE_RUN_TARGET_MISMATCH)',
-              ]
-            : []),
-        ],
-      });
-    }
+    expect(check({ prNumber: 79 })).toEqual({
+      status: 'invalid',
+      reasons: ['参照コメントの PR・head SHA・公開前必須結果が一致しません'],
+    });
+    expect(check({ headSha: HEAD_2 })).toEqual({
+      status: 'invalid',
+      reasons: [
+        '参照コメント #issuecomment-8 の 3 行目に対象の head SHA を 40 桁で記入してください (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+        '参照 Actions run #9 の対象が一致しません (EVIDENCE_RUN_TARGET_MISMATCH)',
+      ],
+    });
   });
 
   it('includes undeployedCumulativeFiles in analyzeImpact and triggers X-04 when cumulative diff touches scripts/lib/', () => {
@@ -4201,7 +4199,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 101,
         sha: 'a'.repeat(40),
-        environment: 'sandbox-check-19',
+        environment: 'sandbox-step4-3224b27',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=2026-12-19T01:00:00Z ver=v1 dep=d1',
         latestStatusCreatedAt: '2026-12-19T01:00:01Z',
@@ -4216,7 +4214,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
       {
         id: 102,
         sha: 'b'.repeat(40),
-        environment: 'sandbox-check-19',
+        environment: 'sandbox-step4-3224b27',
         latestState: 'SUCCESS',
         latestDescription: 'v1 at=not-a-timestamp ver=v2 dep=d2',
         latestStatusCreatedAt: '2026-12-19T02:00:01Z',
@@ -7447,7 +7445,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     expect(checkCommentBody(7404, held)).toEqual({
       status: 'invalid',
       reasons: [
-        '参照コメント #issuecomment-7404 の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
+        '参照コメント #issuecomment-7404 の 7 行目の「公開前判定」が「公開可能」ではありません (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)',
       ],
     });
 

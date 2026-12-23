@@ -8,6 +8,7 @@ import {
   DEPLOY_RECORD_SCHEMA,
   evaluateMemoForRelease,
   extractRealCfDeploymentMeta,
+  inspectEvidenceCommentBody,
   isSha40,
   isTrustedOwner,
   parseCanonicalPrMemo,
@@ -478,14 +479,16 @@ export function validateReferencedEvidenceComment({
       reason: `参照コメント #issuecomment-${commentId} の作成者が許可オーナー外です (EVIDENCE_COMMENT_UNTRUSTED_AUTHOR)`,
     };
   }
-  const bodyCheck = verifyEvidenceCommentBody(body ?? '');
+  const bodyCheck = inspectEvidenceCommentBody(body);
   if (!bodyCheck.ok) {
     return {
       ok: false,
       reason:
         bodyCheck.reason === 'EVIDENCE_COMMENT_EMPTY'
           ? `参照コメント #issuecomment-${commentId} に可視本文がありません (EVIDENCE_COMMENT_EMPTY)`
-          : `参照コメント #issuecomment-${commentId} の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)`,
+          : 'diagnostic' in bodyCheck
+            ? `参照コメント #issuecomment-${commentId} の ${bodyCheck.diagnostic} (${bodyCheck.reason})`
+            : `参照コメント #issuecomment-${commentId} の列見出し（項目・内容または記入内容）と区切り行を確認し、同じ表に head SHA と公開前必須結果を記入してください。公開前判定を含める場合は公開可能に限ります (EVIDENCE_COMMENT_FAILED_OR_INVALIDATED)`,
     };
   }
   if (!hasReleaseOwners) {

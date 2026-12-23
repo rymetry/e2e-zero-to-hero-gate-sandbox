@@ -17,6 +17,7 @@ import {
 import { dirname, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { fetchCompleteActionsList } from './actions-list.mjs';
 import {
   buildSkillSyncSummaryLines,
   DEFAULT_REQUIRED_CHECK_NAME,
@@ -318,18 +319,15 @@ function pruneEmptySkillDirs(rootDir, relPosixPath) {
 }
 
 function fetchAllCheckRuns(repo, headSha) {
-  const all = [];
-  for (let page = 1; ; page += 1) {
-    const response = ghJson([
-      'api',
-      `repos/${repo}/commits/${headSha}/check-runs?per_page=100&page=${page}`,
-    ]);
-    const batch = Array.isArray(response?.check_runs)
-      ? response.check_runs
-      : [];
-    all.push(...batch);
-    if (batch.length < 100) return all;
-  }
+  return fetchCompleteActionsList(
+    (page) =>
+      ghJson([
+        'api',
+        `repos/${repo}/commits/${headSha}/check-runs?per_page=100&page=${page}`,
+      ]),
+    'check_runs',
+    'スキル同期後の CI',
+  );
 }
 
 function pushToPrBranch(prDir, repo, headRef, token) {
@@ -427,14 +425,7 @@ async function main(argv) {
   ];
   git(prDir, ['add', '-A', '--', ...touchedPaths]);
 
-  let hasStagedChanges = false;
-  try {
-    git(prDir, ['diff', '--cached', '--quiet']);
-  } catch {
-    hasStagedChanges = true;
-  }
-
-  if (!hasStagedChanges) {
+  if (!git(prDir, ['diff', '--cached', '--name-only', '-z'])) {
     console.log('ステージ対象の差分はありません（反映済み）');
     return;
   }
