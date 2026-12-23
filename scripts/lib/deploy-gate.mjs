@@ -324,6 +324,12 @@ export function recoveryReceipt(record) {
   return { kind: match[1], run: match[3] };
 }
 
+/** @param {number} id @param {string} reason */
+export function recoveryStatusError(id, reason) {
+  const target = isPositiveId(id) ? `GitHub Deployment #${id}` : 'ID 不明';
+  return new Error(`RECOVERY_STATUS: ${reason}（${target}）`);
+}
+
 /**
  * GraphQL の最新状態と REST の履歴を突き合わせる。成功の取り消しや、後から加えた inactive だけでの除外は認めない。
  * @param {RecoveryRecord} record
@@ -335,7 +341,11 @@ export function assertRecoveryStatuses(record, statuses, kind, repo) {
   const receipt = recoveryReceipt(record);
   const latest = statuses?.[0];
   const prior = receipt ? statuses.slice(1) : statuses;
-  const invalid = 'RECOVERY_STATUS: 最新状態と復旧対象の履歴を確認できません';
+  const invalid = () =>
+    recoveryStatusError(
+      record.databaseId,
+      '最新状態と復旧対象の履歴を確認できません',
+    );
   if (
     (record.latestState === null
       ? statuses.length !== 0
@@ -346,7 +356,7 @@ export function assertRecoveryStatuses(record, statuses, kind, repo) {
         latest.log_url !==
           `https://github.com/${repo}/actions/runs/${receipt.run}`))
   ) {
-    throw new Error(invalid);
+    throw invalid();
   }
   if (kind === 'exclude-failed') {
     const terminal = prior[0]?.state === 'inactive' ? prior.slice(1) : prior;
@@ -358,11 +368,11 @@ export function assertRecoveryStatuses(record, statuses, kind, repo) {
           s?.description?.startsWith('v1 recovery='),
       )
     )
-      throw new Error(invalid);
+      throw invalid();
     return;
   }
   if (record.payload?.deployMode === 'baseline') {
-    if (kind !== 'missing-run' || prior.length !== 0) throw new Error(invalid);
+    if (kind !== 'missing-run' || prior.length !== 0) throw invalid();
     return;
   }
   // REST は新しい順。配信開始と事前待機が各 1 件までで、逆順や重複は認めない。
@@ -376,7 +386,7 @@ export function assertRecoveryStatuses(record, statuses, kind, repo) {
       remaining[0]?.state !== 'queued' ||
       remaining[0].description !== `v1 phase=${PHASE_PRE_FENCE}`)
   )
-    throw new Error(invalid);
+    throw invalid();
 }
 
 /**
@@ -404,7 +414,7 @@ export function planDeploymentRecovery(records, id, kind) {
     return null;
   }
   const others = records.filter((d) => d !== target);
-  assertDeploymentRecords(others);
+  assertDeploymentRecords(others, { recoveryTargetId: id });
   const history = deriveLiveDeploymentState(others);
   const payload = target.payload;
   const conflict =
@@ -566,15 +576,19 @@ export function parseDeploymentState(latestStatus) {
 /**
  * 復旧時だけは別の確定済み記録の破損を理由に、有効な未確定記録の照合を止めない。
  * @param {Parameters<typeof deriveLiveDeploymentState>[0]} records
- * @param {{ pendingOnly?: boolean }} options
+ * @param {{ pendingOnly?: boolean, recoveryTargetId?: number }} options
  */
-export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
+export function assertDeploymentRecords(
+  records,
+  { pendingOnly = false, recoveryTargetId } = {},
+) {
   const ids = new Set();
+  const invalid = [];
   for (const record of records) {
     const { databaseId, environment, latestState } = record;
     if (!isPositiveId(databaseId) || ids.has(databaseId)) {
       throw new Error(
-        'sandbox-check-19 の配信記録が不正です（ID の重複または欠損）',
+        'sandbox-step4-3224b27 の配信記録が不正です（ID の重複または欠損）',
       );
     }
     ids.add(databaseId);
@@ -591,15 +605,22 @@ export function assertDeploymentRecords(records, { pendingOnly = false } = {}) {
       !hasMatchingTarget(record) ||
       (!terminal && !GRAPHQL_PENDING_STATES.includes(latestState))
     ) {
-      throw new Error(
-        `配信と停止確認に必要な sandbox-check-19 の配信記録が不正です（GitHub Deployment #${databaseId}）`,
-      );
+      invalid.push(`#${databaseId}`);
     }
+  }
+  if (invalid.length) {
+    const next =
+      recoveryTargetId === undefined
+        ? ''
+        : `。復旧対象 #${recoveryTargetId} と上記の記録を照合してください。公開保留を維持し、docs/release-recovery.md に従ってください`;
+    throw new Error(
+      `配信と停止確認に必要な sandbox-step4-3224b27 の配信記録が不正です（GitHub Deployment ${invalid.join('、')}）${next}`,
+    );
   }
 }
 
 /**
- * 明示的な配信記録（sandbox-check-19）から現在の稼働 SHA・最新切り戻し・未確定配信を算出する。
+ * 明示的な配信記録（sandbox-step4-3224b27）から現在の稼働 SHA・最新切り戻し・未確定配信を算出する。
  * 稼働版の順序は Cloudflare 実配信時刻（cfDeployedAt）のみを使い、GitHub 登録時刻で代用しない。
  * @param {readonly {
  *   databaseId: number,
@@ -1013,11 +1034,14 @@ export function verifyReferencedEvidence(refs, ctx) {
       const check = verifyEvidenceComment(comment, ctx);
       if (!check.ok) {
         return {
-          ...check,
+          ok: false,
+          reason: check.reason,
           detail:
             check.reason === 'EVIDENCE_COMMENT_EMPTY'
               ? `参照証跡コメント #issuecomment-${ref.commentId} に可視本文がありません`
-              : `参照証跡コメント #issuecomment-${ref.commentId} の PR・head SHA・公開前必須結果・公開前判定を確認してください`,
+              : 'diagnostic' in check
+                ? `参照証跡コメント #issuecomment-${ref.commentId} の ${check.diagnostic}`
+                : `参照証跡コメント #issuecomment-${ref.commentId} の PR・head SHA・公開前必須結果・公開前判定を確認してください`,
         };
       }
       continue;

@@ -736,6 +736,7 @@ export function runDependabotAutoMerge(deps = {}) {
           ]),
         'workflow_runs',
         `${WORKFLOW_FILE} の実行一覧 (${status})`,
+        warn,
       );
       for (const run of runs) {
         const runId = run.id;
@@ -782,11 +783,9 @@ export function runDependabotAutoMerge(deps = {}) {
       try {
         return { items: read(), complete: true, failures: [] };
       } catch (error) {
-        const message = error instanceof Error ? error.message : '';
-        const reason = message.includes('total_count')
-          ? 'total_count 不正'
-          : message.includes('の ID が不正または重複')
-            ? 'ID 不正または重複'
+        const reason =
+          error instanceof InvalidActionsListError
+            ? error.message
             : 'API エラーまたは応答不正';
         warn(`[warn][emergency-stop] ${label}の取得失敗 (${reason})`);
         return {

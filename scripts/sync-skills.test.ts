@@ -529,10 +529,17 @@ function createApplyCliFixture(setupFiles: (prDir: string) => void) {
       repo: { full_name: repo },
     },
   });
+  const syncedSha = 'b'.repeat(40);
   const fakeGhPath = join(fakeBinDir, 'gh');
   writeFileSync(
     fakeGhPath,
-    `#!/bin/sh\nprintf '%s\\n' '${livePrJson}'\n`,
+    `#!/bin/sh
+case "$2" in
+  repos/${repo}/pulls/99) printf '%s\\n' '${livePrJson}' ;;
+  repos/${repo}/commits/${syncedSha}/check-runs\\?*) read -r line < checks.json && printf '%s\\n' "$line" ;;
+  *) exit 2 ;;
+esac
+`,
     'utf8',
   );
   chmodSync(fakeGhPath, 0o755);
@@ -540,15 +547,29 @@ function createApplyCliFixture(setupFiles: (prDir: string) => void) {
   const fakeGitPath = join(fakeBinDir, 'git');
   writeFileSync(
     fakeGitPath,
-    `#!/bin/sh\nif [ "$1" = "rev-parse" ] && [ "$2" = "HEAD" ]; then\n  printf '%s\\n' '${headSha}'\n  exit 0\nfi\nexit 0\n`,
+    `#!/bin/sh
+while [ "$1" = -c ]; do shift 2; done
+case "$1" in
+  rev-parse) if [ -f ../committed ]; then echo '${syncedSha}'; else echo '${headSha}'; fi ;;
+  diff)
+    if [ -f ../diff-error ]; then echo 'failed to read index' >&2; exit 128; fi
+    if [ -f ../unchanged ]; then exit 0; fi
+    case "$*" in *--quiet*) exit 1 ;; *) echo '.agents/skills/e2e/SKILL.md' ;; esac ;;
+  add) exit 0 ;;
+  commit) : > ../committed ;;
+  push) : > ../pushed ;;
+  *) exit 2 ;;
+esac
+`,
     'utf8',
   );
   chmodSync(fakeGitPath, 0o755);
 
-  return { workDir, prDir, fakeBinDir, headSha, repo, headRef };
+  return { workDir, prDir, fakeBinDir, headSha, repo, headRef, syncedSha };
 }
 
-function runApplyCliDryRun({
+function runApplyCli({
+  apply = false,
   workDir,
   prDir,
   fakeBinDir,
@@ -560,15 +581,20 @@ function runApplyCliDryRun({
   fakeBinDir: string;
   repo: string;
   bundle: Record<string, unknown>;
+  apply?: boolean;
 }) {
   const bundlePath = join(workDir, 'bundle.json');
   writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), 'utf8');
-  return spawnSync(process.execPath, [APPLY_CLI, '--dry-run'], {
+  const args = apply ? [APPLY_CLI] : [APPLY_CLI, '--dry-run'];
+  return spawnSync(process.execPath, args, {
     cwd: workDir,
     encoding: 'utf8',
     env: {
       ...process.env,
-      PATH: `${fakeBinDir}:${process.env.PATH ?? ''}`,
+      PATH: fakeBinDir,
+      GH_TOKEN: 'fixture',
+      GITHUB_STEP_SUMMARY: join(workDir, 'summary.md'),
+      POST_SYNC_POLL_ATTEMPTS: '1',
       BUNDLE_PATH: bundlePath,
       PR_DIR: prDir,
       GITHUB_REPOSITORY: repo,
@@ -605,6 +631,89 @@ function buildValidatedPlan({
   };
 }
 
+describe('skill sync CLI result after applying an update', () => {
+  function runUpdate(totalCount: number, diff?: 'diff-error' | 'unchanged') {
+    const fixture = createApplyCliFixture(() => {});
+    const { workDir, headRef, headSha, syncedSha } = fixture;
+    if (diff) writeFileSync(join(workDir, diff), '');
+    const check = {
+      id: 123,
+      name: 'check',
+      app: { id: 15368 },
+      head_sha: syncedSha,
+      status: 'completed',
+      conclusion: 'success',
+    };
+    writeFileSync(
+      join(workDir, 'checks.json'),
+      `${JSON.stringify({
+        total_count: totalCount,
+        check_runs: totalCount ? [check] : [],
+      })}\n`,
+    );
+    const result = runApplyCli({
+      ...fixture,
+      apply: true,
+      bundle: {
+        version: BUNDLE_VERSION,
+        prNumber: 99,
+        headRef,
+        expectedHeadSha: headSha,
+        targetPackages: ['e2e'],
+        files: [
+          {
+            kind: 'file',
+            path: '.agents/skills/e2e/SKILL.md',
+            mode: '100644',
+            contentBase64: Buffer.from('# updated e2e\n').toString('base64'),
+          },
+        ],
+        deletedPaths: [],
+      },
+    });
+    return { result, workDir, syncedSha };
+  }
+
+  it.each([
+    [0, 'missing'],
+    [1, 'passed'],
+  ] as const)(
+    'reports %s matching checks on the new head as %s',
+    (count, expected) => {
+      const { result, workDir, syncedSha } = runUpdate(count);
+      expect(result.status, result.stderr).toBe(0);
+      expect(existsSync(join(workDir, 'pushed'))).toBe(true);
+      const summary = readFileSync(join(workDir, 'summary.md'), 'utf8');
+      expect(summary).toContain(syncedSha);
+      expect(summary).toContain(`必須チェック (\`check\`): \`${expected}\``);
+    },
+  );
+
+  it('does not report success from an incomplete list of check runs', () => {
+    const { result, workDir } = runUpdate(2);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('expected=2, actual=1');
+    expect(result.stdout).not.toContain('state=passed');
+    expect(existsSync(join(workDir, 'pushed'))).toBe(true);
+  });
+
+  it('does not commit or push an already applied update', () => {
+    const { result, workDir } = runUpdate(1, 'unchanged');
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('ステージ対象の差分はありません');
+    expect(existsSync(join(workDir, 'committed'))).toBe(false);
+    expect(existsSync(join(workDir, 'pushed'))).toBe(false);
+  });
+
+  it('does not commit or push after a staged diff error', () => {
+    const { result, workDir } = runUpdate(1, 'diff-error');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('failed to read index');
+    expect(existsSync(join(workDir, 'committed'))).toBe(false);
+    expect(existsSync(join(workDir, 'pushed'))).toBe(false);
+  });
+});
+
 describe('validateAndApplySkillSyncPlan and apply-skill-sync.mjs CLI', () => {
   it('replaces a regular file with a directory tree (forward replacement) in both dryRun and real apply', () => {
     const fixture = createApplyCliFixture((prDir) => {
@@ -631,7 +740,7 @@ describe('validateAndApplySkillSyncPlan and apply-skill-sync.mjs CLI', () => {
     });
 
     // CLI --dry-run succeeds without mutating the working tree
-    const cliDryRun = runApplyCliDryRun({
+    const cliDryRun = runApplyCli({
       ...fixture,
       bundle: {
         version: BUNDLE_VERSION,
@@ -727,7 +836,7 @@ describe('validateAndApplySkillSyncPlan and apply-skill-sync.mjs CLI', () => {
     });
 
     // CLI --dry-run succeeds without mutating the working tree
-    const cliDryRun = runApplyCliDryRun({
+    const cliDryRun = runApplyCli({
       ...fixture,
       bundle: {
         version: BUNDLE_VERSION,
@@ -798,7 +907,7 @@ describe('validateAndApplySkillSyncPlan and apply-skill-sync.mjs CLI', () => {
     const expectedError =
       '中間ディレクトリがシンボリックリンクのため反映を中止しました: .agents/skills/e2e/reference';
 
-    const cliDryRun = runApplyCliDryRun({
+    const cliDryRun = runApplyCli({
       ...fixture,
       bundle: {
         version: BUNDLE_VERSION,
@@ -897,7 +1006,7 @@ describe('validateAndApplySkillSyncPlan and apply-skill-sync.mjs CLI', () => {
     const dirOverwriteError =
       '既存ディレクトリに削除対象外のファイルが残っているため上書きできません: .agents/skills/e2e/reference';
 
-    const cliDryRun = runApplyCliDryRun({
+    const cliDryRun = runApplyCli({
       ...extraFileFixture,
       bundle: {
         version: BUNDLE_VERSION,

@@ -2153,7 +2153,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
     {
       name: 'short page',
       pages: [{ total_count: 1, workflow_runs: [] }],
-      error: /total_count/,
+      error: /total_count.*page=1.*expected=1.*actual=0.*attempt=3\/3/,
     },
     {
       name: 'overfilled count',
@@ -2206,6 +2206,7 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
   ])('rejects incomplete Actions run list: $name', ({ pages, error }) => {
     const outputs: Record<string, string> = {};
     const summary: string[] = [];
+    const warnings: string[] = [];
     expect(() =>
       runDependabotAutoMerge({
         argv: ['--emergency-stop'],
@@ -2238,13 +2239,14 @@ describe('runDependabotAutoMerge: --emergency-stop mode', () => {
         },
         writeOutputs: (out) => Object.assign(outputs, out),
         appendStepSummary: (lines) => summary.push(...lines),
-        warn: () => {},
+        warn: (line) => warnings.push(String(line)),
         log: () => {},
       }),
     ).toThrow(/stopStatus=STOP_INDETERMINATE/);
     expect(outputs.stop_status).toBe('STOP_INDETERMINATE');
     expect(outputs.other_active_runs_count).toBe('unknown');
     expect(summary.join('\n')).toMatch(error);
+    expect(warnings.join('\n')).toMatch(error);
   });
 
   it('sweeps only genuine Dependabot PRs across pages, enforces strict live-disable -> pre-sweep runs -> sweep -> post-sweep runs -> read-back -> final live-disable order, and confirms stop excluding self run', () => {
