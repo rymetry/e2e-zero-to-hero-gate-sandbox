@@ -154,6 +154,7 @@ export {
  *   deployFetchError?: string | null,
  *   unresolvedDeployment?: boolean,
  *   dependabotPolicy?: { eligible: boolean, reasonCode: string },
+ *   autoMergeStatus?: { paused: boolean, reason: string },
  * }} ReleaseContext
  *
  * @typedef {{
@@ -1345,12 +1346,11 @@ export function evaluateAutoDeployReadiness({
       };
     }
     if (releaseContext.holdState === '公開保留中') {
-      const reason =
-        '公開保留中のため本番配信は停止（対象依存の自動マージ自体は継続されます）';
+      const reason = '公開保留中のため本番配信は停止しています';
       return {
         eligible: false,
         reasons: [reason],
-        label: `本番配信停止（${reason}）`,
+        label: reason,
       };
     }
     if (releaseContext.holdState === '公開可能') {
@@ -1684,6 +1684,23 @@ function renderPrTemplateSnippet({ pr, releaseContext }) {
   ].join('\n');
 }
 
+/** @param {ReleaseContext['autoMergeStatus']} status */
+function autoMergeLabel(status) {
+  switch (status?.reason) {
+    case 'ACTIVE':
+      return '有効';
+    case 'ACTIVE_WORKFLOW_FALLBACK':
+      return '有効（停止変数は起動時に確認）';
+    case 'WORKFLOW_DISABLED':
+      return '停止中（ワークフローが無効）';
+    case 'ENV_PAUSED':
+    case 'LIVE_VAR_PAUSED':
+      return '停止中（停止変数を設定済み）';
+    default:
+      return '確認不能';
+  }
+}
+
 /**
  * @param {{
  *   pr: Pick<PullRequestMeta, 'number' | 'baseSha' | 'headSha' | 'mergeCandidateSha' | 'baseRef' | 'audit' | 'requiredCheckPassed'> & { body?: string | null, user?: { login?: string | null, type?: string | null } },
@@ -1865,6 +1882,11 @@ export function renderVerificationGuide({
       `| マージ後の自動配信見込み | ${escapeTableCell(readiness.label)} |`,
     ];
 
+    if (isDependabot) {
+      releaseRows.push(
+        `| Dependabot 自動マージ設定 | ${autoMergeLabel(releaseContext.autoMergeStatus)} |`,
+      );
+    }
     blocks.push(
       '#### 公開ゲート・未配信累積差分の状態',
       releaseRows.join('\n'),
@@ -1973,9 +1995,11 @@ export function renderVerificationGuide({
 
   let nextAction;
   if (isDependabot) {
-    nextAction = releaseContext?.dependabotPolicy?.eligible
-      ? '自動マージの対象依存です。必須 CI と、保留解除後に未配信の通常変更が混入していないことを確認してください。'
-      : 'Dependabot の更新内容を手動で確認し、必要な検証結果を記録してください。スキルの同期コミットがある場合は、そのコミットを含む最新 head の CI を確認してください。';
+    nextAction =
+      releaseContext?.dependabotPolicy?.eligible &&
+      releaseContext.autoMergeStatus?.paused === false
+        ? '自動マージの対象依存です。必須 CI と予約状況を確認してください。保留解除後は未配信の通常変更が混入していないことも確認してください。'
+        : 'Dependabot の更新内容を手動で確認し、必要な検証結果を記録してください。スキルの同期コミットがある場合は、そのコミットを含む最新 head の CI を確認してください。';
   } else if (historyAction) {
     nextAction = historyAction;
   } else if (evaluation.status === 'current') {

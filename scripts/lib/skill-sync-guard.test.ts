@@ -1117,7 +1117,7 @@ describe('evaluatePostSyncCheck', () => {
     const shortNewHeadSha = NEW_HEAD_SHA.slice(0, 7);
     const missing = evaluatePostSyncCheck({
       newHeadSha: NEW_HEAD_SHA,
-      checkRuns: [oldHeadPass, wrongName, wrongApp, missingApp],
+      checkRuns: [wrongApp],
     });
     expect(missing).toEqual({
       state: 'missing',
@@ -1132,6 +1132,14 @@ describe('evaluatePostSyncCheck', () => {
     });
     expect(missing.manualSteps.join('\n')).not.toContain('手動の再実行');
 
+    for (const row of [oldHeadPass, wrongName, missingApp]) {
+      const result = evaluatePostSyncCheck({
+        newHeadSha: NEW_HEAD_SHA,
+        checkRuns: [row],
+      });
+      expect(result.state).toBe('unknown');
+      expect(result.runId).toBeNull();
+    }
     const invalidShaResult = evaluatePostSyncCheck({
       newHeadSha: 'invalid',
       checkRuns: [
@@ -1145,8 +1153,90 @@ describe('evaluatePostSyncCheck', () => {
         },
       ],
     });
-    expect(invalidShaResult.state).toBe('missing');
+    expect(invalidShaResult.state).toBe('unknown');
     expect(invalidShaResult.manualSteps[0]).toContain('invalid');
+  });
+
+  it.each([
+    { app: null },
+    { app: undefined },
+    { app: { id: 0 } },
+    { app: { id: -1 } },
+    { app: { id: 1.5 } },
+    { app: { id: Number.MAX_SAFE_INTEGER + 1 } },
+    { name: 'other' },
+    { head_sha: HEAD_SHA_1 },
+  ])(
+    'does not reuse a success when a scoped check cannot be identified: %j',
+    (patch) => {
+      const success = {
+        name: 'check',
+        app: { id: 15368 },
+        head_sha: NEW_HEAD_SHA,
+        status: 'completed',
+        conclusion: 'success',
+        id: 101,
+      };
+      for (const id of [100, 102]) {
+        const other = { ...success, conclusion: 'failure', id, ...patch };
+        for (const checkRuns of [
+          [success, other],
+          [other, success],
+        ]) {
+          const result = evaluatePostSyncCheck({
+            newHeadSha: NEW_HEAD_SHA,
+            checkRuns,
+          });
+          expect(result).toEqual({
+            state: 'unknown',
+            runId: null,
+            runAttempt: null,
+            detailsUrl: null,
+            manualSteps: [
+              '新 head コミット ' +
+                NEW_HEAD_SHA.slice(0, 7) +
+                ' の必須チェック "check"（App ID: 15368）は確認不能です。GitHub Actions で対象 SHA、チェック名、App ID と最新の実行結果を照合してください。',
+            ],
+          });
+        }
+      }
+    },
+  );
+
+  it('reports unknown for a malformed list or missing row instead of inferring a missing run', () => {
+    for (const input of [null, {}, [null]]) {
+      const checkRuns = input as unknown as Parameters<
+        typeof evaluatePostSyncCheck
+      >[0]['checkRuns'];
+      expect(
+        evaluatePostSyncCheck({ newHeadSha: NEW_HEAD_SHA, checkRuns }),
+      ).toMatchObject({ state: 'unknown', runId: null });
+    }
+  });
+
+  it('uses the highest matching check ID and ignores identified other apps', () => {
+    const success = {
+      name: 'check',
+      app: { id: 15368 },
+      head_sha: NEW_HEAD_SHA,
+      status: 'completed',
+      conclusion: 'success',
+      id: 101,
+    };
+    const failure = { ...success, id: 102, conclusion: 'failure' };
+    const other = { ...failure, id: 103, app: { id: 1 } };
+    expect(
+      evaluatePostSyncCheck({
+        newHeadSha: NEW_HEAD_SHA,
+        checkRuns: [other, success],
+      }),
+    ).toMatchObject({ state: 'passed', runId: 101 });
+    expect(
+      evaluatePostSyncCheck({
+        newHeadSha: NEW_HEAD_SHA,
+        checkRuns: [failure, success, other],
+      }),
+    ).toMatchObject({ state: 'failed', runId: 102 });
   });
 
   it('distinguishes passed, pending, action_required, and failed states and selects the latest matching run by id', () => {

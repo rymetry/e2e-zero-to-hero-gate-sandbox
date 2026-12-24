@@ -536,7 +536,7 @@ function createApplyCliFixture(setupFiles: (prDir: string) => void) {
     `#!/bin/sh
 case "$2" in
   repos/${repo}/pulls/99) printf '%s\\n' '${livePrJson}' ;;
-  repos/${repo}/commits/${syncedSha}/check-runs\\?*) read -r line < checks.json && printf '%s\\n' "$line" ;;
+  repos/${repo}/commits/${syncedSha}/check-runs\\?check_name=check\\&*) read -r line < checks.json && printf '%s\\n' "$line" ;;
   *) exit 2 ;;
 esac
 `,
@@ -632,7 +632,11 @@ function buildValidatedPlan({
 }
 
 describe('skill sync CLI result after applying an update', () => {
-  function runUpdate(totalCount: number, diff?: 'diff-error' | 'unchanged') {
+  function runUpdate(
+    totalCount: number,
+    diff?: 'diff-error' | 'unchanged',
+    unidentifiable = false,
+  ) {
     const fixture = createApplyCliFixture(() => {});
     const { workDir, headRef, headSha, syncedSha } = fixture;
     if (diff) writeFileSync(join(workDir, diff), '');
@@ -648,7 +652,11 @@ describe('skill sync CLI result after applying an update', () => {
       join(workDir, 'checks.json'),
       `${JSON.stringify({
         total_count: totalCount,
-        check_runs: totalCount ? [check] : [],
+        check_runs: unidentifiable
+          ? [check, { ...check, id: 124, app: null, conclusion: 'failure' }]
+          : totalCount
+            ? [check]
+            : [],
       })}\n`,
     );
     const result = runApplyCli({
@@ -688,6 +696,17 @@ describe('skill sync CLI result after applying an update', () => {
       expect(summary).toContain(`必須チェック (\`check\`): \`${expected}\``);
     },
   );
+
+  it('directs reviewers to verify the new head when an app cannot be identified', () => {
+    const { result, workDir, syncedSha } = runUpdate(2, undefined, true);
+    expect(result.status, result.stderr).toBe(0);
+    const summary = readFileSync(join(workDir, 'summary.md'), 'utf8');
+    expect(summary).toContain(syncedSha);
+    expect(summary).toContain('必須チェック (`check`): `unknown`');
+    expect(summary).toContain('確認不能');
+    expect(summary).not.toContain('未起動');
+    expect(result.stdout).not.toContain('state=passed');
+  });
 
   it('does not report success from an incomplete list of check runs', () => {
     const { result, workDir } = runUpdate(2);

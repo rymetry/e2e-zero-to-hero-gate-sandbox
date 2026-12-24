@@ -17,7 +17,6 @@ import {
 import { dirname, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { fetchCompleteActionsList } from './actions-list.mjs';
 import {
   buildSkillSyncSummaryLines,
   DEFAULT_REQUIRED_CHECK_NAME,
@@ -26,6 +25,7 @@ import {
   parseTargetPackages,
   validateSkillSyncBundle,
 } from './lib/skill-sync-guard.mjs';
+import { fetchRequiredCheckRuns } from './release-github.mjs';
 
 function ghJson(args) {
   return JSON.parse(
@@ -318,18 +318,6 @@ function pruneEmptySkillDirs(rootDir, relPosixPath) {
   }
 }
 
-function fetchAllCheckRuns(repo, headSha) {
-  return fetchCompleteActionsList(
-    (page) =>
-      ghJson([
-        'api',
-        `repos/${repo}/commits/${headSha}/check-runs?per_page=100&page=${page}`,
-      ]),
-    'check_runs',
-    'スキル同期後の CI',
-  );
-}
-
 function pushToPrBranch(prDir, repo, headRef, token) {
   const basicAuth = Buffer.from(`x-access-token:${token}`, 'utf8').toString(
     'base64',
@@ -456,7 +444,12 @@ async function main(argv) {
     expectedAppId: GITHUB_ACTIONS_APP_ID,
   });
   for (let attempt = 1; attempt <= pollAttempts; attempt += 1) {
-    const checkRuns = fetchAllCheckRuns(repo, newHeadSha);
+    const checkRuns = fetchRequiredCheckRuns(
+      repo,
+      newHeadSha,
+      ghJson,
+      requiredCheckName,
+    );
     checkResult = evaluatePostSyncCheck({
       newHeadSha,
       checkRuns,
