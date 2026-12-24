@@ -6155,6 +6155,76 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     }
   });
 
+  it.each([
+    [false, 'ACTIVE', '有効'],
+    [false, 'ACTIVE_WORKFLOW_FALLBACK', '有効（停止変数は起動時に確認）'],
+    [true, 'WORKFLOW_DISABLED', '停止中（ワークフローが無効）'],
+    [true, 'ENV_PAUSED', '停止中（停止変数を設定済み）'],
+    [true, 'LIVE_VAR_PAUSED', '停止中（停止変数を設定済み）'],
+    [true, 'PAUSE_STATUS_UNKNOWN', '確認不能'],
+    [true, 'UNRECOGNIZED', '確認不能'],
+    [undefined, undefined, '確認不能'],
+  ] as const)(
+    'separates auto-merge %s (%s) from the release hold',
+    (paused, reason, label) => {
+      const pr = makePr({ user: { login: 'dependabot[bot]', type: 'Bot' } });
+      const evaluation = evaluateVerificationRecords({ pr, comments: [] });
+      const impact = analyzeImpact({
+        prFiles: [],
+        diffStatus: 'ok',
+        chapterOrder: CHAPTER_ORDER,
+      });
+      for (const holdState of ['公開保留中', '公開可能'] as const) {
+        const guide = renderVerificationGuide({
+          pr,
+          evaluation,
+          impact,
+          releaseContext: {
+            ...readyReleaseContext,
+            holdState,
+            autoMergeStatus: reason ? { paused, reason } : undefined,
+            dependabotPolicy: { eligible: true, reasonCode: 'ELIGIBLE_NPM' },
+          },
+        });
+        expect(guide).toContain(`| Dependabot 自動マージ設定 | ${label} |`);
+        expect(guide).not.toContain('自動マージ自体は継続');
+        expect(guide.includes('自動マージの対象依存です')).toBe(
+          paused === false,
+        );
+        expect(guide.includes('公開保留中のため本番配信は停止')).toBe(
+          holdState === '公開保留中',
+        );
+      }
+    },
+  );
+
+  it('omits bot settings for regular PRs and avoids auto-merge instructions without release context', () => {
+    const impact = analyzeImpact({
+      prFiles: [],
+      diffStatus: 'ok',
+      chapterOrder: CHAPTER_ORDER,
+    });
+    const pr = makePr({});
+    const regular = renderVerificationGuide({
+      pr,
+      impact,
+      evaluation: evaluateVerificationRecords({ pr, comments: [] }),
+      releaseContext: {
+        ...readyReleaseContext,
+        autoMergeStatus: { paused: true, reason: 'WORKFLOW_DISABLED' },
+      },
+    });
+    expect(regular).not.toContain('Dependabot 自動マージ設定');
+    const bot = makePr({ user: { login: 'dependabot[bot]', type: 'Bot' } });
+    const guide = renderVerificationGuide({
+      pr: bot,
+      impact,
+      evaluation: evaluateVerificationRecords({ pr: bot, comments: [] }),
+    });
+    expect(guide).toContain('Dependabot の更新内容を手動で確認');
+    expect(guide).not.toContain('自動マージの対象依存です');
+  });
+
   it('distinguishes genuine Dependabot PRs from other bots and renders accurate Dependabot guidance without demanding normal-PR memo', () => {
     // 1) isDependabotPr strictly requires type === 'Bot' and dependabot[bot] / dependabot login
     expect(
@@ -6192,6 +6262,7 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     const automatic = {
       ...readyReleaseContext,
       dependabotPolicy: { eligible: true, reasonCode: 'ELIGIBLE_NPM' },
+      autoMergeStatus: { paused: false, reason: 'ACTIVE' },
     };
     for (const policy of [
       undefined,
@@ -6242,10 +6313,10 @@ describe('releaseContext guide rendering, cumulative impact, and auto-deploy rea
     });
     expect(depHeld.eligible).toBe(false);
     expect(depHeld.reasons).toEqual([
-      '公開保留中のため本番配信は停止（対象依存の自動マージ自体は継続されます）',
+      '公開保留中のため本番配信は停止しています',
     ]);
     expect(depHeld.label).toContain('本番配信は停止');
-    expect(depHeld.label).toContain('自動マージ自体は継続');
+    expect(depHeld.label).not.toContain('自動マージ');
     expect(depHeld.label).not.toContain('Bot 作成 PR のため自動配信対象外');
 
     // 4) Hold state = 未取得

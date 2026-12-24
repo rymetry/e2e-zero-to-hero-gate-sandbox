@@ -1,4 +1,9 @@
 import {
+  REQUIRED_CHECK_NAME as DEFAULT_REQUIRED_CHECK_NAME,
+  GITHUB_ACTIONS_APP_ID,
+  selectRequiredCheck,
+} from './required-check.mjs';
+import {
   allowedSkillsForPackages,
   allowedSymlinksForPackages,
   SYNCED_PACKAGE_NAMES,
@@ -67,20 +72,10 @@ import {
  *   message: string,
  * }} BundleValidationResult
  *
- * @typedef {{
- *   id: number,
- *   name: string,
- *   head_sha: string,
- *   status: string,
- *   conclusion: string | null,
- *   run_attempt?: number | null,
- *   details_url?: string | null,
- *   html_url?: string | null,
- *   app?: { id?: number } | null,
- * }} GitHubCheckRun
+ * @typedef {import('./required-check.mjs').GitHubCheckRun} GitHubCheckRun
  *
  * @typedef {{
- *   state: 'passed' | 'action_required' | 'pending' | 'failed' | 'missing',
+ *   state: 'passed' | 'action_required' | 'pending' | 'failed' | 'missing' | 'unknown',
  *   runId: number | null,
  *   runAttempt: number | null,
  *   detailsUrl: string | null,
@@ -94,8 +89,7 @@ export const ALLOWED_SKILLS = allowedSkillsForPackages();
 export const ALLOWED_FILE_MODE = '100644';
 export const MAX_FILE_BYTES = 256 * 1024;
 export const MAX_TOTAL_BYTES = 2 * 1024 * 1024;
-export const DEFAULT_REQUIRED_CHECK_NAME = 'check';
-export const GITHUB_ACTIONS_APP_ID = 15368;
+export { DEFAULT_REQUIRED_CHECK_NAME, GITHUB_ACTIONS_APP_ID };
 
 const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const STRICT_BASE64_PATTERN =
@@ -579,17 +573,26 @@ export function evaluatePostSyncCheck({
   const shortSha = isValidFullSha(newHeadSha)
     ? newHeadSha.slice(0, 7)
     : 'invalid';
-  const matching =
-    isValidFullSha(newHeadSha) && Array.isArray(checkRuns)
-      ? checkRuns.filter(
-          (run) =>
-            run.head_sha === newHeadSha &&
-            run.name === requiredCheckName &&
-            run.app?.id === expectedAppId,
-        )
-      : [];
-
-  if (matching.length === 0) {
+  const selected = isValidFullSha(newHeadSha)
+    ? selectRequiredCheck(
+        checkRuns,
+        newHeadSha,
+        requiredCheckName,
+        expectedAppId,
+      )
+    : { state: 'unknown' };
+  if (selected.state === 'unknown') {
+    return {
+      state: 'unknown',
+      runId: null,
+      runAttempt: null,
+      detailsUrl: null,
+      manualSteps: [
+        `新 head コミット ${shortSha} の必須チェック "${requiredCheckName}"（App ID: ${expectedAppId}）は確認不能です。GitHub Actions で対象 SHA、チェック名、App ID と最新の実行結果を照合してください。`,
+      ],
+    };
+  }
+  if (selected.state === 'missing') {
     return {
       state: 'missing',
       runId: null,
@@ -603,7 +606,7 @@ export function evaluatePostSyncCheck({
     };
   }
 
-  const latest = [...matching].sort((a, b) => b.id - a.id)[0];
+  const latest = selected.run;
   const runId = typeof latest.id === 'number' ? latest.id : null;
   const runAttempt =
     typeof latest.run_attempt === 'number' ? latest.run_attempt : null;

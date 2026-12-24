@@ -12,6 +12,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fetchCompleteActionsList } from './actions-list.mjs';
+import { checkLivePausedStatus } from './dependabot-auto-merge.mjs';
 import { fetchLiveDependabotPrContext } from './dependabot-fetch.mjs';
 import {
   deploymentNodes,
@@ -945,6 +946,11 @@ function processPullRequest(
 
   const dependabot = isDependabotPr(pr);
   if (dependabot && resolvedRepo) {
+    const { paused, reason } = checkLivePausedStatus({
+      repo: resolvedRepo,
+      envPaused: process.env.DEPENDABOT_AUTO_MERGE_PAUSED,
+    });
+    releaseContext.autoMergeStatus = { paused, reason };
     try {
       const context = fetchLiveDependabotPrContext(resolvedRepo, prNumber);
       if (

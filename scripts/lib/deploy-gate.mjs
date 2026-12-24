@@ -27,6 +27,10 @@ import {
 } from './release-shared.mjs';
 
 export {
+  GITHUB_ACTIONS_APP_ID,
+  REQUIRED_CHECK_NAME,
+} from './required-check.mjs';
+export {
   DEPLOY_RECORD_ENVIRONMENT,
   DEPLOY_RECORD_SCHEMA,
   evaluateHoldIssue,
@@ -44,9 +48,6 @@ export {
   validateCanonicalMemoContent,
   verifyEvidenceCommentBody,
 };
-
-export const REQUIRED_CHECK_NAME = 'check';
-export const GITHUB_ACTIONS_APP_ID = 15368;
 export const EXPECTED_WORKER_NAME = 'e2e-zero-to-hero-gate-sandbox';
 
 export const PHASE_PRE_FENCE = 'pre-fence';
