@@ -1,13 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { fetchCompleteActionsList } from './actions-list.mjs';
 import {
-  GITHUB_ACTIONS_APP_ID,
-  REQUIRED_CHECK_NAME,
-} from './lib/deploy-gate.mjs';
-import {
   HOLD_ISSUE_QUERY,
   parseHoldIssueGraphqlResponse,
 } from './lib/release-hold.mjs';
+import {
+  GITHUB_ACTIONS_APP_ID,
+  REQUIRED_CHECK_NAME,
+  selectRequiredCheck,
+} from './lib/required-check.mjs';
 
 /**
  * @param {string[]} args
@@ -161,31 +162,42 @@ export function contentHistory(node) {
  * @param {string} repo
  * @param {string} headSha
  * @param {typeof ghJson} gh
+ * @param {string} [name]
  */
-export function checkRequiredCiPassed(repo, headSha, gh) {
-  const checks = fetchCompleteActionsList(
+export function fetchRequiredCheckRuns(
+  repo,
+  headSha,
+  gh,
+  name = REQUIRED_CHECK_NAME,
+) {
+  return fetchCompleteActionsList(
     (page) =>
       gh([
         'api',
-        `repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(REQUIRED_CHECK_NAME)}&per_page=100&page=${page}`,
+        `repos/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(name)}&per_page=100&page=${page}`,
       ]),
     'check_runs',
     '必須 CI',
   );
-  let latest;
-  for (const run of checks) {
-    // check_name と SHA を指定した照会。識別できない行を無視すると古い成功が残る。
-    if (
-      run.name !== REQUIRED_CHECK_NAME ||
-      run.head_sha !== headSha ||
-      !Number.isSafeInteger(run.app?.id) ||
-      run.app.id < 1
-    )
-      return false;
-    if (run.app.id !== GITHUB_ACTIONS_APP_ID) continue;
-    if (!latest || run.id > latest.id) latest = run;
-  }
-  return latest?.status === 'completed' && latest.conclusion === 'success';
+}
+
+/**
+ * @param {string} repo
+ * @param {string} headSha
+ * @param {typeof ghJson} gh
+ */
+export function checkRequiredCiPassed(repo, headSha, gh) {
+  const selected = selectRequiredCheck(
+    fetchRequiredCheckRuns(repo, headSha, gh),
+    headSha,
+    REQUIRED_CHECK_NAME,
+    GITHUB_ACTIONS_APP_ID,
+  );
+  return (
+    selected.state === 'found' &&
+    selected.run.status === 'completed' &&
+    selected.run.conclusion === 'success'
+  );
 }
 
 /**

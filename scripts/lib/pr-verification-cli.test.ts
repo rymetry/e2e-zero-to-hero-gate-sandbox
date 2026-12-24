@@ -139,6 +139,13 @@ case "$MODE:$2" in
     ;;
 esac
 case "$2" in
+  */actions/workflows/dependabot-auto-merge.yml)
+    case "$MODE" in
+      disabled) echo '{"state":"disabled_manually"}' ;;
+      unavailable) echo 'private error detail' >&2; exit 1 ;;
+      *) echo '{"state":"active"}' ;;
+    esac ;;
+  */actions/variables/DEPENDABOT_AUTO_MERGE_PAUSED) echo '{"value":"false"}' ;;
   */actions/runs/52/jobs*) ${jobs ? `echo '${JSON.stringify(jobs)}'` : "echo 'gh: unavailable (HTTP 503)' >&2; exit 1"} ;;
   graphql)
     case "$*" in
@@ -185,6 +192,7 @@ esac
         env: {
           PATH: dir,
           MODE: mode,
+          DEPENDABOT_AUTO_MERGE_PAUSED: mode === 'paused' ? 'true' : '',
           RELEASE_HOLD_ISSUE_NUMBER: '80',
           GH_REPO: 'owner/repo',
           CALLS: calls,
@@ -201,6 +209,24 @@ esac
 }
 
 describe('PR guide CLI', () => {
+  it.each([
+    ['disabled', '停止中（ワークフローが無効）'],
+    ['paused', '停止中（停止変数を設定済み）'],
+    ['unavailable', '確認不能'],
+    ['active', '有効'],
+  ])(
+    'shows the repository auto-merge setting only for the bot, even on a manual update: %s',
+    (mode, label) => {
+      const { stdout } = runGuide('schedule', undefined, mode);
+      expect(stdout.match(/\| Dependabot 自動マージ設定 \| .+ \|/g)).toEqual([
+        `| Dependabot 自動マージ設定 | ${label} |`,
+      ]);
+      expect(stdout).toContain('DEPLOY_WRANGLER_DIR_CHANGED');
+      expect(stdout).not.toContain('private error detail');
+      expect(stdout).not.toContain('自動マージの対象依存です');
+    },
+  );
+
   it('compares each base once and looks up each shared commit once', () => {
     const { calls, stdout } = runGuide();
     expect(

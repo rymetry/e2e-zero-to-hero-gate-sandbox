@@ -52,6 +52,7 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
       RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
       RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+      DEPENDABOT_AUTO_MERGE_PAUSED: ${{ vars.DEPENDABOT_AUTO_MERGE_PAUSED }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +87,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_HOLD_ISSUE_NUMBER: ${{ vars.RELEASE_HOLD_ISSUE_NUMBER }}
       RELEASE_OWNERS: ${{ vars.RELEASE_OWNERS || github.repository_owner }}
+      DEPENDABOT_AUTO_MERGE_PAUSED: ${{ vars.DEPENDABOT_AUTO_MERGE_PAUSED }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
